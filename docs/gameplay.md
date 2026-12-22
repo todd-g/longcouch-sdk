@@ -6,7 +6,7 @@ After `npm ci --ignore-scripts` and `npm run build`, run `npm run demo` to simul
 
 ## Exercise the actual game
 
-Use two sibling checkouts, `longcouch-64` and `longcouch-sdk`. The emulator requires Rust 1.88 with wasm32-unknown-unknown and Zig 0.14.1. Both use Node 22.23.4. Run from the SDK root.
+Clone [Long Couch 64](https://github.com/todd-g/longcouch-64) beside this SDK so the two directories are named `longcouch-64` and `longcouch-sdk`. The emulator requires Rust 1.88 with wasm32-unknown-unknown and Zig 0.14.1. Both use Node 22.23.4. Run from the SDK root.
 
 ```sh
 (cd ../longcouch-64 && npm ci --ignore-scripts && npm test)

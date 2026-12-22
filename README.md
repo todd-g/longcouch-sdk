@@ -1,6 +1,6 @@
 # Long Couch SDK
 
-**Long Couch SDK helps you build a multiplayer room in the browser.** Bring your own emulator. Use the parts you need for controller inputs, video calls, game events, plugins and bots.
+**Long Couch SDK helps you build a multiplayer room in the browser.** Use it with [Long Couch 64](https://github.com/todd-g/longcouch-64) or your own emulator. Choose the parts you need for controller inputs, video calls, game events, plugins and bots.
 
 ## Why build a room SDK?
 
@@ -22,7 +22,7 @@ A game reader turns game state into events such as a lead change. The [event jou
 
 If a player rejoins, the host can replay history to rebuild the plugin’s state with effects muted. A [first-pass plugin](examples/first-pass.mjs) remembers that the round’s first pass already happened, so the returning player won’t see a stale banner.
 
-**Try it with two emulators.** In the [gameplay harness](docs/gameplay.md), a bot takes the second controller and three of its inputs arrive late on one machine. After one correction, both copies of [Long Couch 64](https://github.com/todd-g/longcouch-64) finish with identical RAM. The plugin announces “Player 2 takes the lead” once, at tick 24. This scripted race checks recovery and event timing. It runs locally without a camera or a live network.
+**Try it with two emulators.** In the [gameplay harness](docs/gameplay.md), a bot takes the second controller and three of its inputs arrive late on one machine. After one correction, both copies of Long Couch 64 finish with identical RAM. The plugin announces “Player 2 takes the lead” once, at tick 24. This scripted race checks recovery and event timing. It runs locally without a camera or a live network.
 
 ## Run the first example
 
@@ -64,7 +64,7 @@ bus.receive({ seq: 1, frame: 24, roundStart: 8, event: { kind: 'lead', by: 1, on
 bus.close();
 ```
 
-Copy [first-pass.mjs](examples/first-pass.mjs) beside this snippet. Expect “Player 2 takes the lead”. The example works without a game. To connect a real one, follow the [host guide](docs/host.md) with Long Couch 64 or your own emulator adapter.
+Copy [first-pass.mjs](examples/first-pass.mjs) beside this snippet. Expect “Player 2 takes the lead”. The example works without a game. To connect a real one, follow the [host guide](docs/host.md) with the [Long Couch 64 JavaScript adapter](https://github.com/todd-g/longcouch-64/blob/main/docs/install.md#javascript-without-a-rust-toolchain) or your own adapter.
 
 ## Contributing with coding agents
 

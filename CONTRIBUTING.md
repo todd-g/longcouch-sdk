@@ -1,6 +1,6 @@
 # Contributing to the SDK
 
-Start with a small test you can share. A plugin needs a few ordered events. A bot needs a bounded observation and a controller expectation. A reader needs a supported game revision and a reproducible transition. Keep emulator instructions, devices and rendering changes in Long Couch 64.
+Start with a small test you can share. A plugin needs a few ordered events. A bot needs a bounded observation and a controller expectation. A reader needs a supported game revision and a reproducible transition. For changes to emulated instructions, devices or rendering, follow the [Long Couch 64 contribution guide](https://github.com/todd-g/longcouch-64/blob/main/CONTRIBUTING.md).
 
 1. Fork and clone the SDK. Create a branch such as `git switch -c plugin/first-pass`. Run `npm ci --ignore-scripts` and `npm run verify` to establish a baseline.
 2. Follow [the plugin guide](docs/plugins.md) or [the bot guide](docs/bots.md). Copy the example and its test, give them new names and update imports. Use a descriptive ID and explain when the feature should stay silent.
