@@ -17,8 +17,8 @@
 // goes by place instead: where on one of the game's screens each seat's
 // picture is drawn, and the pieces it is drawn in.
 
-/** What goes on a surface. `video`: the seat's camera, cropped to fit. No face finding. */
-export type PictureShow = 'video';
+/** The host can crop video or map a face onto a surface. The plugin never receives camera data. */
+export type PictureShow = 'video' | 'face';
 /** Whose picture. `each`: every seat's own, on the part of the surface that is theirs (their character's portrait). */
 export type PictureWho = 'each';
 
@@ -384,10 +384,10 @@ export function cleanPictureAsks(value: unknown): PicturesRequest['asks'] | null
     if (!ask || typeof ask !== 'object') return null;
     const { surface, show, who } = ask as { surface?: unknown; show?: unknown; who?: unknown };
     if (typeof surface !== 'string' || !SURFACE_ID.test(surface) || seen.has(surface)) return null;
-    if (show !== 'video') return null;
+    if (show !== 'video' && show !== 'face') return null;
     if (who !== undefined && who !== 'each') return null;
     seen.add(surface);
-    out.push(Object.freeze({ surface, show: 'video', who: 'each' }));
+    out.push(Object.freeze({ surface, show, who: 'each' }));
   }
   return Object.freeze(out);
 }

@@ -1,6 +1,6 @@
 {
   "name": "@longcouch/sdk",
-  "version": "0.1.0-alpha.0",
+  "version": "0.1.0-alpha.1",
   "private": true,
   "type": "module",
   "description": "Long Couch SDK provides multiplayer rooms, netplay, video calls, events, plugins and bot controllers.",

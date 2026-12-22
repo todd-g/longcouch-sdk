@@ -140,3 +140,18 @@ test('brief guest button tap latched between host ticks is delivered for exactly
   const second = readGrid(ZERO, [peer], 11, 126, false);
   assert.equal(second[1].buttons, 0);
 });
+
+test('optional frame metadata follows the accepted batch on retry and cannot replace controller rows', () => {
+  const peer = { connected: true, reader: 0, channel: { send: (m) => sent.push(m) > 1 } };
+  const sent = [];
+  const history = Array.from({ length: 102 }, (_, i) => [i]);
+  const metadata = (from, end) => ({ range: [from, end], rows: [], type: 'other' });
+  deliverFrames(peer, history, metadata);
+  assert.equal(peer.reader, 0);
+  deliverFrames(peer, history, metadata);
+  assert.deepEqual(sent[0], sent[1]);
+  assert.deepEqual(sent.map((m) => m.range), [[0, 100], [0, 100], [100, 102]]);
+  assert.equal(sent[2].type, 'frames');
+  assert.deepEqual(sent.flatMap((m, i) => i ? m.rows : []), history);
+  assert.equal(peer.reader, 102);
+});

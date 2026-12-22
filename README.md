@@ -25,7 +25,7 @@ The [example](examples/lead-change.mjs) feeds a predicted pass to a reader. A co
 
 ## Use the SDK in another project
 
-Run `npm pack` here. In a neighboring app run `npm install ../longcouch-sdk/longcouch-sdk-0.1.0-alpha.0.tgz`. Import the subpaths you use.
+Run `npm pack` here. In a neighboring app run `npm install ../longcouch-sdk/longcouch-sdk-0.1.0-alpha.1.tgz`. Import the subpaths you use.
 
 ```js
 import { createMomentPlugins } from '@longcouch/sdk/plugins';

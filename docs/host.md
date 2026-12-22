@@ -32,3 +32,7 @@ export function startCall(room, localVideo, remoteVideos, render) {
 The room object above is application code. Route each incoming signal to `call.receive(fromSeat, payload)` and call `setPeers` whenever the roster changes. Call `join` only from a local user action. Use `play` if playback is blocked, `mute(true)` to mute, `leave` to stop sharing and `close` when the room ends. Test permission denial, device removal and a peer leaving mid-call. Unit tests use simulated media.
 
 **Events.** [The integrated example](../examples/race.mjs) demonstrates `confirmedReader` with the separate emulator. Feed every boundary into the journal, including replay. Only call `confirm` through a contiguous settled frame. Four polls can wait for confirmation. Pause or resync before exceeding that history. Carry the reader checkpoint along with any machine handoff. Rebuild plugins silently with historical delivery. Keep external writes and media permissions in the host.
+
+**Frame metadata.** The optional third argument to `deliverFrames` receives the first frame and exclusive end of each batch. Return an object containing any host-specific events in that range. Keep it deterministic and retain events for retries. The SDK owns the message type, range and rows.
+
+**Picture sources.** Plugins can request `video` or `face`. The host decides whether the surface accepts that source and whether the participant has opted in. Keep tracking, processing and camera data inside the host.

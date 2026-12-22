@@ -55,11 +55,13 @@ export function readGrid(local, peers, frame, now, practice = true) {
   }
   return pads;
 }
-export function deliverFrames(peer, history) {
+/** @param {(from: number, end: number) => Record<string, unknown> | undefined} [metadata] */
+export function deliverFrames(peer, history, metadata) {
   if (!peer.connected) return;
   for (let i = 0; i < 4 && peer.reader < history.length; i++) {
     const rows = history.slice(peer.reader, peer.reader + 100);
-    if (!peer.channel.send({ type: 'frames', from: peer.reader, head: history.length, rows })) break;
+    const extra = metadata?.(peer.reader, peer.reader + rows.length);
+    if (!peer.channel.send({ ...extra, type: 'frames', from: peer.reader, head: history.length, rows })) break;
     peer.reader += rows.length;
   }
 }
