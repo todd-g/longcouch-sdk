@@ -1,0 +1,39 @@
+{
+  "name": "@longcouch/sdk",
+  "version": "0.1.0-alpha.0",
+  "private": true,
+  "type": "module",
+  "description": "Room, netplay, calls, events, plugins and bot controllers for multiplayer games",
+  "license": "SEE LICENSE IN LICENSE",
+  "files": [
+    "dist",
+    "sdk",
+    "!sdk/**/*.test.*",
+    "scripts/build.mjs",
+    "tsconfig.json",
+    "docs",
+    "CONTRIBUTING.md",
+    "examples"
+  ],
+  "exports": {
+    "./events": "./dist/events.mjs",
+    "./plugins": "./dist/plugins.mjs",
+    "./calls": "./dist/calls.mjs",
+    "./bots": "./dist/bots/index.mjs",
+    "./netplay": "./dist/netplay.mjs"
+  },
+  "scripts": {
+    "build": "node scripts/build.mjs",
+    "prepack": "npm run build",
+    "pretest": "npm run build",
+    "test": "node --test 'sdk/**/*.test.mts' 'sdk/**/*.test.mjs' 'examples/*.test.mjs'",
+    "verify": "npm test && npm run demo && node scripts/consumers.mjs",
+    "demo": "node examples/lead-change.mjs",
+    "test:core": "node scripts/bridge.mjs",
+    "pretest:core": "npm run build"
+  },
+  "devDependencies": {
+    "@types/node": "22.20.5",
+    "typescript": "7.0.2"
+  }
+}

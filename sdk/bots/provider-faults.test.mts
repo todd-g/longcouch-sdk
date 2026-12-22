@@ -1,0 +1,263 @@
+import assert from 'node:assert/strict';
+import { EventEmitter } from 'node:events';
+import test from 'node:test';
+import type { Worker as NodeWorker } from 'node:worker_threads';
+import {
+  LANE_PILOT_SCHEMA,
+  NEUTRAL_PAD,
+  PROTOCOL_VERSION,
+  createBotControllerProvider,
+  createMemoryEndpoint,
+  createNodeWorkerEndpoint,
+  createWebWorkerEndpoint,
+  type BotObservation,
+  type HostToBotMessage,
+  type MemoryEndpointContext,
+} from './index.mts';
+
+const obs = (): BotObservation => ({
+  schema: LANE_PILOT_SCHEMA,
+  view: 'player',
+  fields: { lateralOffset: 0, headingError: 0, upcomingCurve: 0, speedRatio: 0.5, obstacleSide: 0, offTrack: false },
+});
+const step = (frame: number) => ({ sourceFrame: frame, targetFrame: frame, observation: obs() });
+const input = (
+  m: Extract<HostToBotMessage, { kind: 'bot.step' }>,
+  pad = { buttons: 1, lx: 5, ly: 0, cx: 0, cy: 0 },
+) => ({
+  version: PROTOCOL_VERSION,
+  kind: 'bot.input',
+  seat: m.seat,
+  generation: m.generation,
+  targetFrame: m.targetFrame,
+  pad,
+});
+const echoBot = (m: HostToBotMessage, ctx: MemoryEndpointContext) => {
+  if (m.kind === 'bot.step') ctx.reply(input(m));
+};
+
+test('one endpoint cannot drive two seats; refusal leaves the first seat intact', async () => {
+  const provider = createBotControllerProvider({ clock: () => 0 });
+  const mem = createMemoryEndpoint(echoBot);
+  provider.assignSeat(0, { endpoint: mem.endpoint, observationSchema: LANE_PILOT_SCHEMA });
+  assert.throws(
+    () => provider.assignSeat(1, { endpoint: mem.endpoint, observationSchema: LANE_PILOT_SCHEMA }),
+    /seat 0/,
+  );
+  // Re-binding to the same seat would terminate it in the detach first.
+  assert.throws(() => provider.assignSeat(0, { endpoint: mem.endpoint, observationSchema: LANE_PILOT_SCHEMA }));
+  assert.equal(provider.seatInfo(1).status, 'unassigned');
+  assert.equal(mem.isTerminated(), false);
+  assert.equal(provider.dispatch(0, step(0)).ok, true);
+  assert.equal(provider.collect(0, 0).source, 'bot');
+  // Released endpoints are free again for bookkeeping purposes (it is terminated, so init fails as a crash).
+  await provider.releaseSeat(0);
+  provider.assignSeat(1, { endpoint: mem.endpoint, observationSchema: LANE_PILOT_SCHEMA });
+  assert.equal(provider.seatInfo(1).status, 'crashed');
+  await provider.close();
+});
+
+test('a host collecting past an unanswered step still counts timeouts and disables a stuck bot', async () => {
+  let now = 0;
+  const provider = createBotControllerProvider({ clock: () => now, maxConsecutiveTimeouts: 3 });
+  const silent = createMemoryEndpoint();
+  provider.assignSeat(0, { endpoint: silent.endpoint, observationSchema: LANE_PILOT_SCHEMA });
+  for (let f = 0; f < 6; f += 2) {
+    assert.equal(provider.dispatch(0, step(f)).ok, true);
+    now += 50;
+    // Skip collecting frame f; collect f+1 instead.
+    const d = provider.collect(0, f + 1);
+    assert.equal(d.source, 'neutral-missing');
+    assert.equal(provider.recordedPad(0, f)?.source, 'neutral-missing');
+  }
+  const info = provider.seatInfo(0);
+  assert.equal(info.status, 'disabled');
+  assert.equal(info.disabledReason, 'timeout-limit');
+  assert.equal(info.stats.timeouts, 3);
+  assert.equal(silent.isTerminated(), true);
+  await provider.close();
+});
+
+test('skipped invalid replies count toward the invalid streak; an accepted reply resets both streaks', async () => {
+  const provider = createBotControllerProvider({ clock: () => 0, maxConsecutiveInvalid: 2 });
+  let mode: 'bad' | 'good' = 'bad';
+  const mem = createMemoryEndpoint((m, ctx) => {
+    if (m.kind !== 'bot.step') return;
+    ctx.reply(mode === 'bad' ? input(m, { buttons: 1, lx: 999, ly: 0, cx: 0, cy: 0 }) : input(m));
+  });
+  provider.assignSeat(0, { endpoint: mem.endpoint, observationSchema: LANE_PILOT_SCHEMA });
+  provider.dispatch(0, step(0));
+  assert.equal(provider.collect(0, 0).source, 'neutral-invalid');
+  assert.equal(provider.seatInfo(0).consecutiveInvalid, 1);
+  mode = 'good';
+  provider.dispatch(0, step(1));
+  assert.equal(provider.collect(0, 1).source, 'bot');
+  assert.equal(provider.seatInfo(0).consecutiveInvalid, 0);
+  mode = 'bad';
+  provider.dispatch(0, step(2));
+  provider.collect(0, 2);
+  provider.dispatch(0, step(4));
+  provider.collect(0, 5); // skipped frame 4 with an invalid reply
+  assert.equal(provider.seatInfo(0).status, 'disabled');
+  assert.equal(provider.seatInfo(0).disabledReason, 'invalid-reply-limit');
+  await provider.close();
+});
+
+test('late and duplicate replies never leak into a later frame or another seat', async () => {
+  let now = 0;
+  const provider = createBotControllerProvider({ clock: () => now, defaultDeadlineMs: 10 });
+  const steps: Extract<HostToBotMessage, { kind: 'bot.step' }>[] = [];
+  const slow = createMemoryEndpoint((m) => {
+    if (m.kind === 'bot.step') steps.push(m);
+  });
+  const fast = createMemoryEndpoint(echoBot);
+  provider.assignSeat(0, { endpoint: slow.endpoint, observationSchema: LANE_PILOT_SCHEMA });
+  provider.assignSeat(1, { endpoint: fast.endpoint, observationSchema: LANE_PILOT_SCHEMA });
+
+  provider.dispatch(0, step(0));
+  provider.dispatch(1, step(0));
+  now = 20;
+  slow.emitMessage(input(steps[0]!)); // past deadline
+  const f0 = provider.collectFrame(0, [0, 1]);
+  assert.deepEqual(f0.pads[0], NEUTRAL_PAD);
+  assert.equal(f0.decisions[0]!.source, 'neutral-timeout');
+  assert.equal(f0.decisions[1]!.source, 'bot');
+
+  provider.dispatch(0, step(1));
+  provider.dispatch(1, step(1));
+  slow.emitMessage(input(steps[0]!)); // frame-0 straggler while frame 1 is pending
+  slow.emitMessage(input(steps[1]!));
+  slow.emitMessage(input(steps[1]!, { buttons: 2, lx: 0, ly: 0, cx: 0, cy: 0 })); // duplicate, different pad
+  const f1 = provider.collectFrame(1, [0, 1]);
+  assert.equal(f1.decisions[0]!.source, 'bot');
+  assert.equal(f1.pads[0]!.buttons, 1);
+  const s0 = provider.seatInfo(0).stats;
+  assert.equal(s0.lateReplies, 2);
+  assert.equal(s0.staleFrames, 1);
+  assert.equal(s0.duplicateReplies, 1);
+  assert.deepEqual(provider.seatInfo(1).stats, {
+    ...provider.seatInfo(1).stats,
+    lateReplies: 0,
+    duplicateReplies: 0,
+    staleFrames: 0,
+  });
+  await provider.close();
+});
+
+test('a bot that crashes or closes while handling init or a step ends only its own seat', async () => {
+  const provider = createBotControllerProvider({ clock: () => 0 });
+  const closesOnInit = createMemoryEndpoint((m, ctx) => {
+    if (m.kind === 'bot.init') ctx.close(1);
+  });
+  const closesOnStep = createMemoryEndpoint((m, ctx) => {
+    if (m.kind === 'bot.step') ctx.close(2);
+  });
+  const throwsOnStep = createMemoryEndpoint((m) => {
+    if (m.kind === 'bot.step') throw new Error('bot blew up');
+  });
+  const healthy = createMemoryEndpoint(echoBot);
+  provider.assignSeat(0, { endpoint: closesOnInit.endpoint, observationSchema: LANE_PILOT_SCHEMA });
+  provider.assignSeat(1, { endpoint: closesOnStep.endpoint, observationSchema: LANE_PILOT_SCHEMA });
+  provider.assignSeat(2, { endpoint: throwsOnStep.endpoint, observationSchema: LANE_PILOT_SCHEMA });
+  provider.assignSeat(3, { endpoint: healthy.endpoint, observationSchema: LANE_PILOT_SCHEMA });
+
+  assert.equal(provider.seatInfo(0).status, 'crashed');
+  assert.equal(provider.seatInfo(0).disabledReason, 'exit-1');
+  const r1 = provider.dispatch(1, step(0));
+  assert.deepEqual([r1.ok, r1.ok ? null : r1.reason], [false, 'crashed']);
+  const r2 = provider.dispatch(2, step(0));
+  assert.deepEqual([r2.ok, r2.ok ? null : r2.reason], [false, 'post-failed']);
+  assert.equal(provider.dispatch(3, step(0)).ok, true);
+  const frame = provider.collectFrame(0);
+  assert.deepEqual(
+    frame.decisions.map((d) => d.source),
+    ['neutral-crashed', 'neutral-crashed', 'neutral-crashed', 'bot'],
+  );
+  assert.equal(provider.seatInfo(3).status, 'active');
+  await provider.close();
+});
+
+test('hostile messages and throwing endpoint hooks are contained to their seat', async () => {
+  const provider = createBotControllerProvider({ clock: () => 0 });
+  const hostile = createMemoryEndpoint(undefined, { clone: false });
+  const healthy = createMemoryEndpoint(echoBot);
+  const subscribeThrows = createMemoryEndpoint();
+  const badSubscribe = {
+    ...subscribeThrows.endpoint,
+    onClose() {
+      throw new Error('cannot subscribe');
+    },
+  };
+  provider.assignSeat(0, { endpoint: hostile.endpoint, observationSchema: LANE_PILOT_SCHEMA });
+  provider.assignSeat(1, { endpoint: healthy.endpoint, observationSchema: LANE_PILOT_SCHEMA });
+  provider.assignSeat(2, { endpoint: badSubscribe, observationSchema: LANE_PILOT_SCHEMA });
+  assert.equal(provider.seatInfo(2).status, 'crashed');
+  assert.equal(provider.seatInfo(2).disabledReason, 'subscribe-failed');
+  assert.equal(subscribeThrows.listenerCount(), 0);
+
+  provider.dispatch(0, step(0));
+  provider.dispatch(1, step(0));
+  const trap = new Proxy(
+    {},
+    {
+      ownKeys() {
+        throw new Error('trap');
+      },
+    },
+  );
+  assert.doesNotThrow(() => hostile.emitMessage(trap));
+  const frame = provider.collectFrame(0, [0, 1]);
+  assert.equal(frame.decisions[0]!.source, 'neutral-invalid');
+  assert.equal(frame.decisions[1]!.source, 'bot');
+  assert.equal(provider.seatInfo(0).stats.malformedMessages, 1);
+  await provider.close();
+});
+
+test('endpoint listeners: a throwing subscriber does not starve the others', () => {
+  const mem = createMemoryEndpoint();
+  const seen: number[] = [];
+  mem.endpoint.onMessage(() => {
+    seen.push(1);
+    throw new Error('first');
+  });
+  mem.endpoint.onMessage(() => seen.push(2));
+  assert.throws(() => mem.emitMessage({}), /first/);
+  assert.deepEqual(seen, [1, 2]);
+});
+
+test('node endpoint: refuses posts to an exited thread and keeps an error listener after terminate', async () => {
+  const posted: HostToBotMessage[] = [];
+  let threadId = 7;
+  // Only the parts of Worker the endpoint touches; Object.create is untyped.
+  const worker: NodeWorker = Object.create(EventEmitter.prototype, {
+    threadId: { get: () => threadId },
+    postMessage: { value: (message: HostToBotMessage) => posted.push(message) },
+    terminate: { value: () => Promise.resolve(0) },
+  });
+  const endpoint = createNodeWorkerEndpoint(worker);
+  const msg = { version: PROTOCOL_VERSION, kind: 'bot.stop', seat: 0, generation: 1, reason: 'x' } as const;
+  endpoint.postMessage(msg);
+  assert.equal(posted.length, 1);
+  threadId = -1;
+  assert.throws(() => endpoint.postMessage(msg), /exited/);
+  await endpoint.terminate();
+  assert.equal(worker.listenerCount('error') >= 1, true);
+  assert.doesNotThrow(() => worker.emit('error', new Error('late')));
+  assert.equal(worker.listenerCount('message'), 0);
+});
+
+test('web worker errors stay local only when the seat handles them', () => {
+  const worker = Object.assign(new EventTarget(), { postMessage() {} });
+  const endpoint = createWebWorkerEndpoint(worker);
+  const fail = () => worker.dispatchEvent(new Event('error', { cancelable: true }));
+  assert.equal(fail(), true, 'unobserved errors still reach the browser');
+  let handled = 0;
+  endpoint.onError?.(() => {
+    handled++;
+    endpoint.terminate?.();
+  });
+  assert.equal(fail(), false, 'the browser must not report a handled pilot fault as an uncaught page error');
+  assert.equal(handled, 1);
+  assert.equal(fail(), true, 'termination removed the listener');
+  assert.equal(handled, 1);
+});

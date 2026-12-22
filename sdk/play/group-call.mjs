@@ -1,0 +1,456 @@
+// One capture per player. Only signaling travels through the room's existing
+// ordered channels. Each opted-in pair gets its own direct media connection.
+import { selectedRoute, routeCounts } from './routes.mjs';
+import {
+  cameraControl,
+  cameraConstraints,
+  captureMedia,
+  captureErrorMessage,
+  receiveOnlyControl,
+  validCallSdp,
+  validTier,
+  watchRemoteVideo,
+} from './camera.mjs';
+const capture = { audio: true, video: cameraConstraints };
+const stop = (stream) => stream?.getTracks().forEach((track) => track.stop());
+const liveTrack = (stream, kind) =>
+  stream?.getTracks?.().find((t) => t.kind === kind && t.readyState === 'live') ?? null;
+const maxSdp = 32768;
+const validSdp = (sdp) => validCallSdp(sdp, maxSdp);
+export function createGroupCall({
+  seat,
+  send,
+  localVideo,
+  remoteVideos,
+  onState,
+  videoFloor = 0,
+  iceServers = [],
+  nameOf = null,
+}) {
+  const peers = new Map();
+  let current,
+    nextId = 0,
+    closed = false,
+    counters = {},
+    faults = 0;
+  const all = () => Array.from(peers.values());
+  const live = () => all().filter((p) => p.link?.live).length;
+  for (const video of remoteVideos.values()) video.parentElement.hidden = true;
+
+  function show(error) {
+    const count = live();
+    const invited = !closed && !error && !current && all().some((p) => p.id);
+    const needsPlay = all().some((p) => p.link?.blocked);
+    let phase = 'idle',
+      message = invited
+        ? 'Other players are in video chat.'
+        : 'Join to share your camera and mic with everyone in video chat.';
+    if (closed) {
+      phase = 'closed';
+      message = 'Video chat ended.';
+    } else if (error) {
+      phase = 'error';
+      message = error;
+    } else if (current) {
+      if (!current.stream) {
+        phase = 'requesting';
+        message = 'Allow camera and microphone access.';
+      } else if (count) {
+        phase = 'live';
+        message = 'Video chat · ' + (count + 1) + ' players';
+      } else if (all().some((p) => p.link)) {
+        phase = 'connecting';
+        message = 'Connecting video chat…';
+      } else {
+        phase = 'waiting';
+        message = current.voiceOnly
+          ? 'Camera unavailable — joined with voice only. Waiting for others.'
+          : 'Preview only. Waiting for others to join.';
+      }
+    }
+    onState({
+      phase,
+      message: needsPlay ? 'Tap to play incoming video and sound.' : message,
+      joined: !!current,
+      muted: !!current?.muted,
+      invited,
+      needsPlay,
+    });
+  }
+  function transmit(p, payload) {
+    try {
+      return send(p.seat, payload) !== false;
+    } catch {
+      return false;
+    }
+  }
+  function detach(p) {
+    const link = p.link;
+    if (!link) return;
+    p.link = null;
+    clearTimeout(link.deadline);
+    link.cancelGather?.();
+    link.videoLink?.close();
+    link.pc?.close();
+    stop(link.incoming);
+    p.video.srcObject = null;
+    p.video.parentElement.hidden = true;
+  }
+  function leave(error) {
+    const s = current;
+    if (!s) return;
+    current = null;
+    clearTimeout(s.deadline);
+    clearInterval(s.poll);
+    stop(s.stream);
+    localVideo.srcObject = null;
+    for (const p of all()) {
+      if (s.stream) transmit(p, { kind: 'leave', id: s.id });
+      detach(p);
+    }
+    show(error);
+  }
+  function refresh() {
+    // Once a call has had company, don't leave a lone camera running. One
+    // departing player must not disconnect the rest of the group.
+    if (current && (!peers.size || (current.hadCompany && !all().some((p) => p.id && !p.failed)))) leave();
+    else show();
+  }
+
+  async function play(p) {
+    const link = p.link;
+    if (!link || !p.video.srcObject) return;
+    try {
+      await p.video.play();
+      link.blocked = false;
+    } catch {
+      link.blocked = true;
+    }
+    if (p.link === link) show();
+  }
+  async function sample(p) {
+    const link = p.link;
+    if (!link?.live || link.sampling) return;
+    link.sampling = true;
+    try {
+      const report = await link.pc.getStats();
+      if (p.link !== link) return;
+      link.path = selectedRoute(report);
+      link.videoLink?.observe(report);
+      // Accumulate deltas to retain history when a player leaves or rejoins.
+      const add = (key, n) => {
+        if (!Number.isFinite(n)) return;
+        counters[key] = (counters[key] ?? 0) + Math.max(0, n - (link.last[key] ?? 0));
+        link.last[key] = n;
+      };
+      let decodedVideoFrames;
+      for (const row of report.values()) {
+        if (row.type !== 'inbound-rtp') continue;
+        if (row.kind === 'video') {
+          decodedVideoFrames = row.framesDecoded;
+          add('callVideoFrames', row.framesDecoded);
+          add('callVideoDrops', row.framesDropped);
+          add('callVideoFreezes', row.freezeCount);
+        } else if (row.kind === 'audio') {
+          add('callAudioSamples', row.totalSamplesReceived);
+          add('callAudioConcealed', row.concealedSamples);
+        }
+      }
+      if (watchRemoteVideo((link.videoWatch ??= {}), p.video, decodedVideoFrames, () => play(p), link.blocked)) {
+        counters.callVideoRecoveries = (counters.callVideoRecoveries ?? 0) + 1;
+      }
+    } catch {
+      // Stats collection must never affect play.
+    } finally {
+      link.sampling = false;
+    }
+  }
+  function failed(p, link, notify = true) {
+    if (p.link !== link || !current) return;
+    if (notify) {
+      faults++;
+      transmit(p, { kind: 'drop', id: current.id, to: p.id });
+    }
+    p.failed = true;
+    detach(p);
+    if (!all().some((other) => other.id && !other.failed)) leave('Video chat interrupted. Join again to retry.');
+    else show();
+  }
+
+  async function describe(p, link, description) {
+    const pc = link.pc;
+    try {
+      if (description) await pc.setRemoteDescription(description);
+      if (p.link !== link || description?.type === 'answer') return;
+      await pc.setLocalDescription();
+      if (p.link !== link) return;
+      // Send one complete description per direction, without a separate
+      // signaling server or a burst of candidate messages in the input queue.
+      if (pc.iceGatheringState !== 'complete')
+        await new Promise((resolve) => {
+          function done() {
+            clearTimeout(timer);
+            pc.onicegatheringstatechange = null;
+            link.cancelGather = null;
+            resolve();
+          }
+          const timer = setTimeout(done, 3000);
+          link.cancelGather = done;
+          pc.onicegatheringstatechange = () => {
+            if (pc.iceGatheringState === 'complete') done();
+          };
+        });
+      if (p.link !== link) return;
+      const { sdp } = pc.localDescription;
+      if (!validSdp(sdp) || !transmit(p, { kind: 'description', id: current.id, to: p.id, sdp })) failed(p, link);
+    } catch {
+      failed(p, link);
+    }
+  }
+
+  function connect(p) {
+    const s = current;
+    if (!s?.stream || !p.id || p.link || p.failed) return;
+    s.hadCompany = true;
+    const link = (p.link = { last: {} });
+    try {
+      const pc = (link.pc = new RTCPeerConnection({ iceServers }));
+      link.deadline = setTimeout(() => failed(p, link), 20000);
+      pc.ontrack = ({ track }) => {
+        if (p.link !== link || !['audio', 'video'].includes(track.kind)) return;
+        const stream = (link.incoming ??= new MediaStream());
+        if (stream.getTracks().some((t) => t.kind === track.kind)) return;
+        stream.addTrack(track);
+        track.onended = () => failed(p, link);
+        p.video.muted = false;
+        p.video.playsInline = true;
+        if (p.video.srcObject !== stream) p.video.srcObject = stream;
+        p.video.parentElement.hidden = false;
+        void play(p);
+      };
+      pc.onconnectionstatechange = () => {
+        if (p.link !== link) return;
+        if (['failed', 'disconnected', 'closed'].includes(pc.connectionState)) return failed(p, link);
+        if (pc.connectionState !== 'connected' || link.live) return;
+        link.live = true;
+        clearTimeout(link.deadline);
+        clearTimeout(s.deadline);
+        link.videoLink =
+          s.camera && link.sender
+            ? s.camera.attach(
+                link.sender,
+                (tier) => transmit(p, { kind: 'quality', id: s.id, to: p.id, tier }),
+                link.remoteTier,
+              )
+            : null;
+        if (!s.camera && s.rxBudget?.tier) {
+          transmit(p, { kind: 'quality', id: s.id, to: p.id, tier: s.rxBudget.tier });
+        }
+        void sample(p);
+        show();
+      };
+      for (const track of s.stream.getTracks()) {
+        const sender = pc.addTrack(track, s.stream);
+        if (track.kind === 'video') link.sender = sender;
+      }
+      if (s.voiceOnly) pc.addTransceiver?.('video', { direction: 'recvonly' });
+      // The lower seat always offers, including guest-to-guest pairs.
+      if (seat < p.seat) void describe(p, link);
+    } catch {
+      failed(p, link);
+    }
+  }
+
+  function announce(p) {
+    if (!current?.stream) return;
+    if (!transmit(p, { kind: 'ready', id: current.id })) {
+      p.failed = true;
+      faults++;
+      return;
+    }
+    connect(p);
+  }
+  function receive(from, payload) {
+    const p = peers.get(from);
+    if (closed || !p || !Number.isSafeInteger(payload?.id) || payload.id <= 0) return;
+    const { kind, id, to, sdp } = payload;
+    // A new attempt must follow the previous Leave. A repeated Ready may
+    // never replace a healthy link or force another negotiation.
+    if (kind === 'ready' && id > p.seen && (!p.id || p.failed)) {
+      p.seen = p.id = id;
+      p.failed = false;
+      if (current) current.hadCompany = true;
+      // A new member can arrive after our first announcement. Echo just once
+      // for each new remote Join, even if messages cross in flight.
+      announce(p);
+      refresh();
+      return;
+    }
+    if (id !== p.id) return;
+    if (kind === 'leave') {
+      p.id = 0;
+      detach(p);
+      refresh();
+      return;
+    }
+    const link = p.link;
+    if (!link || to !== current?.id) return;
+    if (kind === 'quality' && validTier(payload.tier)) {
+      link.remoteTier = payload.tier;
+      link.videoLink?.limit(payload.tier);
+      return;
+    }
+    if (kind === 'drop') return failed(p, link, false);
+    if (kind !== 'description' || link.received || !validSdp(sdp)) return;
+    link.received = true;
+    void describe(p, link, { type: seat < from ? 'answer' : 'offer', sdp });
+  }
+
+  function setPeers(seats) {
+    if (closed) return;
+    const allowed = new Set(
+      seats.filter((n) => Number.isInteger(n) && n >= 1 && n <= 4 && n !== seat && remoteVideos.has(n)),
+    );
+    for (const [n, p] of peers)
+      if (!allowed.has(n)) {
+        peers.delete(n);
+        detach(p);
+      }
+    for (const n of allowed)
+      if (!peers.has(n)) {
+        const p = { seat: n, video: remoteVideos.get(n), seen: 0, id: 0 };
+        peers.set(n, p);
+        announce(p);
+      }
+    refresh();
+  }
+
+  async function join() {
+    if (closed || current || !peers.size) return;
+    const s = (current = { id: ++nextId, muted: false, hadCompany: all().some((p) => p.id) });
+    for (const p of all()) p.failed = false;
+    counters = {};
+    show();
+    s.deadline = setTimeout(() => {
+      if (current === s) leave('Video chat timed out. Join again to retry.');
+    }, 120000);
+    try {
+      const stream = await captureMedia(capture);
+      if (current !== s) return stop(stream);
+      s.stream = stream;
+      if (!stream.getAudioTracks().length) throw Error();
+      s.voiceOnly = !stream.getVideoTracks().length;
+      for (const track of stream.getTracks()) {
+        if (track.readyState === 'ended') throw Error();
+        if (track.kind === 'audio') track.enabled = !s.muted;
+        track.onended = () => {
+          if (current !== s) return;
+          faults++;
+          leave('Camera or microphone disconnected.');
+        };
+      }
+      s.camera = s.voiceOnly ? null : cameraControl(stream.getVideoTracks()[0], true, { floorTier: videoFloor });
+      s.rxBudget = s.voiceOnly
+        ? receiveOnlyControl(
+            (tier) => {
+              if (current !== s) return;
+              for (const p of peers.values()) {
+                if (p.link?.live) transmit(p, { kind: 'quality', id: s.id, to: p.id, tier });
+              }
+            },
+            { floorTier: videoFloor },
+          )
+        : null;
+      localVideo.muted = true;
+      localVideo.playsInline = true;
+      localVideo.srcObject = stream;
+      localVideo.play().catch(() => {});
+      s.poll = setInterval(() => {
+        for (const p of peers.values()) void sample(p);
+      }, 1000);
+      for (const p of all()) announce(p);
+      if (current !== s) return;
+      if (all().every((p) => p.failed)) return leave('Video chat unavailable. Join again to retry.');
+      refresh();
+    } catch (error) {
+      if (current !== s) return;
+      faults++;
+      leave(captureErrorMessage(error));
+    }
+  }
+
+  return {
+    join,
+    localTrack: () => current?.stream?.getVideoTracks()[0] ?? null,
+    media() {
+      if (!current?.stream || !live()) return { live: false, participants: [] };
+      const participants = [
+        {
+          seat,
+          local: true,
+          name: nameOf?.(seat) || 'You',
+          video: liveTrack(current.stream, 'video'),
+          audio: liveTrack(current.stream, 'audio'),
+          stream: current.stream,
+          muted: !!current.muted,
+        },
+      ];
+      for (const p of peers.values()) {
+        if (!p.link?.live || !p.link.incoming) continue;
+        participants.push({
+          seat: p.seat,
+          local: false,
+          name: nameOf?.(p.seat) || 'Player ' + p.seat,
+          video: liveTrack(p.link.incoming, 'video'),
+          audio: liveTrack(p.link.incoming, 'audio'),
+          stream: p.link.incoming,
+          muted: false,
+        });
+      }
+      participants.sort((a, b) => a.seat - b.seat);
+      return { live: true, split: 'quad', participants };
+    },
+    receive,
+    setPeers,
+    leave: () => leave(),
+    play: () => Promise.all(all().map(play)),
+    mute(value) {
+      if (!current) return;
+      current.muted = !!value;
+      current.stream?.getAudioTracks().forEach((t) => {
+        t.enabled = !current.muted;
+      });
+      show();
+    },
+    observe(data, ms) {
+      if (live()) {
+        current?.camera?.observe(data, ms);
+        current?.rxBudget?.observe(data, ms);
+      }
+    },
+    stats() {
+      const count = live();
+      return {
+        ...counters,
+        ...(current?.camera?.stats() ?? current?.rxBudget?.stats()),
+        ...routeCounts(
+          'call',
+          all()
+            .filter((p) => p.link?.live)
+            .map((p) => p.link.path),
+        ),
+        callPeers: count,
+        callLive: Number(count > 0),
+        callMuted: Number(!!current?.muted),
+        callFaults: faults,
+      };
+    },
+    close() {
+      if (closed) return;
+      closed = true;
+      leave();
+      for (const p of peers.values()) detach(p);
+      peers.clear();
+    },
+  };
+}

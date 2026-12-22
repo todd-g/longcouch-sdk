@@ -1,0 +1,297 @@
+import assert from 'node:assert/strict';
+import { test } from 'node:test';
+import { setImmediate as tick } from 'node:timers/promises';
+import { videoBudget, cameraControl, captureErrorMessage, watchRemoteVideo } from './camera.mjs';
+import { sanitize } from './metrics.mjs';
+const fast = { phase: 'play', steps: 60, tickHz: 60, p95: 7, p50: 5, overBudget: 0, gap: 18 };
+const slow = { ...fast, p95: 15 };
+function observe(camera, s, n) {
+  for (let i = 0; i < n; i++) camera.observe(s, 1000);
+}
+test('waits for sustained local pressure and restores quality slowly, ignoring peer stalls and interruptions', () => {
+  const changes = [];
+  const policy = videoBudget((n) => changes.push(n));
+  for (const s of [{ phase: 'lobby' }, { phase: 'pause' }, { hidden: 1 }, { steps: 1 }]) {
+    observe(policy, slow, 2);
+    observe(policy, { ...slow, ...s }, 4);
+  }
+  observe(policy, { ...fast, tickHz: 30, gap: 300 }, 6);
+  observe(policy, slow, 2);
+  policy.observe(slow, 3500);
+  assert.deepEqual(changes, []);
+  observe(policy, slow, 9);
+  assert.deepEqual(changes, [1, 2]);
+  observe(policy, fast, 14);
+  observe(policy, slow, 1);
+  observe(policy, fast, 14);
+  assert.deepEqual(changes, [1, 2]);
+  observe(policy, fast, 17);
+  assert.deepEqual(changes, [1, 2, 1, 0]);
+});
+test('dropped clip frames only count when new and accompanied by scheduling delays', () => {
+  const camera = videoBudget(() => {});
+  observe(camera, { ...fast, clipActive: 1, clipDropped: 40, gap: 50 }, 10);
+  assert.equal(camera.stats().callTier, 0);
+  for (let i = 1; i <= 3; i++) camera.observe({ ...fast, clipActive: 1, clipDropped: 40 + i, gap: 40 }, 1000);
+  assert.equal(camera.stats().callTier, 1);
+});
+function sender() {
+  const caps = [];
+  return {
+    caps,
+    getParameters: () => ({ encodings: [{}] }),
+    async setParameters(p) {
+      caps.push(p.encodings[0]);
+    },
+  };
+}
+test('receiver limit is per link, cannot raise a local limit or change capture, and ignores invalid levels', async () => {
+  const requests = [],
+    rates = [];
+  const a = sender(),
+    b = sender();
+  const camera = cameraControl(
+    { getSettings: () => ({ height: 720 }), applyConstraints: (c) => rates.push(c.frameRate.ideal) },
+    true,
+  );
+  const one = camera.attach(a, (tier) => requests.push(tier));
+  camera.attach(b, (tier) => requests.push(tier));
+  for (const n of [2.5, 4, '2', -1, null]) one.limit(n);
+  assert.equal(a.caps.length, 1);
+  one.limit(3);
+  await tick();
+  assert.equal(a.caps.at(-1).scaleResolutionDownBy, 10);
+  assert.equal(a.caps.at(-1).maxFramerate, 3);
+  assert.equal(a.caps.at(-1).maxBitrate, 25000);
+  one.limit(2);
+  await tick();
+  assert.equal(a.caps.at(-1).scaleResolutionDownBy, 8);
+  assert.equal(a.caps.at(-1).maxFramerate, 5);
+  assert.equal(b.caps.at(-1).maxBitrate, 100000);
+  assert.deepEqual(rates, []);
+  observe(camera, slow, 3);
+  await tick();
+  assert.deepEqual(requests, [1, 1]);
+  assert.deepEqual(rates, [7]);
+  assert.equal(b.caps.at(-1).maxFramerate, 7);
+  one.limit(0);
+  await tick();
+  assert.equal(a.caps.at(-1).maxFramerate, 7);
+  one.close();
+  observe(camera, slow, 3);
+  await tick();
+  assert.equal(a.caps.at(-1).maxFramerate, 7);
+  assert.deepEqual(requests, [1, 1, 2]);
+});
+test('serialize changes and keep the last request, even on browser fallback', async () => {
+  const camera = cameraControl({});
+  const a = sender();
+  let release;
+  a.setParameters = async (p) => {
+    if (p.encodings[0].scaleResolutionDownBy) throw Error();
+    a.caps.push(p.encodings[0]);
+    if (a.caps.length === 1)
+      await new Promise((resolve) => {
+        release = resolve;
+      });
+  };
+  const link = camera.attach(a, () => {});
+  await tick();
+  link.limit(1);
+  link.limit(2);
+  assert.equal(a.caps.length, 1);
+  release();
+  await tick();
+  assert.deepEqual(
+    a.caps.map((c) => c.maxBitrate),
+    [150000, 45000],
+  );
+  assert.equal(camera.stats().callBasicCaps, 1);
+  assert.equal(camera.stats().callRateErrors, 0);
+});
+test('report actual outbound measurements without labels and survive unsupported cameras', async () => {
+  const camera = cameraControl({
+    applyConstraints() {
+      throw Error();
+    },
+  });
+  const link = camera.attach({}, () => {});
+  observe(camera, slow, 3);
+  await tick();
+  const row = { type: 'outbound-rtp', kind: 'video', frameHeight: 90, deviceId: 'private' };
+  link.observe([{ ...row, framesEncoded: 9, bytesSent: 1000, timestamp: 1200 }]);
+  link.observe([{ ...row, framesEncoded: 14, bytesSent: 3000, timestamp: 2200 }]);
+  const s = sanitize({ phase: 'play', ...camera.stats() });
+  assert.ok(s.callRateErrors >= 2);
+  assert.equal(s.callTxHeight, 90);
+  assert.equal(s.callTxFps, 5);
+  assert.equal(s.callTxKbps, 16);
+  assert.ok(!JSON.stringify(s).includes('private'));
+});
+
+test('count persistent rate misses without mistaking the transition interval for a failure', async () => {
+  const constraints = [];
+  const camera = cameraControl({
+    async applyConstraints(c) {
+      constraints.push(c.frameRate);
+      if (c.frameRate.max) throw Error('fixed rate');
+    },
+  });
+  const link = camera.attach(sender(), () => {});
+  observe(camera, slow, 3);
+  await tick();
+  assert.deepEqual(constraints, [{ ideal: 7, max: 7 }, { ideal: 7 }]);
+  const sample = (n, framesEncoded) =>
+    link.observe([{ type: 'outbound-rtp', kind: 'video', timestamp: n * 1000, framesEncoded }]);
+  sample(0, 0);
+  sample(1, 10);
+  assert.equal(camera.stats().callOverCap, 0);
+  sample(2, 20);
+  assert.equal(camera.stats().callOverCap, 1);
+  sample(3, 27);
+  assert.equal(camera.stats().callOverCap, 0);
+  assert.equal(camera.stats().callRateErrors, 0);
+});
+
+test('severe sustained local pressure reaches ultra-light tier 3 and recovers even when another peer slows room Hz', () => {
+  const changes = [];
+  const policy = videoBudget((n) => changes.push(n));
+  const severe = { ...fast, p95: 19.5, overBudget: 5, tickHz: 54 };
+  observe(policy, severe, 10);
+  assert.deepEqual(changes, [1, 2, 3]);
+  assert.equal(policy.stats().callTargetFps, 3);
+  // A locally idle peer recovers even if another player caps room speed to 53 Hz.
+  const peerPaced = { ...fast, tickHz: 53, p95: 8, p50: 5, overBudget: 0, backlog: 0 };
+  observe(policy, peerPaced, 10);
+  assert.deepEqual(changes, [1, 2, 3, 2]);
+  // A single neutral sample pauses recovery instead of erasing accumulated spare time.
+  observe(policy, peerPaced, 10);
+  observe(policy, { ...peerPaced, p95: 12.2 }, 1);
+  observe(policy, peerPaced, 5);
+  assert.deepEqual(changes, [1, 2, 3, 2, 1]);
+  observe(policy, peerPaced, 15);
+  assert.deepEqual(changes, [1, 2, 3, 2, 1, 0]);
+});
+
+test('per-link network congestion reduces only the congested peer without changing capture or healthy peers', async () => {
+  const rates = [];
+  const a = sender(),
+    b = sender();
+  const camera = cameraControl(
+    { getSettings: () => ({ height: 180 }), applyConstraints: (c) => rates.push(c.frameRate.ideal) },
+    true,
+  );
+  const congested = camera.attach(a, () => {});
+  const healthy = camera.attach(b, () => {});
+  await tick();
+  const pushStats = (link, sec, rttSec, reason = 'none') =>
+    link.observe([
+      { type: 'transport', selectedCandidatePairId: 'pair1' },
+      { type: 'candidate-pair', id: 'pair1', state: 'succeeded', nominated: true, currentRoundTripTime: rttSec },
+      {
+        type: 'outbound-rtp',
+        kind: 'video',
+        timestamp: sec * 1000,
+        framesEncoded: sec * 5,
+        bytesSent: sec * 5000,
+        frameHeight: 180,
+        qualityLimitationReason: reason,
+      },
+    ]);
+  // Prime timestamps on both links.
+  pushStats(congested, 0, 0.02);
+  pushStats(healthy, 0, 0.02);
+  // 3 seconds of high RTT on link A steps only link A down to tier 1, leaving link B and local capture untouched.
+  for (let s = 1; s <= 3; s++) {
+    pushStats(congested, s, 0.16);
+    pushStats(healthy, s, 0.02);
+  }
+  await tick();
+  assert.equal(camera.stats().callTier, 0);
+  assert.equal(camera.stats().callNetTier, 1);
+  assert.equal(camera.stats().callSendTier, 1);
+  assert.equal(a.caps.at(-1).maxFramerate, 7);
+  assert.equal(b.caps.at(-1).maxFramerate, 10);
+  assert.deepEqual(rates, []);
+  // Clear link for 10 seconds restores link A back to tier 0.
+  for (let s = 4; s <= 14; s++) pushStats(congested, s, 0.03);
+  await tick();
+  assert.equal(camera.stats().callNetTier, 0);
+  assert.equal(a.caps.at(-1).maxFramerate, 10);
+});
+
+test('floorTier starts local capture and sends at the chosen floor and never recovers above it', async () => {
+  const requests = [],
+    rates = [];
+  const a = sender();
+  const camera = cameraControl(
+    { getSettings: () => ({ height: 180 }), applyConstraints: (c) => rates.push(c.frameRate.ideal) },
+    true,
+    { floorTier: 2 },
+  );
+  camera.attach(a, (tier) => requests.push(tier));
+  await tick();
+  assert.equal(camera.stats().callTier, 2);
+  assert.deepEqual(rates, [5]);
+  assert.deepEqual(requests, [2]);
+  assert.equal(a.caps.at(-1).maxFramerate, 5);
+  observe(camera, fast, 30);
+  await tick();
+  assert.equal(camera.stats().callTier, 2);
+});
+
+test('captureErrorMessage distinguishes busy/missing devices from permission denials', () => {
+  assert.match(captureErrorMessage({ name: 'NotReadableError' }), /in use or unavailable/i);
+  assert.match(captureErrorMessage({ name: 'NotFoundError' }), /no camera or microphone found/i);
+  assert.match(captureErrorMessage({ name: 'NotAllowedError' }), /access/i);
+});
+
+test('watchRemoteVideo resumes silently paused video and kicks stalled decoders with a cooldown', () => {
+  const track = { kind: 'video', readyState: 'live', muted: false };
+  const stream = { getVideoTracks: () => [track] };
+  let plays = 0;
+  let rebinds = 0;
+  let currentSrc = stream;
+  const vid = {
+    paused: false,
+    get srcObject() {
+      return currentSrc;
+    },
+    set srcObject(next) {
+      if (next === null) rebinds++;
+      currentSrc = next;
+    },
+  };
+  const play = () => {
+    plays++;
+    vid.paused = false;
+  };
+  const state = {};
+
+  // Silent Safari pause -> immediate play() recovery unless autoplay-blocked.
+  vid.paused = true;
+  assert.equal(watchRemoteVideo(state, vid, 10, play, true), false);
+  assert.equal(plays, 0);
+  assert.equal(watchRemoteVideo(state, vid, 10, play, false), true);
+  assert.equal(plays, 1);
+
+  // Advancing frames never trigger recovery.
+  assert.equal(watchRemoteVideo(state, vid, 10, play, false), false);
+  assert.equal(watchRemoteVideo(state, vid, 20, play, false), false);
+
+  // 6 consecutive stalled ticks at framesDecoded === 20 trigger one srcObject rebind + play().
+  for (let i = 0; i < 5; i++) assert.equal(watchRemoteVideo(state, vid, 20, play, false), false);
+  assert.equal(watchRemoteVideo(state, vid, 20, play, false), true);
+  assert.equal(rebinds, 1);
+  assert.equal(plays, 2);
+  assert.equal(vid.srcObject, stream);
+
+  // Cooldown suppresses repeated kicks even if still stalled.
+  for (let i = 0; i < 15; i++) assert.equal(watchRemoteVideo(state, vid, 20, play, false), false);
+  assert.equal(rebinds, 1);
+
+  // Muted track never triggers decoder kick.
+  track.muted = true;
+  for (let i = 0; i < 8; i++) assert.equal(watchRemoteVideo(state, vid, 20, play, false), false);
+  assert.equal(rebinds, 1);
+});

@@ -1,0 +1,203 @@
+// Only wrap already-constructed local workers or memory endpoints. Workers
+// isolate scheduling, not permissions. Replies stay unknown until decoded.
+// A structural type keeps browser consumers independent of Node declarations.
+interface NodeWorker {
+  readonly threadId: number;
+  postMessage(message: HostToBotMessage): void;
+  on(event: 'exit', listener: (code: number) => void): unknown;
+  on(event: 'message' | 'messageerror' | 'error', listener: (value: unknown) => void): unknown;
+  off(event: 'exit', listener: (code: number) => void): unknown;
+  off(event: 'message' | 'messageerror', listener: (value: unknown) => void): unknown;
+  terminate(): Promise<number>;
+}
+import type { BotEndpoint, BotMessageListener, HostToBotMessage } from './protocol.mts';
+
+function listeners<T>() {
+  const handlers = new Set<(value: T) => void>();
+  let closed = false;
+  return {
+    subscribe(handler: (value: T) => void) {
+      if (closed) return () => {};
+      handlers.add(handler);
+      return () => {
+        handlers.delete(handler);
+      };
+    },
+    emit(value: T) {
+      // A handler can unsubscribe itself or add a listener. Only listeners
+      // present at the start of this delivery should see the current message.
+      // A throwing handler must not starve the others; rethrow the first fault
+      // only after everyone has seen the message.
+      const snapshot = Array.from(handlers);
+      let failed = false;
+      let fault: unknown;
+      for (const handler of snapshot) {
+        try {
+          handler(value);
+        } catch (error) {
+          if (!failed) {
+            failed = true;
+            fault = error;
+          }
+        }
+      }
+      if (failed) throw fault;
+    },
+    close() {
+      closed = true;
+      handlers.clear();
+    },
+    get size() {
+      return handlers.size;
+    },
+  };
+}
+
+export function createNodeWorkerEndpoint(worker: NodeWorker): BotEndpoint {
+  const messages = listeners<unknown>();
+  const errors = listeners<unknown>();
+  const exits = listeners<number | undefined>();
+  let stopping: Promise<void> | null = null;
+  worker.on('message', messages.emit);
+  worker.on('messageerror', errors.emit);
+  worker.on('error', errors.emit);
+  worker.on('exit', exits.emit);
+  return {
+    postMessage(message) {
+      if (stopping) throw new Error('Bot endpoint is terminated');
+      // threadId is -1 once the thread is gone, possibly before 'exit' fires;
+      // posting then would drop silently and the seat would only time out.
+      if (worker.threadId < 0) throw new Error('Bot worker has exited');
+      worker.postMessage(message);
+    },
+    onMessage: messages.subscribe,
+    onError: errors.subscribe,
+    onClose: exits.subscribe,
+    terminate() {
+      if (stopping) return stopping;
+      messages.close();
+      errors.close();
+      exits.close();
+      worker.off('message', messages.emit);
+      worker.off('messageerror', errors.emit);
+      // Keep a (now empty) 'error' listener: an EventEmitter 'error' with no
+      // listener would throw an uncaught exception in the host.
+      worker.off('exit', exits.emit);
+      stopping = worker.terminate().then(() => undefined);
+      return stopping;
+    },
+  };
+}
+
+export interface WebWorkerLike {
+  postMessage(message: HostToBotMessage): void;
+  addEventListener(type: string, listener: EventListener): void;
+  removeEventListener(type: string, listener: EventListener): void;
+  terminate?(): void;
+  close?(): void;
+  start?(): void;
+}
+
+export function createWebWorkerEndpoint(target: WebWorkerLike): BotEndpoint {
+  const messages = listeners<unknown>();
+  const errors = listeners<unknown>();
+  let terminated = false;
+  const receive: EventListener = (event) => {
+    messages.emit('data' in event ? event.data : event);
+  };
+  const onError: EventListener = (event) => {
+    // The controller can detach itself synchronously on a crash. Only
+    // cancel the browser's duplicate report after successful delivery.
+    const observed = errors.size > 0;
+    errors.emit(event);
+    if (observed) event.preventDefault();
+  };
+  target.addEventListener('message', receive);
+  target.addEventListener('messageerror', errors.emit);
+  target.addEventListener('error', onError);
+  target.start?.();
+  return {
+    postMessage(message) {
+      if (terminated) throw new Error('Bot endpoint is terminated');
+      target.postMessage(message);
+    },
+    onMessage: messages.subscribe,
+    onError: errors.subscribe,
+    terminate() {
+      if (terminated) return;
+      terminated = true;
+      messages.close();
+      errors.close();
+      target.removeEventListener('message', receive);
+      target.removeEventListener('messageerror', errors.emit);
+      target.removeEventListener('error', onError);
+      target.terminate?.();
+      target.close?.();
+    },
+  };
+}
+
+export interface MemoryEndpointContext {
+  readonly reply: BotMessageListener;
+  readonly fail: (cause: unknown) => void;
+  readonly close: (code?: number) => void;
+}
+
+export interface MemoryEndpointHandle {
+  readonly endpoint: BotEndpoint;
+  readonly received: HostToBotMessage[];
+  readonly isTerminated: () => boolean;
+  readonly listenerCount: () => number;
+  readonly emitMessage: BotMessageListener;
+  readonly emitError: (cause: unknown) => void;
+  readonly emitClose: (code?: number) => void;
+}
+
+// Clone both directions by default so a test bot cannot mutate the host's copy.
+export function createMemoryEndpoint(
+  onHostMessage?: (message: HostToBotMessage, ctx: MemoryEndpointContext) => void,
+  options?: { readonly clone?: boolean; readonly onTerminate?: () => void | Promise<void> },
+): MemoryEndpointHandle {
+  const clone = options?.clone ?? true;
+  const messages = listeners<unknown>();
+  const errors = listeners<unknown>();
+  const exits = listeners<number | undefined>();
+  const received: HostToBotMessage[] = [];
+  let terminated = false;
+  const ctx: MemoryEndpointContext = {
+    reply(message) {
+      if (!terminated) messages.emit(clone ? structuredClone(message) : message);
+    },
+    fail: errors.emit,
+    close: (code) => exits.emit(code),
+  };
+  const endpoint: BotEndpoint = {
+    postMessage(message) {
+      if (terminated) throw new Error('Bot endpoint is terminated');
+      const delivered = clone ? structuredClone(message) : message;
+      received.push(delivered);
+      onHostMessage?.(delivered, ctx);
+    },
+    onMessage: messages.subscribe,
+    onError: errors.subscribe,
+    onClose: exits.subscribe,
+    terminate() {
+      if (terminated) return;
+      terminated = true;
+      messages.close();
+      errors.close();
+      exits.close();
+      return options?.onTerminate?.();
+    },
+  };
+
+  return {
+    endpoint,
+    received,
+    isTerminated: () => terminated,
+    listenerCount: () => messages.size + errors.size + exits.size,
+    emitMessage: ctx.reply,
+    emitError: ctx.fail,
+    emitClose: ctx.close,
+  };
+}

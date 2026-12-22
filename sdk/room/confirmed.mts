@@ -1,0 +1,112 @@
+export const RESULTS_EVERY_FRAMES = 8;
+import type { NoteState } from '../results/note.ts';
+import type { Read32 } from '../results/memory.ts';
+import { createResultsObserver, type ObserverState } from '../results/observer.ts';
+import type { GameReader, MomentDraft, ResultEvent } from '../results/types.ts';
+
+export type ConfirmedEvent = {
+  seq: number;
+  frame: number;
+  roundStart: number;
+  event: MomentDraft | { kind: 'match.completed'; result: ResultEvent['result'] };
+  /** How many views the game splits its picture into in this match, when its reader says (GameReader.views). */
+  views?: number;
+};
+
+export type ReaderCheckpoint = { game: string; through: number; seq: number; state: ObserverState };
+
+// The muted lab has one publisher per match. Frame is the boundary *after*
+// a tick. A step can repeat during rollback, but publication is irreversible.
+export function confirmedReader(
+  reader: GameReader,
+  publish: (message: ConfirmedEvent) => void,
+  resume?: ReaderCheckpoint,
+  makeObserver = createResultsObserver,
+) {
+  let results: ResultEvent[] = [];
+  const observer = makeObserver(reader, (event) => results.push(event));
+  if (resume) {
+    if (
+      resume.game !== reader.game ||
+      !Number.isSafeInteger(resume.through) ||
+      resume.through < 0 ||
+      !Number.isSafeInteger(resume.seq) ||
+      resume.seq < 0
+    )
+      throw Error('Invalid reader checkpoint');
+    observer.restore(resume.state);
+  }
+  let committed = observer.snapshot();
+  let through = resume?.through ?? 0;
+  let seq = resume?.seq ?? 0;
+  let head = through;
+  let correctedPolls = 0;
+  const pending = new Map<number, { state: typeof committed; results: ResultEvent[] }>();
+  return {
+    step(frame: number, read: Read32) {
+      if (!Number.isSafeInteger(frame) || frame > head + 1 || frame <= through)
+        throw Error('Discontinuous reader step ' + frame);
+      if (frame <= head) {
+        // Between two polls the observer has no new state to undo.
+        const before = pending.size;
+        for (const f of pending.keys())
+          if (f >= frame) {
+            pending.delete(f);
+            correctedPolls++;
+          }
+        if (pending.size < before) observer.restore([...pending.values()].at(-1)?.state ?? committed);
+      }
+      head = frame;
+      if (frame % RESULTS_EVERY_FRAMES !== 0) return;
+      if (pending.size >= 4) throw Error('Observation history exhausted');
+      results = [];
+      observer.observe(frame, read);
+      const state = observer.snapshot();
+      pending.set(frame, { state, results });
+    },
+    confirm(frame: number) {
+      if (!Number.isSafeInteger(frame) || frame < through || frame > head) throw Error('Invalid confirmation ' + frame);
+      through = frame;
+      for (const [f, { state, results }] of pending) {
+        if (f > through) break;
+        const first = state.startFrame === committed.startFrame ? committed.timeline.length : 0;
+        committed = state;
+        pending.delete(f);
+        // From the confirmed look itself, so every page hears the same number with the same moment.
+        const count = reader.views?.(new Map(state.seen)) ?? null;
+        const views = Number.isSafeInteger(count) && count! > 0 ? { views: count! } : {};
+        for (const { f: offset, ...event } of state.timeline.slice(first)) {
+          publish({ seq: ++seq, frame: state.startFrame + offset, roundStart: state.startFrame, event, ...views });
+        }
+        for (const final of results) {
+          publish({
+            seq: ++seq,
+            frame: final.frame,
+            roundStart: state.startFrame,
+            event: { kind: 'match.completed', result: final.result },
+            ...views,
+          });
+        }
+      }
+    },
+    checkpoint(): ReaderCheckpoint {
+      if (head !== through || pending.size) throw Error('Cannot transfer speculative observations');
+      return { game: reader.game, through, seq, state: observer.snapshot() };
+    },
+    /**
+     * Where the match stands for the player at `port`, for a clip saved now
+     * (web/src/clip-notes): what the reader kept at the last confirmed look,
+     * never a speculative one. Null when no match is being watched or the
+     * reader can't say. Never throws.
+     */
+    now(port: number | null): NoteState | null {
+      if (!committed.armed || !reader.now) return null;
+      try {
+        return reader.now(new Map(committed.seen), port);
+      } catch {
+        return null;
+      }
+    },
+    status: () => ({ through, correctedPolls, armed: committed.armed, pending: pending.size }),
+  };
+}

@@ -1,0 +1,776 @@
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import { Worker } from 'node:worker_threads';
+import {
+  DEFAULT_CONTROL_LIMITS,
+  LANE_PILOT_BUTTONS,
+  LANE_PILOT_SCHEMA,
+  NEUTRAL_PAD,
+  PROTOCOL_VERSION,
+  createBotControllerProvider,
+  createMemoryEndpoint,
+  createNodeWorkerEndpoint,
+  createReplayController,
+  createWebWorkerEndpoint,
+  decideLanePilotPad,
+  parseBotEnvelope,
+  parseTape,
+  serializeTape,
+  validateObservation,
+  validateControlLimits,
+  validatePadInput,
+  type BotEndpoint,
+  type BotMessageListener,
+  type BotObservation,
+  type HostToBotMessage,
+  type PadInput,
+  type WebWorkerLike,
+} from './index.mts';
+
+const trackObs = (overrides: Record<string, boolean | number | string | null> = {}): BotObservation => ({
+  schema: LANE_PILOT_SCHEMA,
+  view: 'player',
+  fields: {
+    lateralOffset: 0.2,
+    headingError: 0.05,
+    upcomingCurve: 0.1,
+    speedRatio: 0.6,
+    obstacleSide: 0,
+    offTrack: false,
+    ...overrides,
+  },
+});
+
+const validPad = (overrides: Partial<PadInput> = {}): PadInput => ({
+  buttons: 1,
+  lx: 12,
+  ly: 0,
+  cx: 0,
+  cy: 0,
+  ...overrides,
+});
+
+test('observation validation rejects raw memory, non-plain objects, non-finite numbers, cycles, and oversized payloads', () => {
+  const ok = validateObservation(trackObs({ lateralOffset: -0 }));
+  assert.equal(ok.ok, true);
+  if (ok.ok) {
+    assert.equal(Object.is(ok.value.fields.lateralOffset, 0), true);
+    assert.equal(Object.isFrozen(ok.value.fields), true);
+  }
+
+  // Raw memory / binary views must always be rejected.
+  const rdram = new Uint8Array(64);
+  const sab = new SharedArrayBuffer(16);
+  const cases: unknown[] = [
+    { schema: LANE_PILOT_SCHEMA, view: 'player', fields: { rdram } },
+    { schema: LANE_PILOT_SCHEMA, view: 'player', fields: { buf: rdram.buffer } },
+    { schema: LANE_PILOT_SCHEMA, view: 'player', fields: { shared: sab } },
+    { schema: LANE_PILOT_SCHEMA, view: 'player', fields: { view: new DataView(rdram.buffer) } },
+    { schema: LANE_PILOT_SCHEMA, view: 'player', fields: { fn: () => 1 } },
+    { schema: LANE_PILOT_SCHEMA, view: 'player', fields: { map: new Map() } },
+    { schema: LANE_PILOT_SCHEMA, view: 'player', fields: { date: new Date() } },
+    { schema: LANE_PILOT_SCHEMA, view: 'player', fields: { nan: Number.NaN } },
+    { schema: LANE_PILOT_SCHEMA, view: 'player', fields: { inf: Number.POSITIVE_INFINITY } },
+    { schema: LANE_PILOT_SCHEMA, view: 'privileged', fields: { speed: 1 } },
+    { schema: '', view: 'player', fields: {} },
+    { schema: LANE_PILOT_SCHEMA, view: 'player', fields: {}, rawDump: rdram },
+    { schema: LANE_PILOT_SCHEMA, view: 'player', fields: { long: 'x'.repeat(200) } },
+    { schema: LANE_PILOT_SCHEMA, view: 'player', fields: { arr: Array.from({ length: 100 }, (_, i) => i) } },
+    { schema: LANE_PILOT_SCHEMA, view: 'player', fields: { a: { b: { c: { d: { e: 1 } } } } } },
+  ];
+  for (const bad of cases) {
+    assert.equal(validateObservation(bad).ok, false);
+  }
+
+  // Circular reference rejected.
+  const cyclic = { a: 1 };
+  Object.defineProperty(cyclic, 'self', { enumerable: true, value: cyclic });
+  assert.equal(validateObservation({ schema: LANE_PILOT_SCHEMA, view: 'player', fields: cyclic }).ok, false);
+
+  // Getter / accessor rejected (prevents hidden lazy reads).
+  const withGetter = Object.defineProperty({}, 'speed', {
+    enumerable: true,
+    get: () => 42,
+  });
+  assert.equal(validateObservation({ schema: LANE_PILOT_SCHEMA, view: 'player', fields: withGetter }).ok, false);
+
+  // Byte-size cap rejected.
+  const wideFields: Record<string, string> = {};
+  for (let i = 0; i < 32; i++) wideFields[`k${i}`] = 'a'.repeat(120);
+  assert.equal(
+    validateObservation(
+      { schema: LANE_PILOT_SCHEMA, view: 'player', fields: wideFields },
+      {
+        maxDepth: 4,
+        maxKeysPerObject: 32,
+        maxArrayLength: 64,
+        maxStringLength: 128,
+        maxNodes: 256,
+        maxBytes: 1024,
+      },
+    ).ok,
+    false,
+  );
+});
+
+test('provider defensively clones observations and enforces schema/view match', async () => {
+  const received: HostToBotMessage[] = [];
+  const mem = createMemoryEndpoint(
+    (msg) => {
+      received.push(msg);
+    },
+    { clone: false },
+  );
+  const provider = createBotControllerProvider({ clock: () => 0 });
+  provider.assignSeat(1, { endpoint: mem.endpoint, observationSchema: LANE_PILOT_SCHEMA, view: 'player' });
+
+  const mutableFields = { lateralOffset: 0.3, tags: [1, 2] };
+  const res = provider.dispatch(1, {
+    sourceFrame: 0,
+    targetFrame: 0,
+    observation: { schema: LANE_PILOT_SCHEMA, view: 'player', fields: mutableFields },
+  });
+  assert.equal(res.ok, true);
+  // Mutating caller objects after dispatch cannot alter what the bot received.
+  mutableFields.lateralOffset = -0.9;
+  mutableFields.tags[0] = 999;
+
+  const stepMsg = received.find((m) => m.kind === 'bot.step');
+  assert.ok(stepMsg && stepMsg.kind === 'bot.step');
+  assert.equal(stepMsg.observation.fields.lateralOffset, 0.3);
+  assert.deepEqual(stepMsg.observation.fields.tags, [1, 2]);
+
+  // Collect so seat has no pending, then test schema/view mismatches.
+  provider.collect(1, 0);
+  const badSchema = provider.dispatch(1, {
+    sourceFrame: 1,
+    targetFrame: 1,
+    observation: { schema: 'other.schema.v1', view: 'player', fields: {} },
+  });
+  assert.equal(badSchema.ok, false);
+  if (!badSchema.ok) assert.equal(badSchema.reason, 'schema-mismatch');
+
+  const badView = provider.dispatch(1, {
+    sourceFrame: 1,
+    targetFrame: 1,
+    observation: { schema: LANE_PILOT_SCHEMA, view: 'public', fields: {} },
+  });
+  assert.equal(badView.ok, false);
+  if (!badView.ok) assert.equal(badView.reason, 'view-mismatch');
+
+  await provider.close();
+});
+
+test('spoofed seat replies are rejected without affecting the target seat', async () => {
+  let now = 0;
+  const provider = createBotControllerProvider({ clock: () => now, maxConsecutiveInvalid: 2 });
+
+  const seat0 = createMemoryEndpoint((msg, ctx) => {
+    if (msg.kind === 'bot.step') {
+      ctx.reply({
+        version: PROTOCOL_VERSION,
+        kind: 'bot.input',
+        seat: 0,
+        generation: msg.generation,
+        targetFrame: msg.targetFrame,
+        pad: validPad({ lx: 25 }),
+      });
+    }
+  });
+
+  // Malicious/buggy bot on seat 1 tries to reply claiming seat 0.
+  const seat1 = createMemoryEndpoint((msg, ctx) => {
+    if (msg.kind === 'bot.step') {
+      ctx.reply({
+        version: PROTOCOL_VERSION,
+        kind: 'bot.input',
+        seat: 0, // spoofed!
+        generation: msg.generation,
+        targetFrame: msg.targetFrame,
+        pad: validPad({ lx: -70 }),
+      });
+    }
+  });
+
+  provider.assignSeat(0, { endpoint: seat0.endpoint, observationSchema: LANE_PILOT_SCHEMA });
+  provider.assignSeat(1, { endpoint: seat1.endpoint, observationSchema: LANE_PILOT_SCHEMA });
+
+  // Frame 0: seat 1 spoofs seat 0; seat 0 keeps its own pad, seat 1 gets neutral.
+  provider.dispatch(0, { sourceFrame: 0, targetFrame: 0, observation: trackObs() });
+  provider.dispatch(1, { sourceFrame: 0, targetFrame: 0, observation: trackObs() });
+  const f0 = provider.collectFrame(0, [0, 1]);
+  assert.deepEqual(f0.pads[0], validPad({ lx: 25 }));
+  assert.deepEqual(f0.pads[1], NEUTRAL_PAD);
+  assert.equal(f0.decisions[1]?.source, 'neutral-invalid');
+  assert.equal(provider.seatInfo(1).stats.spoofedSeats, 1);
+  assert.equal(provider.seatInfo(0).stats.spoofedSeats, 0);
+
+  // Frame 1: second consecutive spoof auto-disables seat 1 and terminates its endpoint.
+  now += 16;
+  provider.dispatch(0, { sourceFrame: 1, targetFrame: 1, observation: trackObs() });
+  provider.dispatch(1, { sourceFrame: 1, targetFrame: 1, observation: trackObs() });
+  const f1 = provider.collectFrame(1, [0, 1]);
+  assert.deepEqual(f1.pads[0], validPad({ lx: 25 }));
+  assert.deepEqual(f1.pads[1], NEUTRAL_PAD);
+  assert.equal(provider.seatInfo(1).status, 'disabled');
+  assert.equal(provider.seatInfo(1).disabledReason, 'invalid-reply-limit');
+  assert.equal(seat1.isTerminated(), true);
+  assert.equal(provider.seatInfo(0).status, 'active');
+
+  await provider.close();
+});
+
+test('stale generations, stale frames, and duplicate replies are rejected with independent per-seat generations', async () => {
+  let now = 0;
+  const provider = createBotControllerProvider({ clock: () => now, defaultDeadlineMs: 10 });
+
+  // Build an endpoint that deliberately ignores unsubscribe so we prove generation guards reject stragglers too.
+  let leaked: BotMessageListener | undefined;
+  let leakyTerminated = false;
+  const leakyEndpoint: BotEndpoint = {
+    postMessage() {},
+    onMessage(handler) {
+      leaked = handler;
+      return () => {
+        /* intentionally broken endpoint that fails to unsubscribe */
+      };
+    },
+    terminate() {
+      leakyTerminated = true;
+    },
+  };
+
+  const seat2 = createMemoryEndpoint((msg, ctx) => {
+    if (msg.kind === 'bot.step') {
+      ctx.reply({
+        version: PROTOCOL_VERSION,
+        kind: 'bot.input',
+        seat: 2,
+        generation: msg.generation,
+        targetFrame: msg.targetFrame,
+        pad: validPad({ lx: 15 }),
+      });
+    }
+  });
+
+  const a1 = provider.assignSeat(1, { endpoint: leakyEndpoint, observationSchema: LANE_PILOT_SCHEMA });
+  const a2 = provider.assignSeat(2, { endpoint: seat2.endpoint, observationSchema: LANE_PILOT_SCHEMA });
+  assert.equal(a1.generation, 1);
+  assert.equal(a2.generation, 1);
+
+  // Release seat 1 -> bumps seat 1 generation only; seat 2 stays at generation 1.
+  await provider.releaseSeat(1);
+  assert.equal(leakyTerminated, true);
+  assert.equal(provider.seatInfo(1).generation, 2);
+  assert.equal(provider.seatInfo(2).generation, 1);
+
+  // Reassign seat 1 with a new endpoint -> generation 3.
+  const seat1Gen3 = createMemoryEndpoint();
+  const a1b = provider.assignSeat(1, { endpoint: seat1Gen3.endpoint, observationSchema: LANE_PILOT_SCHEMA });
+  assert.equal(a1b.generation, 3);
+  assert.equal(provider.seatInfo(2).generation, 1);
+
+  // Dispatch frame 0 on both seats.
+  assert.equal(provider.dispatch(1, { sourceFrame: 0, targetFrame: 0, observation: trackObs() }).ok, true);
+  assert.equal(provider.dispatch(2, { sourceFrame: 0, targetFrame: 0, observation: trackObs() }).ok, true);
+
+  // Enforce at most one outstanding request per seat.
+  const secondDispatch = provider.dispatch(1, { sourceFrame: 0, targetFrame: 0, observation: trackObs() });
+  assert.equal(secondDispatch.ok, false);
+  if (!secondDispatch.ok) assert.equal(secondDispatch.reason, 'pending-exists');
+
+  // Old leaked endpoint emits a stale-generation reply (gen 1) AND current endpoint emits stale generation (gen 2) and wrong frame (99).
+  leaked?.({
+    version: PROTOCOL_VERSION,
+    kind: 'bot.input',
+    seat: 1,
+    generation: 1,
+    targetFrame: 0,
+    pad: validPad({ lx: -50 }),
+  });
+  seat1Gen3.emitMessage({
+    version: PROTOCOL_VERSION,
+    kind: 'bot.input',
+    seat: 1,
+    generation: 2,
+    targetFrame: 0,
+    pad: validPad({ lx: -40 }),
+  });
+  seat1Gen3.emitMessage({
+    version: PROTOCOL_VERSION,
+    kind: 'bot.input',
+    seat: 1,
+    generation: 3,
+    targetFrame: 99,
+    pad: validPad({ lx: -30 }),
+  });
+
+  // Stale messages must NOT poison frame 0: a valid timely reply still succeeds, and a duplicate is ignored.
+  seat1Gen3.emitMessage({
+    version: PROTOCOL_VERSION,
+    kind: 'bot.input',
+    seat: 1,
+    generation: 3,
+    targetFrame: 0,
+    pad: validPad({ lx: 44 }),
+  });
+  seat1Gen3.emitMessage({
+    version: PROTOCOL_VERSION,
+    kind: 'bot.input',
+    seat: 1,
+    generation: 3,
+    targetFrame: 0,
+    pad: validPad({ lx: -44 }),
+  });
+
+  const frame0 = provider.collectFrame(0, [1, 2]);
+  assert.deepEqual(frame0.pads[1], validPad({ lx: 44 }));
+  assert.deepEqual(frame0.pads[2], validPad({ lx: 15 }));
+
+  const info1 = provider.seatInfo(1);
+  assert.equal(info1.stats.staleGenerations, 2);
+  assert.equal(info1.stats.staleFrames, 1);
+  assert.equal(info1.stats.duplicateReplies, 1);
+  assert.equal(info1.stats.accepted, 1);
+
+  await provider.close();
+});
+
+test('per-frame deadlines reject late replies, auto-disable silent bots, and isolate crashes', async () => {
+  let now = 100;
+  const provider = createBotControllerProvider({
+    clock: () => now,
+    defaultDeadlineMs: 10,
+    maxConsecutiveTimeouts: 3,
+  });
+
+  const slowSeat = createMemoryEndpoint();
+  const silentSeat = createMemoryEndpoint();
+  const crashSeat = createMemoryEndpoint();
+  const healthySeat = createMemoryEndpoint((msg, ctx) => {
+    if (msg.kind === 'bot.step') {
+      ctx.reply({
+        version: PROTOCOL_VERSION,
+        kind: 'bot.input',
+        seat: 3,
+        generation: msg.generation,
+        targetFrame: msg.targetFrame,
+        pad: validPad({ buttons: 1, lx: 10 }),
+      });
+    }
+  });
+
+  const g0 = provider.assignSeat(0, { endpoint: slowSeat.endpoint, observationSchema: LANE_PILOT_SCHEMA }).generation;
+  provider.assignSeat(1, { endpoint: silentSeat.endpoint, observationSchema: LANE_PILOT_SCHEMA });
+  provider.assignSeat(2, { endpoint: crashSeat.endpoint, observationSchema: LANE_PILOT_SCHEMA });
+  provider.assignSeat(3, { endpoint: healthySeat.endpoint, observationSchema: LANE_PILOT_SCHEMA });
+
+  // Frame 0: slow bot replies 1ms past its per-frame 5ms deadline; crashSeat crashes mid-frame.
+  provider.dispatch(0, { sourceFrame: 0, targetFrame: 0, observation: trackObs(), deadlineMs: 5 });
+  provider.dispatch(1, { sourceFrame: 0, targetFrame: 0, observation: trackObs(), deadlineMs: 5 });
+  provider.dispatch(2, { sourceFrame: 0, targetFrame: 0, observation: trackObs(), deadlineMs: 5 });
+  provider.dispatch(3, { sourceFrame: 0, targetFrame: 0, observation: trackObs(), deadlineMs: 5 });
+
+  crashSeat.emitError(new Error('OOM in worker'));
+  now += 6; // past 5ms deadline
+  slowSeat.emitMessage({
+    version: PROTOCOL_VERSION,
+    kind: 'bot.input',
+    seat: 0,
+    generation: g0,
+    targetFrame: 0,
+    pad: validPad({ lx: 50 }),
+  });
+
+  const f0 = provider.collectFrame(0, [0, 1, 2, 3]);
+  assert.deepEqual(f0.pads[0], NEUTRAL_PAD);
+  assert.equal(f0.decisions[0]?.source, 'neutral-timeout');
+  assert.deepEqual(f0.pads[1], NEUTRAL_PAD);
+  assert.equal(f0.decisions[1]?.source, 'neutral-timeout');
+  assert.deepEqual(f0.pads[2], NEUTRAL_PAD);
+  assert.equal(f0.decisions[2]?.source, 'neutral-crashed');
+  assert.deepEqual(f0.pads[3], validPad({ buttons: 1, lx: 10 }));
+  assert.equal(f0.decisions[3]?.source, 'bot');
+  assert.equal(provider.seatInfo(0).stats.lateReplies, 1);
+  assert.equal(provider.seatInfo(2).status, 'crashed');
+  assert.equal(crashSeat.isTerminated(), true);
+
+  // Frame 1: slow bot recovers on time (resets timeout streak); silent bot misses #2.
+  now += 16;
+  provider.dispatch(0, { sourceFrame: 1, targetFrame: 1, observation: trackObs() });
+  provider.dispatch(1, { sourceFrame: 1, targetFrame: 1, observation: trackObs() });
+  provider.dispatch(3, { sourceFrame: 1, targetFrame: 1, observation: trackObs() });
+  now += 4;
+  slowSeat.emitMessage({
+    version: PROTOCOL_VERSION,
+    kind: 'bot.input',
+    seat: 0,
+    generation: g0,
+    targetFrame: 1,
+    pad: validPad({ lx: -20 }),
+  });
+  // Also send an out-of-date late reply for frame 0; must be ignored without hurting frame 1!
+  slowSeat.emitMessage({
+    version: PROTOCOL_VERSION,
+    kind: 'bot.input',
+    seat: 0,
+    generation: g0,
+    targetFrame: 0,
+    pad: validPad({ lx: 77 }),
+  });
+  const f1 = provider.collectFrame(1, [0, 1, 2, 3]);
+  assert.deepEqual(f1.pads[0], validPad({ lx: -20 }));
+  assert.equal(provider.seatInfo(0).consecutiveTimeouts, 0);
+  assert.equal(provider.seatInfo(0).stats.staleFrames, 1);
+  assert.equal(f1.decisions[1]?.source, 'neutral-timeout');
+
+  // Frame 2: silent bot misses #3 -> auto-disabled and terminated; human can reclaim seat 1.
+  now += 16;
+  provider.dispatch(1, { sourceFrame: 2, targetFrame: 2, observation: trackObs() });
+  now += 12;
+  const f2 = provider.collectFrame(2, [1]);
+  assert.deepEqual(f2.pads[1], NEUTRAL_PAD);
+  assert.equal(provider.seatInfo(1).status, 'disabled');
+  assert.equal(provider.seatInfo(1).disabledReason, 'timeout-limit');
+  assert.equal(silentSeat.isTerminated(), true);
+
+  // Human reclaims seat 1 cleanly.
+  await provider.releaseSeat(1, 'human-reclaimed');
+  assert.equal(provider.seatInfo(1).status, 'unassigned');
+
+  await provider.close();
+});
+
+test('out-of-range axes and disallowed button bits are rejected with neutral fallback', async () => {
+  const provider = createBotControllerProvider({ clock: () => 0, maxConsecutiveInvalid: 10 });
+  const badPads: unknown[] = [
+    { buttons: 0, lx: 81, ly: 0, cx: 0, cy: 0 },
+    { buttons: 0, lx: -81, ly: 0, cx: 0, cy: 0 },
+    { buttons: 0, lx: 1.5, ly: 0, cx: 0, cy: 0 },
+    { buttons: 0, lx: Number.POSITIVE_INFINITY, ly: 0, cx: 0, cy: 0 },
+    { buttons: 1 << 4, lx: 0, ly: 0, cx: 0, cy: 0 }, // bit 4 disallowed by buttonMask 0x0003
+    { buttons: -1, lx: 0, ly: 0, cx: 0, cy: 0 },
+    { buttons: 0, lx: 0, ly: 0, cx: 0, cy: 0, extra: 1 },
+  ];
+  let idx = 0;
+  const mem = createMemoryEndpoint((msg, ctx) => {
+    if (msg.kind === 'bot.step') {
+      ctx.reply({
+        version: PROTOCOL_VERSION,
+        kind: 'bot.input',
+        seat: 0,
+        generation: msg.generation,
+        targetFrame: msg.targetFrame,
+        pad: badPads[idx++],
+      });
+    }
+  });
+
+  provider.assignSeat(0, {
+    endpoint: mem.endpoint,
+    observationSchema: LANE_PILOT_SCHEMA,
+    controls: { ...DEFAULT_CONTROL_LIMITS, buttonMask: 0x0003 },
+  });
+
+  for (let frame = 0; frame < badPads.length; frame++) {
+    provider.dispatch(0, { sourceFrame: frame, targetFrame: frame, observation: trackObs() });
+    const d = provider.collect(0, frame);
+    assert.deepEqual(d.pad, NEUTRAL_PAD);
+    assert.equal(d.source, 'neutral-invalid');
+  }
+  assert.equal(provider.seatInfo(0).stats.invalidPads, badPads.length);
+
+  await provider.close();
+});
+
+test('recorded input tape replays exact pads including releases and fallbacks without rerunning bots', async () => {
+  let now = 0;
+  let botCalls = 0;
+  const provider = createBotControllerProvider({ clock: () => now, defaultDeadlineMs: 10 });
+
+  const script: (PadInput | 'timeout' | 'invalid')[] = [
+    validPad({ buttons: 1, lx: 20 }),
+    validPad({ buttons: 1, lx: 20 }), // held same input
+    validPad({ buttons: 0, lx: 0 }), // explicit release
+    'timeout', // neutral fallback on timeout
+    validPad({ buttons: 1, lx: -35 }),
+    'invalid', // neutral fallback on invalid pad
+    validPad({ buttons: 1, lx: 5 }),
+  ];
+
+  const mem = createMemoryEndpoint((msg, ctx) => {
+    if (msg.kind !== 'bot.step') return;
+    botCalls += 1;
+    const action = script[msg.targetFrame];
+    if (action === 'timeout') return;
+    const pad = action === 'invalid' ? { buttons: 0, lx: 999, ly: 0, cx: 0, cy: 0 } : action;
+    ctx.reply({
+      version: PROTOCOL_VERSION,
+      kind: 'bot.input',
+      seat: 0,
+      generation: msg.generation,
+      targetFrame: msg.targetFrame,
+      pad,
+    });
+  });
+
+  provider.assignSeat(0, { endpoint: mem.endpoint, observationSchema: LANE_PILOT_SCHEMA });
+
+  const liveDecisions = [];
+  for (let frame = 0; frame < script.length; frame++) {
+    now = frame * 16;
+    assert.equal(provider.dispatch(0, { sourceFrame: frame, targetFrame: frame, observation: trackObs() }).ok, true);
+    liveDecisions.push(provider.collect(0, frame));
+  }
+  assert.equal(botCalls, script.length);
+
+  // Rollback simulation: re-collecting frames 2..5 reuses recorded inputs and NEVER calls the bot again.
+  for (let frame = 2; frame <= 5; frame++) {
+    const blocked = provider.dispatch(0, { sourceFrame: frame, targetFrame: frame, observation: trackObs() });
+    assert.equal(blocked.ok, false);
+    if (!blocked.ok) assert.equal(blocked.reason, 'already-recorded');
+    const replayed = provider.collect(0, frame);
+    assert.equal(replayed.replayed, true);
+    assert.deepEqual(replayed.pad, liveDecisions[frame]!.pad);
+    assert.equal(replayed.source, liveDecisions[frame]!.source);
+  }
+  assert.equal(botCalls, script.length);
+
+  // Close provider completely (no bots exist anymore), round-trip tape through JSON, and replay.
+  const tape = provider.exportTape();
+  await provider.close();
+  const roundTripped = parseTape(serializeTape(tape));
+  const replay = createReplayController(roundTripped);
+
+  for (let frame = 0; frame < script.length; frame++) {
+    const entry = replay.padFor(0, frame);
+    assert.ok(entry);
+    assert.deepEqual(entry.pad, liveDecisions[frame]!.pad);
+    assert.equal(entry.source, liveDecisions[frame]!.source);
+    assert.deepEqual(replay.padsForFrame(frame)[0], liveDecisions[frame]!.pad);
+  }
+  // Delta compression: frame 1 repeated frame 0 identically, so changes < total frames.
+  assert.ok(roundTripped.tracks[0]!.changes.length < script.length);
+  // Corrupt tape rejected.
+  assert.throws(() => parseTape('{"version":99,"tracks":[]}'));
+});
+
+test('real Node worker_threads example Bot runs end-to-end, respects deadlines, and cleans up resources', async () => {
+  const provider = createBotControllerProvider({ defaultDeadlineMs: 100, maxConsecutiveTimeouts: 8 });
+  const worker = new Worker(new URL('./example-worker.mts', import.meta.url));
+  let exited = false;
+  worker.once('exit', () => {
+    exited = true;
+  });
+
+  try {
+    provider.assignSeat(1, {
+      endpoint: createNodeWorkerEndpoint(worker),
+      observationSchema: LANE_PILOT_SCHEMA,
+      view: 'player',
+    });
+
+    const scenarios: BotObservation[] = [
+      trackObs({ lateralOffset: 0.4, headingError: 0.1, upcomingCurve: 0, speedRatio: 0.5 }),
+      trackObs({ lateralOffset: -0.35, headingError: -0.05, upcomingCurve: 0.7, speedRatio: 0.85 }),
+      trackObs({ lateralOffset: 0.0, headingError: 0.0, upcomingCurve: -0.8, speedRatio: 0.65 }),
+    ];
+
+    for (let frame = 0; frame < scenarios.length; frame++) {
+      const obs = scenarios[frame]!;
+      const dispatch = provider.dispatch(1, { sourceFrame: frame, targetFrame: frame, observation: obs });
+      assert.equal(dispatch.ok, true);
+      await provider.waitForFrame(frame, [1]);
+      const decision = provider.collect(1, frame);
+      assert.equal(decision.source, 'bot');
+      // Real worker output matches pure deterministic controller bit-for-bit.
+      assert.deepEqual(decision.pad, decideLanePilotPad(obs, DEFAULT_CONTROL_LIMITS));
+    }
+
+    // Verify handshake metadata arrived from real worker.
+    const info = provider.seatInfo(1);
+    assert.equal(info.ready, true);
+    assert.equal(info.botName, 'lane-pilot');
+    assert.equal(info.botMode, 'deterministic');
+    assert.equal(info.playerViewOnly, true);
+
+    // Verify sharp curve high-speed frame chose brake, and mid-speed sharp curve chose gas+drift.
+    assert.equal((provider.recordedPad(1, 1)!.pad.buttons & LANE_PILOT_BUTTONS.BRAKE) !== 0, true);
+    assert.equal((provider.recordedPad(1, 2)!.pad.buttons & LANE_PILOT_BUTTONS.DRIFT) !== 0, true);
+
+    // Frame 3 with 0ms deadline forces neutral fallback without blocking.
+    provider.dispatch(1, { sourceFrame: 3, targetFrame: 3, observation: scenarios[0]!, deadlineMs: 0 });
+    const forcedTimeout = provider.collect(1, 3);
+    assert.deepEqual(forcedTimeout.pad, NEUTRAL_PAD);
+    assert.equal(forcedTimeout.source, 'neutral-timeout');
+
+    // Unassigned seat 0 and undispatched frame 4 both resolve cleanly to neutral and record in tape.
+    const unassigned = provider.collect(0, 0);
+    assert.deepEqual(unassigned.pad, NEUTRAL_PAD);
+    assert.equal(unassigned.source, 'neutral-unassigned');
+    const missing = provider.collect(1, 4);
+    assert.deepEqual(missing.pad, NEUTRAL_PAD);
+    assert.equal(missing.source, 'neutral-missing');
+  } finally {
+    // Cleanup terminates the real worker thread cleanly even on assertion failure.
+    await provider.close();
+  }
+  assert.equal(exited, true);
+});
+
+test('unexpected real Worker termination transitions only that seat to crashed with neutral fallback', async () => {
+  const provider = createBotControllerProvider({ defaultDeadlineMs: 100 });
+  const worker1 = new Worker(new URL('./example-worker.mts', import.meta.url));
+  const worker2 = new Worker(new URL('./example-worker.mts', import.meta.url));
+
+  try {
+    provider.assignSeat(1, { endpoint: createNodeWorkerEndpoint(worker1), observationSchema: LANE_PILOT_SCHEMA });
+    provider.assignSeat(2, { endpoint: createNodeWorkerEndpoint(worker2), observationSchema: LANE_PILOT_SCHEMA });
+
+    // Kill worker1 externally to simulate an unexpected crash/exit.
+    await worker1.terminate();
+    await new Promise((resolve) => setTimeout(resolve, 15));
+
+    assert.equal(provider.seatInfo(1).status, 'crashed');
+    assert.equal(provider.seatInfo(1).stats.crashes, 1);
+    assert.equal(provider.seatInfo(2).status, 'active');
+
+    const d1 = provider.dispatch(1, { sourceFrame: 0, targetFrame: 0, observation: trackObs() });
+    assert.equal(d1.ok, false);
+    if (!d1.ok) assert.equal(d1.reason, 'crashed');
+
+    const d2 = provider.dispatch(2, { sourceFrame: 0, targetFrame: 0, observation: trackObs() });
+    assert.equal(d2.ok, true);
+    await provider.waitForFrame(0, [2]);
+    const frame0 = provider.collectFrame(0, [1, 2]);
+    assert.deepEqual(frame0.pads[1], NEUTRAL_PAD);
+    assert.equal(frame0.decisions[0]?.source, 'neutral-crashed');
+    assert.equal(frame0.decisions[1]?.source, 'bot');
+  } finally {
+    await provider.close();
+  }
+});
+
+test('resource cleanup unsubscribes all listeners, terminates replaced/closed endpoints, and cancels active waits', async () => {
+  const provider = createBotControllerProvider({ defaultDeadlineMs: 5000 });
+  let term1 = 0;
+  let term2 = 0;
+  const ep1 = createMemoryEndpoint(undefined, { onTerminate: () => void term1++ });
+  const ep2 = createMemoryEndpoint(undefined, { onTerminate: () => void term2++ });
+
+  provider.assignSeat(0, { endpoint: ep1.endpoint, observationSchema: LANE_PILOT_SCHEMA });
+  assert.ok(ep1.listenerCount() > 0);
+
+  // Replacing seat 0 cleans up ep1 completely.
+  provider.assignSeat(0, { endpoint: ep2.endpoint, observationSchema: LANE_PILOT_SCHEMA });
+  assert.equal(ep1.isTerminated(), true);
+  assert.equal(ep1.listenerCount(), 0);
+  assert.equal(term1, 1);
+  assert.ok(ep2.listenerCount() > 0);
+
+  // Start a long waitForFrame and close mid-wait; promise must resolve immediately without hanging timer.
+  provider.dispatch(0, { sourceFrame: 0, targetFrame: 0, observation: trackObs(), deadlineMs: 5000 });
+  const waiting = provider.waitForFrame(0, [0]);
+  await provider.close();
+  await waiting;
+
+  assert.equal(ep2.isTerminated(), true);
+  assert.equal(ep2.listenerCount(), 0);
+  assert.equal(term2, 1);
+
+  // Calling close() again is idempotent.
+  await provider.close();
+  assert.equal(term2, 1);
+
+  // WebWorkerLike adapter also cleans up listeners and terminates cleanly.
+  const webListeners = new Map<string, Set<EventListener>>();
+  let webTerminated = false;
+  const fakeWebWorker: WebWorkerLike = {
+    postMessage() {},
+    addEventListener(type, fn) {
+      let set = webListeners.get(type);
+      if (!set) webListeners.set(type, (set = new Set()));
+      set.add(fn);
+    },
+    removeEventListener(type, fn) {
+      webListeners.get(type)?.delete(fn);
+    },
+    terminate() {
+      webTerminated = true;
+    },
+  };
+  const webEp = createWebWorkerEndpoint(fakeWebWorker);
+  const unsub = webEp.onMessage(() => {});
+  unsub();
+  await webEp.terminate();
+  assert.equal(webTerminated, true);
+  for (const set of webListeners.values()) assert.equal(set.size, 0);
+});
+
+test('the web endpoint keeps arbitrary wire data untrusted through a real MessagePort', async (t) => {
+  const { port1, port2 } = new MessageChannel();
+  const endpoint = createWebWorkerEndpoint(port1);
+  const provider = createBotControllerProvider({ defaultDeadlineMs: 2000 });
+  t.after(async () => {
+    await provider.close();
+    port2.close();
+  });
+  const { generation } = provider.assignSeat(0, { endpoint, observationSchema: LANE_PILOT_SCHEMA });
+  for (const frame of [0, 1, 2]) {
+    assert.ok(provider.dispatch(0, { sourceFrame: frame, targetFrame: frame, observation: trackObs() }).ok);
+    port2.postMessage(
+      frame === 0
+        ? new Uint8Array(3)
+        : {
+            version: PROTOCOL_VERSION,
+            kind: 'bot.input',
+            seat: 0,
+            generation,
+            targetFrame: frame,
+            pad: frame === 1 ? { ...validPad(), lx: 'bad' } : validPad(),
+          },
+    );
+    await provider.waitForFrame(frame, [0]);
+    const result = provider.collect(0, frame);
+    assert.equal(result.source, frame === 2 ? 'bot' : 'neutral-invalid');
+    assert.deepEqual(result.pad, frame === 2 ? validPad() : NEUTRAL_PAD);
+  }
+  const { stats } = provider.seatInfo(0);
+  assert.equal(stats.malformedMessages, 1);
+  assert.equal(stats.invalidPads, 1);
+  assert.equal(stats.accepted, 1);
+  await provider.close();
+  assert.throws(
+    () => endpoint.postMessage({ version: PROTOCOL_VERSION, kind: 'bot.stop', seat: 0, generation, reason: 'done' }),
+    /terminated/,
+  );
+});
+
+test('wire decoders never evaluate a getter, including a hidden field replacing an expected key', () => {
+  const get = () => assert.fail('decoder invoked a getter');
+  const controls = Object.defineProperty({ ...DEFAULT_CONTROL_LIMITS }, 'stickMin', { get });
+  const pad = Object.defineProperty(validPad(), 'buttons', { get });
+  const observation = Object.defineProperty({ view: 'player', fields: {}, extra: 1 }, 'schema', { get });
+  const envelope = Object.defineProperty({ version: PROTOCOL_VERSION, kind: 'bot.ready', seat: 0 }, 'generation', {
+    get,
+  });
+  assert.equal(validateControlLimits(controls).ok, false);
+  assert.equal(validatePadInput(pad, DEFAULT_CONTROL_LIMITS).ok, false);
+  assert.equal(validateObservation(observation).ok, false);
+  assert.equal(parseBotEnvelope(envelope).ok, false);
+});
+
+test('a listener removed during delivery receives only the message already in progress', () => {
+  const memory = createMemoryEndpoint();
+  const seen: string[] = [];
+  const unsubscribe = memory.endpoint.onMessage(() => {
+    seen.push('first');
+    removeSecond();
+  });
+  const removeSecond = memory.endpoint.onMessage(() => seen.push('second'));
+  memory.emitMessage(0);
+  memory.emitMessage(1);
+  unsubscribe();
+  assert.deepEqual(seen, ['first', 'second', 'first']);
+  assert.equal(memory.listenerCount(), 0);
+});
