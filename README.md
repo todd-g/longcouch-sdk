@@ -2,7 +2,7 @@
 
 Build a room where players can change games, keep talking, hand a controller to a bot and celebrate a confirmed lead change. The host chooses its emulator. This repository has no Rust build, Wasm binary or runtime dependency on Long Couch 64.
 
-**Local alpha.** The package name is provisional. Install from source or a local tarball. A multiplayer app still needs its own transport, signaling, membership, consent UI, game readers, display and storage.
+**Local alpha.** Install `@longcouch/sdk` from source or a local tarball while registry publishing is disabled. A multiplayer app still needs its own transport, signaling, membership, consent UI, game readers, display and storage.
 
 ## Run the first example
 

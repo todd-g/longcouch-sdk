@@ -3,7 +3,7 @@
   "version": "0.1.0-alpha.0",
   "private": true,
   "type": "module",
-  "description": "Room, netplay, calls, events, plugins and bot controllers for multiplayer games",
+  "description": "Long Couch SDK provides multiplayer rooms, netplay, video calls, events, plugins and bot controllers.",
   "license": "SEE LICENSE IN LICENSE",
   "files": [
     "dist",
