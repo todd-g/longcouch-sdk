@@ -1,3 +1,4 @@
+// @ref LLP 0010#d2
 // Input history recorder and zero-bot deterministic replay controller.
 // Records the actual chosen pad values (including button releases and neutral
 // fallbacks) so rollback and replay reuse identical inputs without rerunning bots.

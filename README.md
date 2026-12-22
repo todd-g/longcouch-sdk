@@ -4,6 +4,12 @@ Build a room where players can change games, keep talking, hand a controller to 
 
 **Local alpha.** Install `@longcouch/sdk` from source or a local tarball while registry publishing is disabled. A multiplayer app still needs its own transport, signaling, membership, consent UI, game readers, display and storage.
 
+## Contributing with coding agents
+
+We welcome agent-written and co-authored contributions. You can ask an agent to reproduce a bug, write the patch and run the checks. As the submitter, review the diff, verify the evidence and be ready to explain the result.
+
+We use **[Linked Literate Programming (LLP)](docs/llp/0000-sdk.explainer.md)**. A source comment like `@ref LLP 0001#d1` points to a numbered decision that explains why the code works this way. Give your agent [the repository instructions](AGENTS.md) and [the testing guide](docs/gameplay.md). Include the commands it ran, what they proved and anything it could not test in your [pull request](CONTRIBUTING.md).
+
 ## Run the first example
 
 Clone the repository or unpack the source. Use Node 22.23.4 and npm 10 from the root.
