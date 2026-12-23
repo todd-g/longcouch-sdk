@@ -30,6 +30,7 @@
     "test": "node --test 'sdk/**/*.test.mts' 'sdk/**/*.test.mjs' 'examples/*.test.mjs'",
     "verify": "npm run check:llp && npm test && npm run demo && node scripts/consumers.mjs",
     "demo": "node examples/lead-change.mjs",
+    "test:bench": "npm run build && node --test scripts/bench.test.mjs",
     "test:core": "node scripts/bridge.mjs",
     "pretest:core": "npm run build",
     "check:llp": "node scripts/check-llp.mjs"

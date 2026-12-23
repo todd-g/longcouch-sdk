@@ -7,6 +7,7 @@ import {
   NEUTRAL_PAD,
   PROTOCOL_VERSION,
   createBotControllerProvider,
+  createInputRecorder,
   createMemoryEndpoint,
   createNodeWorkerEndpoint,
   createWebWorkerEndpoint,
@@ -441,4 +442,50 @@ test('stale leaky endpoints across reassignment, pendingSlot reuse with waitForF
   assert.equal(getterHits, 0);
   assert.equal(provider.collect(0, 3).source, 'neutral-invalid');
   await provider.close();
+});
+
+test('an in-process reply cannot follow a seat into a new generation during pad validation', async () => {
+  const p = createBotControllerProvider({ clock: () => 0 });
+  const a = createMemoryEndpoint(undefined, { clone: false });
+  const b = createMemoryEndpoint();
+  p.assignSeat(0, { endpoint: a.endpoint, observationSchema: LANE_PILOT_SCHEMA });
+  p.dispatch(0, step(1));
+  let reassign = true;
+  const pad = new Proxy({ ...NEUTRAL_PAD, buttons: 128 }, {
+    getPrototypeOf(target) {
+      if (reassign) {
+        reassign = false;
+        p.assignSeat(0, { endpoint: b.endpoint, observationSchema: LANE_PILOT_SCHEMA });
+        p.dispatch(0, step(2));
+      }
+      return Reflect.getPrototypeOf(target);
+    },
+  });
+  a.emitMessage({ version: PROTOCOL_VERSION, kind: 'bot.input', seat: 0, generation: 1, targetFrame: 1, pad });
+  assert.equal(reassign, false);
+  assert.equal(p.collect(0, 2).source, 'neutral-timeout');
+  await p.close();
+});
+
+test('JavaScript recorders can signal a missing pad with undefined', async () => {
+  const recorder = createInputRecorder();
+  const provider = createBotControllerProvider({
+    clock: () => 0,
+    recorder: {
+      ...recorder,
+      // Simulate a JS host using Map.get to look up recorded pads.
+      padFor: (seat, frame) => recorder.padFor(seat, frame) ?? (undefined as unknown as null),
+    },
+  });
+  const mem = createMemoryEndpoint(echoBot);
+  provider.assignSeat(0, { endpoint: mem.endpoint, observationSchema: LANE_PILOT_SCHEMA });
+  try {
+    assert.deepEqual(provider.collect(0, 0).pad, NEUTRAL_PAD);
+    const frame = provider.collectFrame(1);
+    assert.equal(frame.decisions.length, 1);
+    assert.deepEqual(frame.pads[0], NEUTRAL_PAD);
+    assert.equal(recorder.has(0, 1), true);
+  } finally {
+    await provider.close();
+  }
 });

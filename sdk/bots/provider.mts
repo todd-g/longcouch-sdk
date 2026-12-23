@@ -205,7 +205,6 @@ interface MutableSeatState {
   botMode: BotMode | null;
   playerViewOnly: boolean | null;
   pending: PendingDecision | null;
-  readonly pendingSlot: PendingDecision;
   consecutiveTimeouts: number;
   consecutiveInvalid: number;
   disabledReason: string | null;
@@ -298,15 +297,6 @@ export function createBotControllerProvider(options: BotProviderOptions = {}): B
       botMode: null,
       playerViewOnly: null,
       pending: null,
-      pendingSlot: {
-        sourceFrame: 0,
-        targetFrame: 0,
-        sentAt: 0,
-        deadlineAt: 0,
-        accepted: null,
-        rejectedReason: null,
-        late: false,
-      },
       consecutiveTimeouts: 0,
       consecutiveInvalid: 0,
       disabledReason: null,
@@ -435,7 +425,7 @@ export function createBotControllerProvider(options: BotProviderOptions = {}): B
       internalRecorder !== null
         ? internalRecorder.padForTrusted(seat, targetFrame)
         : recorder.padFor(seat, targetFrame);
-    if (existing !== null) {
+    if (existing != null) {
       return Object.freeze({ ...existing, replayed: true });
     }
     return collectSeatUnrecorded(seat, state, targetFrame);
@@ -862,15 +852,17 @@ export function createBotControllerProvider(options: BotProviderOptions = {}): B
       const sentAt = clock();
       const deadlineAt = sentAt + deadlineMs;
       const boundGeneration = state.generation;
-      const slot = state.pendingSlot;
-      slot.sourceFrame = request.sourceFrame;
-      slot.targetFrame = request.targetFrame;
-      slot.sentAt = sentAt;
-      slot.deadlineAt = deadlineAt;
-      slot.accepted = null;
-      slot.rejectedReason = null;
-      slot.late = false;
-      state.pending = slot;
+      // A synchronous endpoint can reassign this seat while its reply is being decoded.
+      // Keep the old callback's decision separate from the next dispatch.
+      state.pending = {
+        sourceFrame: request.sourceFrame,
+        targetFrame: request.targetFrame,
+        sentAt,
+        deadlineAt,
+        accepted: null,
+        rejectedReason: null,
+        late: false,
+      };
       state.stats.dispatched += 1;
 
       try {
@@ -935,7 +927,7 @@ export function createBotControllerProvider(options: BotProviderOptions = {}): B
               ? internalRecorder.padForTrusted(seat, targetFrame)
               : recorder.padFor(seat, targetFrame)
             : null;
-          if (existing !== null) {
+          if (existing != null) {
             const decision = Object.freeze({ ...existing, replayed: true });
             pads[seat] = decision.pad;
             decisions.push(decision);

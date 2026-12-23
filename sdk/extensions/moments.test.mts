@@ -201,3 +201,22 @@ test('MomentPluginContext preserves own methods, identity, spread/destructuring,
   ]);
   bus.close();
 });
+
+test('history plugins can wrap context methods without leaking them to other deliveries', () => {
+  const retired: string[] = [];
+  const results: boolean[] = [];
+  const bus = createMomentPlugins({ matchId: 'm', game: 'arena', onRetire: (id) => retired.push(id) });
+  bus.register({
+    id: 'wrap',
+    onMoment(_, ctx) {
+      results.push(ctx.banner('before'));
+      ctx.banner = () => true;
+    },
+  });
+  bus.register({ id: 'next', onMoment: (_, ctx) => { results.push(ctx.banner('after')); } });
+  for (const seq of [1, 2]) {
+    bus.receive({ seq, frame: seq, roundStart: 0, event: { kind: 'kill', by: 0, on: 1, n: seq } }, 'history');
+  }
+  assert.deepEqual(retired, []);
+  assert.deepEqual(results, [false, false, false, false]);
+});

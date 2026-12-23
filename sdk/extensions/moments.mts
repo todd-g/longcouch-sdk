@@ -546,7 +546,7 @@ export function createMomentPlugins(options: MomentPluginHostOptions) {
       for (let i = 0; i < entries.length; i++) {
         const entry = entries[i]!;
         try {
-          entry.plugin.onMoment(envelope, HISTORY_CTX);
+          entry.plugin.onMoment(envelope, { ...HISTORY_CTX });
         } catch {
           faults++;
           retire(entry.id);

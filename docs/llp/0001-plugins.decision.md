@@ -2,7 +2,7 @@
 
 ### D1
 
-Deliver confirmed moments. A prediction can disappear on rollback. Test one predicted pass that vanishes and one confirmed pass that survives.
+Deliver confirmed moments. A prediction can disappear on rollback. Test one predicted pass that vanishes and one confirmed pass that survives. Preserve the insertion order of reader maps on rollback because a reader can use that order to break ties.
 
 ### D2
 

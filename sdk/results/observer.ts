@@ -86,9 +86,11 @@ const EMPTY_SEEN: ReadonlyMap<string, number> = new Map();
 
 function mapsEqual(a: Map<string, number>, b: ReadonlyMap<string, number>): boolean {
   if (a.size !== b.size) return false;
-  for (const [k, v] of a) {
-    const bv = b.get(k);
-    if (!Object.is(bv, v) || (bv === undefined && !b.has(k))) return false;
+  // Readers can use insertion order to break ties. Preserve it across replay.
+  const entries = b.entries();
+  for (const [key, value] of a) {
+    const next = entries.next();
+    if (next.done || next.value[0] !== key || !Object.is(next.value[1], value)) return false;
   }
   return true;
 }

@@ -619,3 +619,29 @@ test('seeded differential oracle: O(1) confirmedReader matches reference observe
   assert.equal(fEv.length, 240);
   assert.deepEqual(fEv, rEv);
 });
+
+test('replaying an equal-valued map restores iteration order for reader tie breaks', () => {
+  const events: ConfirmedEvent[] = [];
+  const journal = confirmedReader({
+    ...reader,
+    watch(mem, seen, emit) {
+      if (!seen.size) {
+        seen.set('a', 1);
+        seen.set('b', 2);
+        return;
+      }
+      if (mem.u32(0)) {
+        seen.delete('a');
+        seen.set('a', 1);
+      }
+      emit({ kind: 'lead', by: seen.values().next().value!, on: null, n: null });
+    },
+  }, (e) => events.push(e));
+  for (let f = 1; f <= 8; f++) journal.step(f, () => 0);
+  journal.confirm(8);
+  for (let f = 9; f <= 16; f++) journal.step(f, () => 1);
+  journal.step(16, () => 0);
+  journal.confirm(16);
+  assert.deepEqual(events.map(({ event }) => 'by' in event && event.by), [1]);
+  assert.deepEqual(journal.checkpoint().state.seen, [['a', 1], ['b', 2]]);
+});
