@@ -239,11 +239,22 @@ function frozenCopy(value: unknown, depth = 0): unknown {
   if (proto !== Object.prototype && proto !== null) return null;
   const out: Record<string, unknown> = {};
   const rec = value as Record<string, unknown>;
-  for (const key in rec) {
-    if (Object.hasOwn(rec, key)) out[key] = frozenCopy(rec[key], depth + 1);
+  const keys = Object.keys(rec);
+  for (let i = 0; i < keys.length; i++) {
+    const key = keys[i]!;
+    out[key] = frozenCopy(rec[key], depth + 1);
   }
   return Object.freeze(out);
 }
+
+const NOOP_FALSE = () => false;
+const HISTORY_CTX: MomentPluginContext = Object.freeze({
+  banner: NOOP_FALSE,
+  clipMark: NOOP_FALSE,
+  sound: NOOP_FALSE,
+  haptic: NOOP_FALSE,
+  card: NOOP_FALSE,
+});
 
 const isRecord = (value: unknown): value is Record<string, unknown> =>
   !!value && typeof value === 'object' && !Array.isArray(value);
@@ -502,6 +513,19 @@ export function createMomentPlugins(options: MomentPluginHostOptions) {
     if (live) safeCall(() => onLive?.(envelope));
 
     const entries = getPluginSnapshot();
+    if (!live) {
+      for (let i = 0; i < entries.length; i++) {
+        const [id, plugin] = entries[i]!;
+        try {
+          plugin.onMoment(envelope, HISTORY_CTX);
+        } catch {
+          faults++;
+          retire(id);
+        }
+      }
+      return envelope;
+    }
+
     for (let i = 0; i < entries.length; i++) {
       const [id, plugin] = entries[i]!;
       let didBanner = false;
@@ -512,11 +536,10 @@ export function createMomentPlugins(options: MomentPluginHostOptions) {
       // A ctx asks only during the call it was made for: kept for later, or past
       // its plugin's time (retired, replaced, the bus closed), it asks for nothing.
       let open = true;
-      const current = () => open && !closed && plugins.get(id) === plugin;
 
       const ctx: MomentPluginContext = {
         banner(text, kind) {
-          if (!live || !current() || didBanner) return false;
+          if (!open || closed || didBanner || plugins.get(id) !== plugin) return false;
           const clean = cleanText(text);
           if (!clean) return false;
           didBanner = true;
@@ -526,7 +549,7 @@ export function createMomentPlugins(options: MomentPluginHostOptions) {
           return true;
         },
         clipMark(label, kind) {
-          if (!live || !current() || didMark) return false;
+          if (!open || closed || didMark || plugins.get(id) !== plugin) return false;
           const clean = cleanText(label);
           if (!clean) return false;
           didMark = true;
@@ -536,7 +559,7 @@ export function createMomentPlugins(options: MomentPluginHostOptions) {
           return true;
         },
         sound(cue) {
-          if (!live || !current() || didSound) return false;
+          if (!open || closed || didSound || plugins.get(id) !== plugin) return false;
           didSound = true;
           actions++;
           const cleanCue = cue === undefined ? 'chime' : (cleanText(cue) ?? 'chime');
@@ -544,7 +567,7 @@ export function createMomentPlugins(options: MomentPluginHostOptions) {
           return true;
         },
         haptic(kind) {
-          if (!live || !current() || didHaptic) return false;
+          if (!open || closed || didHaptic || plugins.get(id) !== plugin) return false;
           didHaptic = true;
           actions++;
           const cleanKind = kind === undefined ? 'moment' : (cleanText(kind) ?? 'moment');
@@ -552,10 +575,10 @@ export function createMomentPlugins(options: MomentPluginHostOptions) {
           return true;
         },
         card(ask) {
-          if (!live || !current() || didCard) return false;
+          if (!open || closed || didCard || plugins.get(id) !== plugin) return false;
           const clean = cleanCardAsk(ask);
           // Checked again: reading the ask can run the plugin's own code, which may have asked already.
-          if (!clean || didCard || !current()) return false;
+          if (!clean || didCard || !open || closed || plugins.get(id) !== plugin) return false;
           didCard = true;
           actions++;
           const req: CardRequest = Object.freeze({

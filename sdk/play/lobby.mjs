@@ -50,7 +50,9 @@ export function relaxPeerPace(peer, frame, at, adaptive = true) {
 }
 export function blockingSeat(peers, frame, adaptive = true) {
   for (const peer of peers) {
-    if (peer.connected && frame - peer.ackFrame >= peerLeadBudget(peer, adaptive)) return peer.number;
+    if (!peer.connected) continue;
+    const lead = frame - peer.ackFrame;
+    if (lead >= maxLead && (!adaptive || lead >= peerLeadBudget(peer, true))) return peer.number;
   }
 }
 export function raceLobby(players) {

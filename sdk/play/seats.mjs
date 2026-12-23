@@ -58,12 +58,13 @@ export function readGrid(local, peers, frame, now, practice = true) {
 /** @param {(from: number, end: number) => Record<string, unknown> | undefined} [metadata] */
 export function deliverFrames(peer, history, metadata) {
   if (!peer.connected) return;
-  for (let i = 0; i < 4 && peer.reader < history.length; i++) {
+  const head = history.length;
+  for (let i = 0; i < 4 && peer.reader < head; i++) {
     const from = peer.reader;
     const rows = history.slice(from, from + 100);
     const msg = metadata
-      ? { ...metadata(from, from + rows.length), type: 'frames', from, head: history.length, rows }
-      : { type: 'frames', from, head: history.length, rows };
+      ? { ...metadata(from, from + rows.length), type: 'frames', from, head, rows }
+      : { type: 'frames', from, head, rows };
     if (!peer.channel.send(msg)) break;
     peer.reader = from + rows.length;
   }
@@ -199,6 +200,7 @@ export function inputHistory() {
       const stop = end === undefined ? 0 : Math.min(count, end - first);
       if (!(stop > start)) return [];
       const len = stop - start;
+      if (len === 1) return [buf[(head + start) & mask]];
       const out = new Array(len);
       const startPos = (head + start) & mask;
       const firstChunk = Math.min(len, buf.length - startPos);
@@ -209,10 +211,18 @@ export function inputHistory() {
     /** @param {number} consumed @param {Map<number, { connected: boolean, reader: number }>} [peers] */
     release(consumed, peers) {
       if (consumed - first < 60) return;
-      if (peers)
-        for (const peer of peers.values()) {
-          if (peer.connected) consumed = Math.min(consumed, peer.reader);
+      if (peers) {
+        if (Array.isArray(peers)) {
+          for (let i = 0; i < peers.length; i++) {
+            const peer = peers[i];
+            if (peer.connected && peer.reader < consumed) consumed = peer.reader;
+          }
+        } else {
+          for (const peer of peers.values()) {
+            if (peer.connected && peer.reader < consumed) consumed = peer.reader;
+          }
         }
+      }
       const drop = consumed - first;
       if (drop < 60) return;
       if (drop >= count) {

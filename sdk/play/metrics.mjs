@@ -177,8 +177,10 @@ export function sanitize(input) {
   ) {
     sample.browser = input.browser;
   }
-  for (const key in input) {
-    if (!Object.hasOwn(input, key) || !fields.has(key)) continue;
+  const keys = Object.keys(input);
+  for (let i = 0; i < keys.length; i++) {
+    const key = keys[i];
+    if (!fields.has(key)) continue;
     const v = input[key];
     if (Number.isFinite(v) && Math.abs(v) <= 1e9) sample[key] = Math.round(v * 100) / 100;
   }

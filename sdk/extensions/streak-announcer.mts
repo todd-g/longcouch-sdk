@@ -31,8 +31,8 @@ function formatLap(ms: number): string | null {
   return Math.floor(ms / 60000) + ':' + seconds + '.' + String(ms % 1000).padStart(3, '0');
 }
 
-function pairKey(a: number, b: number): string {
-  return a < b ? `${a}:${b}` : `${b}:${a}`;
+function pairKey(a: number, b: number): number {
+  return a < b ? a * 65536 + b : b * 65536 + a;
 }
 
 export function createStreakAnnouncerPlugin(options: StreakAnnouncerOptions = {}): MomentPlugin {
@@ -43,7 +43,7 @@ export function createStreakAnnouncerPlugin(options: StreakAnnouncerOptions = {}
 
   const streaks = new Map<number, number>();
   const lostLead = new Set<number>();
-  const pairExchanges = new Map<string, { lastActor: number; swaps: number; announced: boolean }>();
+  const pairExchanges = new Map<number, { lastActor: number; swaps: number; announced: boolean }>();
   let bestLapMs = Infinity;
 
   function reset(): void {
