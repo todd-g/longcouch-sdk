@@ -371,3 +371,49 @@ test('per-peer bandwidth congestion reaches tier 3 under severe loss/RTT, holds 
   linkA.close();
   linkB.close();
 });
+
+test('adaptive media policy ignores deadband RTT oscillation and responds to clip-drop pressure with clean recovery', async () => {
+  const a = sender();
+  const requests = [];
+  const camera = cameraControl({ getSettings: () => ({ height: 180 }), applyConstraints: async () => {} }, true);
+  const link = camera.attach(a, (tier) => requests.push(tier));
+  await tick();
+
+  // Oscillating RTT inside [84ms, 119ms] deadband must not flap netTier.
+  for (let s = 1; s <= 30; s++) {
+    link.observe(
+      new Map([
+        ['t', { type: 'transport', selectedCandidatePairId: 'p1' }],
+        ['p1', { type: 'candidate-pair', id: 'p1', state: 'succeeded', nominated: true, currentRoundTripTime: s % 2 ? 0.084 : 0.119 }],
+        ['out', { type: 'outbound-rtp', kind: 'video', timestamp: s * 1000, framesEncoded: s * 10, bytesSent: s * 12000, frameHeight: 180, qualityLimitationReason: 'none' }],
+      ]),
+    );
+  }
+  await tick();
+  assert.equal(link.target, 0);
+  assert.equal(camera.stats().callNetTier, 0);
+
+  // Clip drop increments + gap>=35ms trigger local tier step-down even when CPU p95 is below 14ms.
+  for (let i = 1; i <= 3; i++) {
+    camera.observe({ phase: 'play', hidden: false, steps: 60, p50: 10, p95: 12, overBudget: 0, backlog: 0, gap: 40, clipActive: true, clipDropped: i }, 1000);
+  }
+  await tick();
+  assert.equal(camera.stats().callTier, 1);
+  assert.equal(link.target, 1);
+  assert.equal(requests.at(-1), 1);
+
+  // Neutral zone CPU (p95=12.5) holds tier 1 without flapping.
+  for (let i = 0; i < 20; i++) {
+    camera.observe({ phase: 'play', hidden: false, steps: 60, p50: 11, p95: 12.5, overBudget: 0, backlog: 0, gap: 16, clipActive: false, clipDropped: 3 }, 1000);
+  }
+  assert.equal(camera.stats().callTier, 1);
+
+  // Sustained spare headroom (>=14.5s) recovers cleanly back to tier 0.
+  for (let i = 0; i < 15; i++) {
+    camera.observe({ phase: 'play', hidden: false, steps: 60, p50: 8, p95: 9.5, overBudget: 0, backlog: 0, gap: 16, clipActive: false, clipDropped: 3 }, 1000);
+  }
+  await tick();
+  assert.equal(camera.stats().callTier, 0);
+  assert.equal(link.target, 0);
+  link.close();
+});
