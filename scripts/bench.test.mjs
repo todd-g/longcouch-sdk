@@ -1,12 +1,13 @@
 // Lightweight deterministic fail-closed regression tests for scripts/bench.mjs.
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { mkdtempSync, cpSync, readFileSync, writeFileSync, rmSync } from 'node:fs';
+import { mkdtempSync, cpSync, existsSync, readFileSync, writeFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
 import {
   SCENARIO_NAMES,
+  auditE2eMatch4SeatWorkload,
   compareRunBatches,
   parseOnlyFilter,
   parsePairsArg,
@@ -123,5 +124,63 @@ test('bench.mjs CLI fails closed with non-zero exit on invalid flags/selections 
     assert.match(res.stderr, /Semantic checksum mismatch/);
   } finally {
     rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('e2e.match4seat60hz untimed workload oracle proves bot dispatch/collect, seat-4 placement, grid/pack, delivery, and 8-frame rollbacks', async () => {
+  // 2640 frames = 11 rollback cycles, including frame 2640 where kill (80), lead (110), and rollback (240) all coincide.
+  const headAudit = await auditE2eMatch4SeatWorkload('./dist', { frames: 2640 });
+  assert.equal(headAudit.frames, 2640);
+  assert.equal(headAudit.stepCalls, 2640 + 11 * 8);
+  assert.equal(headAudit.observerWatchCalls, 2640 / 8 + 11);
+  assert.equal(headAudit.watchKillsEmitted, 2640 / 80 + 11);
+  assert.equal(headAudit.rollbackTransitions, 11);
+  assert.equal(headAudit.nonNeutralBotFrames, 2640);
+  assert.deepEqual(headAudit.deliveredCounts, { 4: 2640, 2: 2640, 3: 2640 });
+  assert.deepEqual(headAudit.readerStatus, { through: 2640, correctedPolls: 11, armed: true, pending: 0 });
+  assert.equal(headAudit.confirmedEventCount, 2640 / 80 + 2640 / 110);
+  assert.equal(headAudit.busStats.delivered, headAudit.confirmedEventCount);
+  assert.equal(headAudit.busStats.faults, 0);
+  assert.ok(headAudit.busStats.actions > 0);
+
+  // Differential check vs baseline dist when present (e.g., /tmp/lcsdk-night/baseline/dist or LC_BENCH_BASELINE_DIST).
+  const baselineDist = process.env.LC_BENCH_BASELINE_DIST || '/tmp/lcsdk-night/baseline/dist';
+  if (existsSync(join(baselineDist, 'events.mjs'))) {
+    const baseAudit = await auditE2eMatch4SeatWorkload(baselineDist, { frames: 2640 });
+    assert.deepEqual(headAudit, baseAudit);
+  }
+
+  // Also prove the actual timed e2e.match4seat60hz CLI scenario reaches all 75 rollbacks and 18000 confirmations.
+  const run = spawnSync(
+    process.execPath,
+    ['scripts/bench.mjs', './dist', '--only=e2e.match4seat60hz', '--json'],
+    { encoding: 'utf8' },
+  );
+  assert.equal(run.status, 0, `e2e.match4seat60hz failed: ${run.stderr}`);
+  const parsed = JSON.parse(run.stdout.trim());
+  const e2e = parsed.results['e2e.match4seat60hz'];
+  assert.deepEqual(e2e.extra.readerStatus, { through: 18000, correctedPolls: 75, armed: true, pending: 0 });
+  assert.equal(e2e.extra.busStats.delivered, 240);
+  assert.equal(e2e.extra.busStats.actions, 338);
+  assert.equal(e2e.extra.busStats.faults, 0);
+});
+
+test('e2e.match4seat60hz workload oracle fails closed on negative controls when meaningful work vanishes', async () => {
+  const negativeControls = [
+    ['neutral-bot', /Bot pad mismatch/],
+    ['wrong-seat', /readGrid seat/],
+    ['drop-delivery', /delivered rows/],
+    ['corrupt-delivery', /seat 4 mismatch/],
+    ['corrupt-packed', /Packed seat/],
+    ['unreachable-rollback', /Rollback count mismatch/],
+    ['skip-confirm', /Unexpected final readerStatus/],
+    ['drop-dispatch', /Bot dispatch failed/],
+  ];
+  for (const [fault, pattern] of negativeControls) {
+    await assert.rejects(
+      () => auditE2eMatch4SeatWorkload('./dist', { frames: 720, fault }),
+      pattern,
+      `expected oracle to fail closed for negative control "${fault}"`,
+    );
   }
 });

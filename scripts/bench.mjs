@@ -139,6 +139,23 @@ export function sumGcInWindow(entries, t0, t1) {
   return { gcCount: count, gcMs: +ms.toFixed(3) };
 }
 
+function fnvInit() {
+  return 2166136261 >>> 0;
+}
+function fnvInt(h, n) {
+  h = Math.imul(h ^ (n & 0xff), 16777619) >>> 0;
+  h = Math.imul(h ^ ((n >>> 8) & 0xff), 16777619) >>> 0;
+  h = Math.imul(h ^ ((n >>> 16) & 0xff), 16777619) >>> 0;
+  h = Math.imul(h ^ ((n >>> 24) & 0xff), 16777619) >>> 0;
+  return h;
+}
+function fnvStr(h, s) {
+  for (let i = 0; i < s.length; i++) {
+    h = Math.imul(h ^ s.charCodeAt(i), 16777619) >>> 0;
+  }
+  return h;
+}
+
 function median(arr) {
   const s = [...arr].sort((a, b) => a - b);
   const mid = s.length >> 1;
@@ -345,23 +362,6 @@ async function runSingleBench() {
     }
   });
   gcObs.observe({ entryTypes: ['gc'] });
-
-function fnvInit() {
-  return 2166136261 >>> 0;
-}
-function fnvInt(h, n) {
-  h = Math.imul(h ^ (n & 0xff), 16777619) >>> 0;
-  h = Math.imul(h ^ ((n >>> 8) & 0xff), 16777619) >>> 0;
-  h = Math.imul(h ^ ((n >>> 16) & 0xff), 16777619) >>> 0;
-  h = Math.imul(h ^ ((n >>> 24) & 0xff), 16777619) >>> 0;
-  return h;
-}
-function fnvStr(h, s) {
-  for (let i = 0; i < s.length; i++) {
-    h = Math.imul(h ^ s.charCodeAt(i), 16777619) >>> 0;
-  }
-  return h;
-}
 
 function percentiles(samples) {
   if (!samples.length) return { p50: 0, p95: 0, p99: 0, max: 0 };
@@ -1207,7 +1207,7 @@ const scenarios = {
       if (f % 80 === 0) kills++;
       if (f % 110 === 0) leader = (leader + 1) & 3;
       journal.step(f, read32);
-      if (f % 240 === 0 && f > confirmedFrame + 8) {
+      if (f % 240 === 0 && f >= confirmedFrame + 8) {
         for (let rf = f - 7; rf <= f; rf++) journal.step(rf, read32);
       }
       if (f % 8 === 0) {
@@ -1238,6 +1238,15 @@ const scenarios = {
       else if (f > frames * 0.83) lateUs.push(fullUs);
     }
 
+    const readerStatus = journal.status();
+    const busStats = bus.stats();
+    h = fnvInt(h, readerStatus.through);
+    h = fnvInt(h, readerStatus.correctedPolls);
+    h = fnvInt(h, readerStatus.pending);
+    h = fnvInt(h, busStats.delivered);
+    h = fnvInt(h, busStats.actions);
+    for (let i = 0; i < peers.length; i++) h = fnvInt(h, peers[i].reader);
+
     for (const l of camLinks) l.close();
     bus.close();
     await botProvider.close();
@@ -1249,7 +1258,7 @@ const scenarios = {
       lateUs: percentiles(lateUs),
       extra: {
         busStats: bus.stats(),
-        readerStatus: journal.status(),
+        readerStatus,
       },
     };
   },
@@ -1497,6 +1506,428 @@ const scenarios = {
         `  ${name.padEnd(34)} ${String(r.ms).padStart(8)} ms | GC ${String(r.gcCount).padStart(2)} (${String(r.gcMs).padStart(5)}ms) | hash=${r.hash} ${extras.join(' | ')}`,
       );
     }
+  }
+}
+
+// Deterministic untimed workload oracle for e2e.match4seat60hz.
+// Runs outside the timed benchmark loop so validation overhead never pollutes timings,
+// while proving that dispatch/collect, non-neutral bot pad placement in seat 4,
+// readGrid/pack/unpack, deliverFrames rows, and 8-frame rollback + confirmation
+// semantics all genuinely execute and fail closed if meaningful work vanishes.
+export async function auditE2eMatch4SeatWorkload(distDir, options = {}) {
+  const { frames = 720, fault = null } = options;
+  if (!Number.isSafeInteger(frames) || frames < 240 || frames % 240 !== 0) {
+    throw new Error(`auditE2eMatch4SeatWorkload requires frames to be a positive multiple of 240, got ${frames}`);
+  }
+  const absDist = resolve(distDir);
+  const importMod = (rel) => import(pathToFileURL(join(absDist, rel)).href);
+  const [seatsMod, lobbyMod, eventsMod, botsMod, pluginsMod] = await Promise.all([
+    importMod("play/seats.mjs"),
+    importMod("play/lobby.mjs"),
+    importMod("events.mjs"),
+    importMod("bots/index.mjs"),
+    importMod("plugins.mjs"),
+  ]);
+
+  const ZERO_INPUT = Object.freeze({ buttons: 0, lx: 0, ly: 0, cx: 0, cy: 0 });
+  const padEq = (a, b) =>
+    a &&
+    b &&
+    a.buttons === b.buttons &&
+    a.lx === b.lx &&
+    a.ly === b.ly &&
+    a.cx === b.cx &&
+    a.cy === b.cy;
+  const packedEq = (a, b) =>
+    Array.isArray(a) && Array.isArray(b) && a.length === b.length && a.every((v, idx) => v === b[idx]);
+
+  const hostHist = seatsMod.inputHistory();
+  const deliveredByPeer = new Map();
+  const peers = [4, 2, 3].map((n) => {
+    const delivered = [];
+    deliveredByPeer.set(n, delivered);
+    return {
+      ...seatsMod.seatState(n),
+      connected: true,
+      live: true,
+      lastPad: 0,
+      pad: ZERO_INPUT,
+      channel: {
+        queued: 1,
+        send(msg) {
+          if (fault === "drop-delivery" && n === 4 && msg.from === 10) {
+            // Silently drop row 10 while still returning true so reader advances past it.
+            return true;
+          }
+          for (let r = 0; r < msg.rows.length; r++) {
+            let row = msg.rows[r];
+            if (fault === "corrupt-delivery" && n === 4 && msg.from + r === 12) {
+              row = row.map((seatPad, idx) =>
+                idx === 3 ? [seatPad[0] ^ 1, seatPad[1], seatPad[2]] : seatPad,
+              );
+            }
+            delivered.push({ frameIndex: msg.from + r, head: msg.head, row });
+          }
+          return true;
+        },
+      },
+      rttMs: 22,
+      lead: 2,
+    };
+  });
+
+  let now = 0;
+  const botProvider = botsMod.createBotControllerProvider({ clock: () => now, defaultDeadlineMs: 12 });
+  let botHandler;
+  const botMem = botsMod.createMemoryEndpoint((m) => botHandler(m), { clone: false });
+  botHandler = botsMod.createLanePilotHandler((reply) => botMem.emitMessage(reply), () => {});
+  botProvider.assignSeat(3, {
+    endpoint: botMem.endpoint,
+    observationSchema: botsMod.LANE_PILOT_SCHEMA,
+    view: "player",
+  });
+
+  const confirmedEvents = [];
+  let bannerCount = 0;
+  let clipMarkCount = 0;
+  let soundCount = 0;
+  const bus = pluginsMod.createMomentPlugins({
+    matchId: "e2e-match",
+    game: "arena",
+    actorLabel: (p) => ["P1", "P2", "P3", "Bot4"][p] ?? null,
+    onBanner: () => {
+      bannerCount++;
+    },
+    onClipMark: () => {
+      clipMarkCount++;
+    },
+    onSound: () => {
+      soundCount++;
+    },
+  });
+  bus.register(pluginsMod.createStreakAnnouncerPlugin());
+  for (let i = 1; i <= 3; i++) {
+    bus.register({
+      id: `e2e-p${i}`,
+      onMoment(m, ctx) {
+        if (m.seq % (i * 11) === 0) ctx.banner(`${m.kind} #${m.seq}`, "live");
+      },
+    });
+  }
+
+  let kills = 0;
+  let leader = 0;
+  let observerWatchCalls = 0;
+  let watchKillsEmitted = 0;
+  const reader = {
+    game: "arena",
+    signature: [[0x80000000, 0xabcdef01]],
+    observe: () => ({ phase: "play" }),
+    watch(mem, seen, emit) {
+      observerWatchCalls++;
+      const k = mem.u32(0x80000010);
+      if (k !== (seen.get("k") ?? 0)) {
+        seen.set("k", k);
+        watchKillsEmitted++;
+        emit({ kind: "kill", by: k & 3, on: (k + 1) & 3, n: k });
+      }
+      const l = mem.u32(0x80000014);
+      const pl = seen.get("l");
+      if (pl !== undefined && pl !== l) emit({ kind: "lead", by: l, on: pl, n: null });
+      seen.set("l", l);
+    },
+  };
+  const journal = eventsMod.confirmedReader(reader, (ev) => {
+    confirmedEvents.push(ev);
+    bus.receive(ev);
+  });
+  const read32 = (addr) => {
+    if (addr === 0x80000000) return 0xabcdef01;
+    if (addr === 0x80000010) return kills;
+    if (addr === 0x80000014) return leader;
+    return 0;
+  };
+
+  let confirmedFrame = 0;
+  let stepCalls = 0;
+  let nonNeutralBotFrames = 0;
+  let rollbackTransitions = 0;
+  let padsDigest = fnvInit();
+  let deliveredDigest = fnvInit();
+  let eventsDigest = fnvInit();
+  const expectedPackedRows = [];
+
+  try {
+    for (let f = 1; f <= frames; f++) {
+      now = f * 16.6667;
+      const observation = {
+        schema: botsMod.LANE_PILOT_SCHEMA,
+        view: "player",
+        fields: {
+          lateralOffset: Math.sin(f * 0.04) * 0.7,
+          headingError: Math.cos(f * 0.03) * 0.2,
+          upcomingCurve: Math.sin(f * 0.015) * 0.6,
+          speedRatio: 0.75,
+          obstacleSide: 0,
+          offTrack: false,
+        },
+      };
+
+      const dRes =
+        fault === "drop-dispatch" && f === 10
+          ? { ok: false, reason: "injected-drop" }
+          : botProvider.dispatch(3, {
+              sourceFrame: f,
+              targetFrame: f,
+              observation,
+            });
+      if (!dRes.ok) {
+        throw new Error(`Bot dispatch failed at frame ${f}: ${dRes.reason ?? "unknown"}`);
+      }
+
+      const decision = botProvider.collect(3, f);
+      if (decision.source !== "bot" || decision.replayed !== false || decision.generation !== 1) {
+        throw new Error(
+          `Unexpected bot collect decision at frame ${f}: source=${decision.source} replayed=${decision.replayed} gen=${decision.generation}`,
+        );
+      }
+
+      const expectedBotPad = botsMod.decideLanePilotPad(observation, botsMod.DEFAULT_CONTROL_LIMITS);
+      const botPad = fault === "neutral-bot" ? ZERO_INPUT : decision.pad;
+      if (!padEq(botPad, expectedBotPad)) {
+        throw new Error(
+          `Bot pad mismatch at frame ${f}: got ${JSON.stringify(botPad)} expected ${JSON.stringify(expectedBotPad)}`,
+        );
+      }
+      if (!padEq(botPad, ZERO_INPUT)) nonNeutralBotFrames++;
+
+      const expectedPeerPads = new Map();
+      expectedPeerPads.set(4, botPad);
+      for (let i = 0; i < peers.length; i++) {
+        const p = peers[i];
+        if (p.number === 4) {
+          p.pad = fault === "wrong-seat" ? ZERO_INPUT : botPad;
+          p.lastPad = now;
+        } else {
+          const rawPad = { buttons: f & 3, lx: ((f + i * 13) % 160) - 80, ly: 0, cx: 0, cy: 0 };
+          const packed = seatsMod.pack(rawPad);
+          if (!seatsMod.valid(packed)) {
+            throw new Error(`Peer ${p.number} packed pad failed valid() at frame ${f}`);
+          }
+          const unpacked = seatsMod.unpack(packed);
+          if (!padEq(unpacked, rawPad)) {
+            throw new Error(`Peer ${p.number} pack/unpack round-trip mismatch at frame ${f}`);
+          }
+          expectedPeerPads.set(p.number, unpacked);
+          p.pad = fault === "wrong-seat" && p.number === 2 ? botPad : unpacked;
+          p.lastPad = now;
+        }
+        p.ackFrame = f - 2;
+        const cHash = (f * 2654435761) >>> 0;
+        p.compare.record(0, f, cHash, false);
+        p.compare.record(1, f, cHash, false);
+      }
+
+      const local = { buttons: 1, lx: (f % 80) - 40, ly: 0, cx: 0, cy: 0 };
+      const pads = seatsMod.readGrid(local, peers, f, now, true);
+      if (pads.length !== 4) {
+        throw new Error(`readGrid returned ${pads.length} seats at frame ${f}, expected 4`);
+      }
+      const expectedGrid = [local, expectedPeerPads.get(2), expectedPeerPads.get(3), expectedPeerPads.get(4)];
+      for (let s = 0; s < 4; s++) {
+        if (!padEq(pads[s], expectedGrid[s])) {
+          throw new Error(
+            `readGrid seat ${s + 1} mismatch at frame ${f}: got ${JSON.stringify(pads[s])} expected ${JSON.stringify(expectedGrid[s])}`,
+          );
+        }
+      }
+
+      const packedRow = pads.map(seatsMod.pack);
+      if (fault === "corrupt-packed" && f === 15) {
+        packedRow[3] = [packedRow[3][0] ^ 1, packedRow[3][1], packedRow[3][2]];
+      }
+      for (let s = 0; s < 4; s++) {
+        if (!seatsMod.valid(packedRow[s])) {
+          throw new Error(`Packed seat ${s + 1} invalid at frame ${f}`);
+        }
+        if (!padEq(seatsMod.unpack(packedRow[s]), expectedGrid[s])) {
+          throw new Error(`Packed seat ${s + 1} value mismatch at frame ${f}`);
+        }
+        for (let k = 0; k < packedRow[s].length; k++) {
+          padsDigest = fnvInt(padsDigest, packedRow[s][k]);
+        }
+      }
+
+      expectedPackedRows.push(packedRow);
+      hostHist.push(packedRow);
+      for (let i = 0; i < peers.length; i++) seatsMod.deliverFrames(peers[i], hostHist);
+      hostHist.release(f, peers);
+      lobbyMod.blockingSeat(peers, f, true);
+
+      if (f % 80 === 0) kills++;
+      if (f % 110 === 0) leader = (leader + 1) & 3;
+      journal.step(f, read32);
+      stepCalls++;
+
+      const shouldRollback =
+        fault === "unreachable-rollback"
+          ? f % 240 === 0 && f > confirmedFrame + 8
+          : f % 240 === 0 && f >= confirmedFrame + 8;
+      if (shouldRollback) {
+        const beforeRb = journal.status();
+        if (beforeRb.pending !== 1) {
+          throw new Error(`Expected 1 pending poll before rollback at frame ${f}, got ${beforeRb.pending}`);
+        }
+        for (let rf = f - 7; rf <= f; rf++) {
+          journal.step(rf, read32);
+          stepCalls++;
+          if (rf === f - 7) {
+            const midRb = journal.status();
+            if (midRb.pending !== 0 || midRb.correctedPolls !== beforeRb.correctedPolls + 1) {
+              throw new Error(
+                `Rollback step ${rf} did not clear pending poll or increment correctedPolls: before=${JSON.stringify(beforeRb)} mid=${JSON.stringify(midRb)}`,
+              );
+            }
+          }
+        }
+        const afterRb = journal.status();
+        if (afterRb.pending !== 1 || afterRb.correctedPolls !== beforeRb.correctedPolls + 1) {
+          throw new Error(
+            `Replay through frame ${f} did not re-establish pending poll: after=${JSON.stringify(afterRb)}`,
+          );
+        }
+        rollbackTransitions++;
+      }
+
+      if (f % 8 === 0 && !(fault === "skip-confirm" && f === frames)) {
+        journal.confirm(f);
+        confirmedFrame = f;
+        const afterConf = journal.status();
+        if (afterConf.through !== f || afterConf.pending !== 0) {
+          throw new Error(`Confirmation at frame ${f} left unexpected status: ${JSON.stringify(afterConf)}`);
+        }
+      }
+    }
+
+    // Verify bot provider statistics
+    const seat3Snap = botProvider.seatInfo(3);
+    if (
+      seat3Snap.stats.dispatched !== frames ||
+      seat3Snap.stats.accepted !== frames ||
+      seat3Snap.stats.timeouts !== 0 ||
+      seat3Snap.stats.invalidPads !== 0 ||
+      seat3Snap.stats.lateReplies !== 0 ||
+      seat3Snap.stats.crashes !== 0
+    ) {
+      throw new Error(`Unexpected bot seat 3 stats: ${JSON.stringify(seat3Snap.stats)}`);
+    }
+    if (nonNeutralBotFrames === 0) {
+      throw new Error("Bot produced zero non-neutral frames");
+    }
+
+    // Verify delivered rows for every peer
+    const deliveredCounts = {};
+    for (const p of peers) {
+      const delivered = deliveredByPeer.get(p.number);
+      deliveredCounts[p.number] = delivered.length;
+      if (p.reader !== frames) {
+        throw new Error(`Peer ${p.number} reader=${p.reader}, expected ${frames}`);
+      }
+      if (delivered.length !== frames) {
+        throw new Error(`Peer ${p.number} received ${delivered.length} delivered rows, expected ${frames}`);
+      }
+      for (let idx = 0; idx < frames; idx++) {
+        const item = delivered[idx];
+        if (item.frameIndex !== idx) {
+          throw new Error(`Peer ${p.number} non-contiguous delivered row at ${idx}: got frameIndex=${item.frameIndex}`);
+        }
+        const expectedRow = expectedPackedRows[idx];
+        if (item.row.length !== 4) {
+          throw new Error(`Peer ${p.number} row ${idx} has ${item.row.length} seats, expected 4`);
+        }
+        for (let s = 0; s < 4; s++) {
+          if (!packedEq(item.row[s], expectedRow[s])) {
+            throw new Error(`Peer ${p.number} row ${idx} seat ${s + 1} mismatch`);
+          }
+          for (let k = 0; k < item.row[s].length; k++) {
+            deliveredDigest = fnvInt(deliveredDigest, item.row[s][k]);
+          }
+        }
+      }
+    }
+
+    // Verify journal rollbacks, step counts, observer polls, and confirmed events
+    const expectedRollbacks = Math.floor(frames / 240);
+    const readerStatus = journal.status();
+    if (readerStatus.through !== frames || readerStatus.pending !== 0 || !readerStatus.armed) {
+      throw new Error(`Unexpected final readerStatus: ${JSON.stringify(readerStatus)}`);
+    }
+    if (readerStatus.correctedPolls !== expectedRollbacks || rollbackTransitions !== expectedRollbacks) {
+      throw new Error(
+        `Rollback count mismatch: correctedPolls=${readerStatus.correctedPolls}, transitions=${rollbackTransitions}, expected=${expectedRollbacks}`,
+      );
+    }
+    const expectedSteps = frames + expectedRollbacks * 8;
+    if (stepCalls !== expectedSteps) {
+      throw new Error(`Step count mismatch: got ${stepCalls}, expected ${expectedSteps}`);
+    }
+    const expectedPolls = Math.floor(frames / 8) + expectedRollbacks;
+    if (observerWatchCalls !== expectedPolls) {
+      throw new Error(`Observer watch poll count mismatch: got ${observerWatchCalls}, expected ${expectedPolls}`);
+    }
+    const expectedWatchKills = Math.floor(frames / 80) + expectedRollbacks;
+    if (watchKillsEmitted !== expectedWatchKills) {
+      throw new Error(
+        `Observer watch kill re-emission count mismatch: got ${watchKillsEmitted}, expected ${expectedWatchKills}`,
+      );
+    }
+
+    // Verify confirmed moments: exact count, monotonic seq, no duplicates from rollbacks
+    const expectedEventsCount = Math.min(240, Math.floor(frames / 80) + Math.floor(frames / 110));
+    if (confirmedEvents.length !== expectedEventsCount) {
+      throw new Error(
+        `Confirmed event count mismatch: got ${confirmedEvents.length}, expected ${expectedEventsCount}`,
+      );
+    }
+    for (let i = 0; i < confirmedEvents.length; i++) {
+      const ev = confirmedEvents[i];
+      if (ev.seq !== i + 1) {
+        throw new Error(`Non-monotonic confirmed event seq at index ${i}: got ${ev.seq}`);
+      }
+      eventsDigest = fnvInt(eventsDigest, ev.seq);
+      eventsDigest = fnvInt(eventsDigest, ev.frame);
+      eventsDigest = fnvStr(eventsDigest, ev.event.kind);
+      eventsDigest = fnvInt(eventsDigest, ev.event.by ?? -1);
+      eventsDigest = fnvInt(eventsDigest, ev.event.on ?? -1);
+      eventsDigest = fnvInt(eventsDigest, ev.event.n ?? -1);
+    }
+
+    const busStats = bus.stats();
+    if (busStats.delivered !== confirmedEvents.length || busStats.faults !== 0 || busStats.actions <= 0) {
+      throw new Error(`Unexpected plugin bus stats: ${JSON.stringify(busStats)}`);
+    }
+
+    return {
+      frames,
+      stepCalls,
+      observerWatchCalls,
+      watchKillsEmitted,
+      rollbackTransitions,
+      nonNeutralBotFrames,
+      deliveredCounts,
+      readerStatus,
+      confirmedEventCount: confirmedEvents.length,
+      busStats,
+      bannerCount,
+      clipMarkCount,
+      soundCount,
+      padsDigest: padsDigest.toString(16),
+      deliveredDigest: deliveredDigest.toString(16),
+      eventsDigest: eventsDigest.toString(16),
+    };
+  } finally {
+    bus.close();
+    await botProvider.close();
   }
 }
 
