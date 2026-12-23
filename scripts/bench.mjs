@@ -11,25 +11,249 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 import { resolve, join } from "node:path";
 import v8 from "node:v8";
 
-if (process.argv[2] === "--compare") {
+export const SCENARIO_NAMES = Object.freeze([
+  "netplay.inputHistory.steady",
+  "netplay.inputHistory.catchup",
+  "netplay.gridAndMetrics.60hz",
+  "events.confirmed.longMatch",
+  "events.confirmed.rollbackStorm",
+  "bots.pipeline.4seat60hz",
+  "bots.replay.4seat",
+  "bots.validateObservation.nested",
+  "plugins.moments.8plugins",
+  "media.adaptivePolicy.4seat",
+  "e2e.match4seat60hz",
+  "calls.groupCall.sample",
+  "bots.tape.parseSerialize",
+  "plugins.pictures.pixelHash",
+]);
+
+export function parseOnlyFilter(onlyArg, knownNames = SCENARIO_NAMES) {
+  if (onlyArg === undefined || onlyArg === null) return [...knownNames];
+  if (typeof onlyArg !== "string" || !onlyArg.startsWith("--only=")) {
+    throw new Error(`Invalid --only argument: ${String(onlyArg)}`);
+  }
+  const raw = onlyArg.slice("--only=".length);
+  if (raw.length === 0) {
+    throw new Error("--only= must list at least one scenario name");
+  }
+  const parts = raw.split(",");
+  const known = new Set(knownNames);
+  const selected = new Set();
+  const unknown = [];
+  for (const part of parts) {
+    if (part.length === 0 || part.trim() !== part) {
+      throw new Error(`Invalid empty or whitespace scenario name in ${onlyArg}`);
+    }
+    if (!known.has(part)) unknown.push(part);
+    else selected.add(part);
+  }
+  if (unknown.length > 0) {
+    throw new Error(`Unknown scenario(s) in --only: ${unknown.join(", ")} (known: ${knownNames.join(", ")})`);
+  }
+  if (selected.size === 0) {
+    throw new Error("--only selected zero scenarios");
+  }
+  return knownNames.filter((n) => selected.has(n));
+}
+
+export function parsePairsArg(pairsArg) {
+  if (pairsArg === undefined || pairsArg === null) return 5;
+  if (typeof pairsArg !== "string" || !pairsArg.startsWith("--pairs=")) {
+    throw new Error(`Invalid --pairs argument: ${String(pairsArg)}`);
+  }
+  const raw = pairsArg.slice("--pairs=".length);
+  if (!/^[1-9]\d*$/.test(raw)) {
+    throw new Error(`Invalid --pairs value "${raw}": must be a positive integer >= 1`);
+  }
+  const n = Number(raw);
+  if (!Number.isSafeInteger(n) || n < 1) {
+    throw new Error(`Invalid --pairs value "${raw}": must be a safe positive integer`);
+  }
+  return n;
+}
+
+export function validateCompareArgs(argv, knownNames = SCENARIO_NAMES) {
+  const baseRaw = argv[3];
+  const candRaw = argv[4];
+  if (!baseRaw || baseRaw.startsWith("--") || !candRaw || candRaw.startsWith("--")) {
+    throw new Error("Usage: node scripts/bench.mjs --compare <baselineDist> <candidateDist> [--pairs=N] [--only=a,b]");
+  }
+  let pairsArg = null;
+  let onlyArg = null;
+  for (const arg of argv.slice(5)) {
+    if (arg.startsWith("--pairs=")) {
+      if (pairsArg !== null) throw new Error("Duplicate --pairs argument");
+      pairsArg = arg;
+    } else if (arg.startsWith("--only=")) {
+      if (onlyArg !== null) throw new Error("Duplicate --only argument");
+      onlyArg = arg;
+    } else {
+      throw new Error(`Unknown --compare option: ${arg}`);
+    }
+  }
+  return {
+    baseDir: resolve(baseRaw),
+    candDir: resolve(candRaw),
+    pairs: parsePairsArg(pairsArg),
+    onlyArg,
+    requestedNames: parseOnlyFilter(onlyArg, knownNames),
+  };
+}
+
+export function validateSingleArgs(argv, knownNames = SCENARIO_NAMES) {
+  const distArg = argv[2];
+  if (distArg !== undefined && distArg.startsWith("--")) {
+    throw new Error(`Expected distDir as first argument (or --compare), got flag: ${distArg}`);
+  }
+  let jsonMode = false;
+  let onlyArg = null;
+  for (const arg of argv.slice(3)) {
+    if (arg === "--json") {
+      jsonMode = true;
+    } else if (arg.startsWith("--only=")) {
+      if (onlyArg !== null) throw new Error("Duplicate --only argument");
+      onlyArg = arg;
+    } else {
+      throw new Error(`Unknown option: ${arg}`);
+    }
+  }
+  return {
+    distDir: resolve(distArg ?? "./dist"),
+    jsonMode,
+    onlyArg,
+    requestedNames: parseOnlyFilter(onlyArg, knownNames),
+  };
+}
+
+export function sumGcInWindow(entries, t0, t1) {
+  let count = 0;
+  let ms = 0;
+  for (let i = 0; i < entries.length; i++) {
+    const e = entries[i];
+    if (e.startTime >= t0 && e.startTime <= t1) {
+      count++;
+      ms += e.duration;
+    }
+  }
+  return { gcCount: count, gcMs: +ms.toFixed(3) };
+}
+
+function median(arr) {
+  const s = [...arr].sort((a, b) => a - b);
+  const mid = s.length >> 1;
+  return s.length % 2 ? s[mid] : (s[mid - 1] + s[mid]) / 2;
+}
+
+export function compareRunBatches(baseRuns, candRuns, requestedNames = null) {
+  if (!Array.isArray(baseRuns) || !Array.isArray(candRuns) || baseRuns.length === 0 || baseRuns.length !== candRuns.length) {
+    throw new Error(`Invalid run batches: base=${baseRuns?.length ?? 0}, cand=${candRuns?.length ?? 0}`);
+  }
+  const pairs = baseRuns.length;
+  const firstBase = baseRuns[0];
+  if (!firstBase || typeof firstBase !== "object" || Array.isArray(firstBase)) {
+    throw new Error("Baseline run 0 results must be an object");
+  }
+  const names = requestedNames ? [...requestedNames] : Object.keys(firstBase);
+  if (names.length === 0) {
+    throw new Error("Comparison matched zero scenarios");
+  }
+  const expectedSet = new Set(names);
+
+  const validateRun = (run, label) => {
+    if (!run || typeof run !== "object" || Array.isArray(run)) {
+      throw new Error(`${label} results must be an object`);
+    }
+    const keys = Object.keys(run);
+    for (const k of names) {
+      if (!Object.hasOwn(run, k)) {
+        throw new Error(`${label} is missing required scenario "${k}"`);
+      }
+      const r = run[k];
+      if (!r || typeof r !== "object") {
+        throw new Error(`${label} scenario "${k}" result must be an object`);
+      }
+      if (typeof r.ms !== "number" || !Number.isFinite(r.ms) || r.ms < 0) {
+        throw new Error(`${label} scenario "${k}" has invalid ms: ${String(r.ms)}`);
+      }
+      if (typeof r.hash !== "string" || r.hash.length === 0) {
+        throw new Error(`${label} scenario "${k}" is missing a non-empty checksum hash`);
+      }
+      if (typeof r.gcCount !== "number" || !Number.isFinite(r.gcCount) || r.gcCount < 0) {
+        throw new Error(`${label} scenario "${k}" has invalid gcCount: ${String(r.gcCount)}`);
+      }
+      if (typeof r.gcMs !== "number" || !Number.isFinite(r.gcMs) || r.gcMs < 0) {
+        throw new Error(`${label} scenario "${k}" has invalid gcMs: ${String(r.gcMs)}`);
+      }
+    }
+    for (const k of keys) {
+      if (!expectedSet.has(k)) {
+        throw new Error(`${label} contains unexpected extra scenario "${k}"`);
+      }
+    }
+  };
+
+  for (let i = 0; i < pairs; i++) {
+    validateRun(baseRuns[i], `baseRuns[${i}]`);
+    validateRun(candRuns[i], `candRuns[${i}]`);
+  }
+
+  let mismatch = false;
+  const rows = [];
+  for (const name of names) {
+    const bMs = baseRuns.map((r) => r[name].ms);
+    const cMs = candRuns.map((r) => r[name].ms);
+    const bMed = median(bMs);
+    const cMed = median(cMs);
+    const pct = bMed === 0 ? 0 : ((cMed - bMed) / bMed) * 100;
+    const p95Key = ["tickUs", "pollUs", "rollbackCycleUs", "frameUs", "msgUs", "sampleUs"].find(
+      (k) => firstBase[name][k],
+    );
+    let bP95 = null;
+    let cP95 = null;
+    if (p95Key) {
+      const bVals = baseRuns.map((r) => r[name][p95Key]?.p95);
+      const cVals = candRuns.map((r) => r[name][p95Key]?.p95);
+      if (!bVals.every((v) => typeof v === "number" && Number.isFinite(v)) || !cVals.every((v) => typeof v === "number" && Number.isFinite(v))) {
+        throw new Error(`Scenario "${name}" has missing or non-finite ${p95Key}.p95 across runs`);
+      }
+      bP95 = median(bVals);
+      cP95 = median(cVals);
+    }
+    const p95Pct = bP95 && cP95 ? ((cP95 - bP95) / bP95) * 100 : null;
+    const bGc = median(baseRuns.map((r) => r[name].gcCount));
+    const cGc = median(candRuns.map((r) => r[name].gcCount));
+    const bGcMs = median(baseRuns.map((r) => r[name].gcMs));
+    const cGcMs = median(candRuns.map((r) => r[name].gcMs));
+    const baseHash = firstBase[name].hash;
+    const allMatch =
+      baseRuns.every((r) => r[name].hash === baseHash) && candRuns.every((r) => r[name].hash === baseHash);
+    if (!allMatch) mismatch = true;
+    let wins = 0;
+    for (let i = 0; i < pairs; i++) if (cMs[i] < bMs[i]) wins++;
+    rows.push({ name, bMed, cMed, pct, bP95, cP95, p95Pct, bGc, cGc, bGcMs, cGcMs, allMatch, wins, pairs });
+  }
+  return { ok: !mismatch, rows };
+}
+
+const isMain = process.argv[1] && resolve(process.argv[1]) === resolve(fileURLToPath(import.meta.url));
+
+if (isMain && process.argv[2] === "--compare") {
+  let cfg;
+  try {
+    cfg = validateCompareArgs(process.argv);
+  } catch (err) {
+    console.error(`ERROR: ${err.message}`);
+    process.exit(1);
+  }
   const selfPath = fileURLToPath(import.meta.url);
-  const baseDir = resolve(process.argv[3] ?? "./dist");
-  const candDir = resolve(process.argv[4] ?? "./dist");
-  const extra = process.argv.slice(5);
-  const pairsArg = extra.find((a) => a.startsWith("--pairs="));
-  const pairs = pairsArg ? Number(pairsArg.slice("--pairs=".length)) : 5;
-  const onlyArg = extra.find((a) => a.startsWith("--only="));
+  const { baseDir, candDir, pairs, onlyArg, requestedNames } = cfg;
 
   const runOne = (dir) => {
     const cmdArgs = ["--expose-gc", selfPath, dir, "--json"];
     if (onlyArg) cmdArgs.push(onlyArg);
     const out = execFileSync(process.execPath, cmdArgs, { encoding: "utf8", maxBuffer: 16 * 1024 * 1024 });
     return JSON.parse(out).results;
-  };
-  const median = (arr) => {
-    const s = [...arr].sort((a, b) => a - b);
-    const mid = s.length >> 1;
-    return s.length % 2 ? s[mid] : (s[mid - 1] + s[mid]) / 2;
   };
 
   const baseRuns = [];
@@ -44,8 +268,14 @@ if (process.argv[2] === "--compare") {
     }
   }
 
-  const names = Object.keys(baseRuns[0]);
-  let mismatch = false;
+  let compared;
+  try {
+    compared = compareRunBatches(baseRuns, candRuns, requestedNames);
+  } catch (err) {
+    console.error(`ERROR: ${err.message}`);
+    process.exit(1);
+  }
+
   console.log(`Interleaved A/B Comparison (${pairs} pairs = ${pairs * 2} isolated runs)`);
   console.log(`  Baseline:  ${baseDir}`);
   console.log(`  Candidate: ${candDir}\n`);
@@ -54,87 +284,67 @@ if (process.argv[2] === "--compare") {
   );
   console.log("-".repeat(126));
 
-  for (const name of names) {
-    const bMs = baseRuns.map((r) => r[name].ms);
-    const cMs = candRuns.map((r) => r[name].ms);
-    const bMed = median(bMs);
-    const cMed = median(cMs);
-    const pct = ((cMed - bMed) / bMed) * 100;
-    const p95Key = ["tickUs", "pollUs", "rollbackCycleUs", "frameUs", "msgUs", "sampleUs"].find(
-      (k) => baseRuns[0][name][k],
-    );
-    const bP95 = p95Key ? median(baseRuns.map((r) => r[name][p95Key].p95)) : null;
-    const cP95 = p95Key ? median(candRuns.map((r) => r[name][p95Key].p95)) : null;
-    const p95Pct = bP95 && cP95 ? ((cP95 - bP95) / bP95) * 100 : null;
-    const bGc = median(baseRuns.map((r) => r[name].gcCount));
-    const cGc = median(candRuns.map((r) => r[name].gcCount));
-    const bGcMs = median(baseRuns.map((r) => r[name].gcMs));
-    const cGcMs = median(candRuns.map((r) => r[name].gcMs));
-    const baseHash = baseRuns[0][name].hash;
-    const allMatch =
-      baseRuns.every((r) => r[name].hash === baseHash) && candRuns.every((r) => r[name].hash === baseHash);
-    if (!allMatch) mismatch = true;
-    let wins = 0;
-    for (let i = 0; i < pairs; i++) if (cMs[i] < bMs[i]) wins++;
-    const deltaStr = `${pct >= 0 ? "+" : ""}${pct.toFixed(1)}%`;
-    const p95DeltaStr = p95Pct !== null ? `${p95Pct >= 0 ? "+" : ""}${p95Pct.toFixed(1)}%` : "-";
+  for (const r of compared.rows) {
+    const deltaStr = `${r.pct >= 0 ? "+" : ""}${r.pct.toFixed(1)}%`;
+    const p95DeltaStr = r.p95Pct !== null ? `${r.p95Pct >= 0 ? "+" : ""}${r.p95Pct.toFixed(1)}%` : "-";
     console.log(
-      `${name.padEnd(32)} ${bMed.toFixed(2).padStart(8)} ${cMed.toFixed(2).padStart(8)} ${deltaStr.padStart(8)} ${(bP95 !== null ? bP95.toFixed(2) + "µ" : "-").padStart(9)} ${(cP95 !== null ? cP95.toFixed(2) + "µ" : "-").padStart(9)} ${p95DeltaStr.padStart(8)} ${(bGc + "→" + cGc).padStart(9)} ${(bGcMs.toFixed(1) + "→" + cGcMs.toFixed(1)).padStart(12)} ${(allMatch ? "OK" : "DIFF").padStart(5)} ${(wins + "/" + pairs).padStart(5)}`,
+      `${r.name.padEnd(32)} ${r.bMed.toFixed(2).padStart(8)} ${r.cMed.toFixed(2).padStart(8)} ${deltaStr.padStart(8)} ${(r.bP95 !== null ? r.bP95.toFixed(2) + "µ" : "-").padStart(9)} ${(r.cP95 !== null ? r.cP95.toFixed(2) + "µ" : "-").padStart(9)} ${p95DeltaStr.padStart(8)} ${(r.bGc + "→" + r.cGc).padStart(9)} ${(r.bGcMs.toFixed(1) + "→" + r.cGcMs.toFixed(1)).padStart(12)} ${(r.allMatch ? "OK" : "DIFF").padStart(5)} ${(r.wins + "/" + r.pairs).padStart(5)}`,
     );
   }
-  if (mismatch) {
+  if (!compared.ok) {
     console.error("\nERROR: Semantic checksum mismatch detected between baseline and candidate!");
     process.exit(1);
   }
   process.exit(0);
 }
 
-
-const distDir = resolve(process.argv[2] ?? './dist');
-const args = process.argv.slice(3);
-const jsonMode = args.includes('--json');
-const onlyArg = args.find((a) => a.startsWith('--only='));
-const onlySet = onlyArg ? new Set(onlyArg.slice('--only='.length).split(',')) : null;
-
-const imp = (rel) => import(pathToFileURL(join(distDir, rel)).href);
-
-const [
-  seatsMod,
-  lobbyMod,
-  metricsMod,
-  routesMod,
-  cameraMod,
-  callsMod,
-  eventsMod,
-  pluginsMod,
-  picturesMod,
-  botsMod,
-  padMod,
-] = await Promise.all([
-  imp('play/seats.mjs'),
-  imp('play/lobby.mjs'),
-  imp('play/metrics.mjs'),
-  imp('play/routes.mjs'),
-  imp('play/camera.mjs'),
-  imp('calls.mjs'),
-  imp('events.mjs'),
-  imp('plugins.mjs'),
-  imp('extensions/pictures.mjs'),
-  imp('bots/index.mjs'),
-  imp('pad.js'),
-]);
-
-const { ZERO_INPUT } = padMod;
-
-let gcCount = 0;
-let gcMs = 0;
-const gcObs = new PerformanceObserver((list) => {
-  for (const entry of list.getEntries()) {
-    gcCount++;
-    gcMs += entry.duration;
+async function runSingleBench() {
+  let cfg;
+  try {
+    cfg = validateSingleArgs(process.argv);
+  } catch (err) {
+    console.error(`ERROR: ${err.message}`);
+    process.exit(1);
   }
-});
-gcObs.observe({ entryTypes: ['gc'] });
+  const { distDir, jsonMode, requestedNames } = cfg;
+
+  const imp = (rel) => import(pathToFileURL(join(distDir, rel)).href);
+
+  const [
+    seatsMod,
+    lobbyMod,
+    metricsMod,
+    routesMod,
+    cameraMod,
+    callsMod,
+    eventsMod,
+    pluginsMod,
+    picturesMod,
+    botsMod,
+    padMod,
+  ] = await Promise.all([
+    imp('play/seats.mjs'),
+    imp('play/lobby.mjs'),
+    imp('play/metrics.mjs'),
+    imp('play/routes.mjs'),
+    imp('play/camera.mjs'),
+    imp('calls.mjs'),
+    imp('events.mjs'),
+    imp('plugins.mjs'),
+    imp('extensions/pictures.mjs'),
+    imp('bots/index.mjs'),
+    imp('pad.js'),
+  ]);
+
+  const { ZERO_INPUT } = padMod;
+
+  const gcEntries = [];
+  const gcObs = new PerformanceObserver((list) => {
+    for (const entry of list.getEntries()) {
+      gcEntries.push({ startTime: entry.startTime, duration: entry.duration });
+    }
+  });
+  gcObs.observe({ entryTypes: ['gc'] });
 
 function fnvInit() {
   return 2166136261 >>> 0;
@@ -1222,61 +1432,74 @@ const scenarios = {
   },
 };
 
-const results = {};
-const names = Object.keys(scenarios).filter((n) => !onlySet || onlySet.has(n));
-
-const flushGc = () => new Promise((r) => setImmediate(r));
-
-// Warm up V8 JIT briefly so measurements reflect steady-state execution rather than cold parsing/tier-up.
-for (const name of names) {
-  await scenarios[name](0.1);
-}
-if (globalThis.gc) globalThis.gc();
-await flushGc();
-
-for (const name of names) {
-  if (globalThis.gc) globalThis.gc();
-  await flushGc();
-  const gcCount0 = gcCount;
-  const gcMs0 = gcMs;
-  const heapBefore = v8.getHeapStatistics().used_heap_size;
-  const t0 = performance.now();
-  const out = await scenarios[name](1);
-  const ms = performance.now() - t0;
-  const heapAfterBeforeGc = v8.getHeapStatistics().used_heap_size;
-  await flushGc();
-  const runGcCount = gcCount - gcCount0;
-  const runGcMs = gcMs - gcMs0;
-  if (globalThis.gc) globalThis.gc();
-  await flushGc();
-  const heapAfterGc = v8.getHeapStatistics().used_heap_size;
-  results[name] = {
-    ms: +ms.toFixed(3),
-    gcCount: runGcCount,
-    gcMs: +runGcMs.toFixed(3),
-    heapPeakDeltaKiB: +((heapAfterBeforeGc - heapBefore) / 1024).toFixed(1),
-    heapRetainedDeltaKiB: +((heapAfterGc - heapBefore) / 1024).toFixed(1),
-    ...out,
-  };
-}
-
-gcObs.disconnect();
-
-if (jsonMode) {
-  console.log(JSON.stringify({ distDir, node: process.version, results }));
-} else {
-  console.log(`Benchmark (${distDir}) Node ${process.version}`);
-  for (const [name, r] of Object.entries(results)) {
-    const extras = [];
-    if (r.tickUs) extras.push(`tick p50=${r.tickUs.p50}µs p95=${r.tickUs.p95}µs p99=${r.tickUs.p99}µs`);
-    if (r.pollUs) extras.push(`poll p50=${r.pollUs.p50}µs p95=${r.pollUs.p95}µs earlyP95=${r.earlyPollUs.p95}µs lateP95=${r.latePollUs.p95}µs`);
-    if (r.earlyUs && r.lateUs) extras.push(`earlyP95=${r.earlyUs.p95}µs lateP95=${r.lateUs.p95}µs`);
-    if (r.rollbackCycleUs) extras.push(`rb p95=${r.rollbackCycleUs.p95}µs`);
-    if (r.frameUs) extras.push(`frame p50=${r.frameUs.p50}µs p95=${r.frameUs.p95}µs`);
-    if (r.msgUs) extras.push(`msg p95=${r.msgUs.p95}µs`);
-    if (r.sampleUs) extras.push(`sample p95=${r.sampleUs.p95}µs`);
-    console.log(
-      `  ${name.padEnd(34)} ${String(r.ms).padStart(8)} ms | GC ${String(r.gcCount).padStart(2)} (${String(r.gcMs).padStart(5)}ms) | hash=${r.hash} ${extras.join(' | ')}`,
-    );
+  const results = {};
+  // Ensure SCENARIO_NAMES stays strictly in sync with defined scenarios.
+  const definedNames = Object.keys(scenarios);
+  if (definedNames.length !== SCENARIO_NAMES.length || definedNames.some((n, i) => n !== SCENARIO_NAMES[i])) {
+    throw new Error('Internal error: SCENARIO_NAMES out of sync with scenarios map');
   }
+  const names = requestedNames;
+
+  // PerformanceObserver('gc') delivers entries after setImmediate in Node 22;
+  // use setTimeout(0) + startTime window filtering so manual pre/post gc() never
+  // leaks into a scenario's GC count.
+  const flushGc = () => new Promise((r) => setTimeout(r, 0));
+
+  // Warm up V8 JIT briefly so measurements reflect steady-state execution rather than cold parsing/tier-up.
+  for (const name of names) {
+    await scenarios[name](0.1);
+  }
+  if (globalThis.gc) globalThis.gc();
+  await flushGc();
+
+  for (const name of names) {
+    if (globalThis.gc) globalThis.gc();
+    await flushGc();
+    gcEntries.length = 0;
+    const heapBefore = v8.getHeapStatistics().used_heap_size;
+    const t0 = performance.now();
+    const out = await scenarios[name](1);
+    const t1 = performance.now();
+    const ms = t1 - t0;
+    const heapAfterBeforeGc = v8.getHeapStatistics().used_heap_size;
+    await flushGc();
+    const { gcCount: runGcCount, gcMs: runGcMs } = sumGcInWindow(gcEntries, t0, t1);
+    if (globalThis.gc) globalThis.gc();
+    await flushGc();
+    const heapAfterGc = v8.getHeapStatistics().used_heap_size;
+    results[name] = {
+      ms: +ms.toFixed(3),
+      gcCount: runGcCount,
+      gcMs: runGcMs,
+      // End-of-run pre-GC heap delta (NOT true in-run peak if minor/major GCs ran during the scenario).
+      heapEndDeltaKiB: +((heapAfterBeforeGc - heapBefore) / 1024).toFixed(1),
+      heapRetainedDeltaKiB: +((heapAfterGc - heapBefore) / 1024).toFixed(1),
+      ...out,
+    };
+  }
+
+  gcObs.disconnect();
+
+  if (jsonMode) {
+    console.log(JSON.stringify({ distDir, node: process.version, results }));
+  } else {
+    console.log(`Benchmark (${distDir}) Node ${process.version}`);
+    for (const [name, r] of Object.entries(results)) {
+      const extras = [];
+      if (r.tickUs) extras.push(`tick p50=${r.tickUs.p50}µs p95=${r.tickUs.p95}µs p99=${r.tickUs.p99}µs`);
+      if (r.pollUs) extras.push(`poll p50=${r.pollUs.p50}µs p95=${r.pollUs.p95}µs earlyP95=${r.earlyPollUs.p95}µs lateP95=${r.latePollUs.p95}µs`);
+      if (r.earlyUs && r.lateUs) extras.push(`earlyP95=${r.earlyUs.p95}µs lateP95=${r.lateUs.p95}µs`);
+      if (r.rollbackCycleUs) extras.push(`rb p95=${r.rollbackCycleUs.p95}µs`);
+      if (r.frameUs) extras.push(`frame p50=${r.frameUs.p50}µs p95=${r.frameUs.p95}µs`);
+      if (r.msgUs) extras.push(`msg p95=${r.msgUs.p95}µs`);
+      if (r.sampleUs) extras.push(`sample p95=${r.sampleUs.p95}µs`);
+      console.log(
+        `  ${name.padEnd(34)} ${String(r.ms).padStart(8)} ms | GC ${String(r.gcCount).padStart(2)} (${String(r.gcMs).padStart(5)}ms) | hash=${r.hash} ${extras.join(' | ')}`,
+      );
+    }
+  }
+}
+
+if (isMain && process.argv[2] !== "--compare") {
+  await runSingleBench();
 }
