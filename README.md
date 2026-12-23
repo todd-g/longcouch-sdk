@@ -21,9 +21,13 @@
 
 **Alpha.** Install `@longcouch/sdk` from source or a local archive. Registry publishing is disabled.
 
-From the SDK root, use Node 22.23.4 and npm 10. No emulator, Rust build, camera or game file required.
+Use Node 22.23.4 and npm 10. No emulator, Rust build, camera or game file required.
+
+Skip the first two commands if you are already in the repository.
 
 ```sh
+git clone https://github.com/todd-g/longcouch-sdk.git
+cd longcouch-sdk
 npm ci --ignore-scripts
 npm run verify
 ```
@@ -62,4 +66,4 @@ Agent-written and co-authored contributions are welcome.
 - Reproduce the issue, review the diff and run the [relevant tests](docs/gameplay.md).
 - Include commands, results and untested cases in your [pull request](CONTRIBUTING.md). Be ready to explain the change.
 
-[GPL v3 license text](LICENSE)
+[GPL v3 license](LICENSE) · [Security](SECURITY.md)
