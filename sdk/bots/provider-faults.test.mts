@@ -365,3 +365,80 @@ test('fast bot.input path preserves exact error classification for throwing enve
   assert.equal(a0.generation, 1);
   await provider.close();
 });
+
+test('stale leaky endpoints across reassignment, pendingSlot reuse with waitForFrame, and getter-free fast path stay isolated', async () => {
+  const provider = createBotControllerProvider({ clock: () => 0, defaultDeadlineMs: 10 });
+  const obs = { schema: LANE_PILOT_SCHEMA, view: 'player' as const, fields: { lateralOffset: 0 } };
+
+  const makeLeaky = () => {
+    let listener: ((payload: unknown) => void) | null = null;
+    return {
+      endpoint: {
+        postMessage() {},
+        onMessage(fn: (payload: unknown) => void) {
+          listener = fn;
+          return () => {}; // deliberately ignores unsubscribe
+        },
+        terminate() {},
+      },
+      send: (payload: unknown) => listener?.(payload),
+    };
+  };
+
+  const e1 = makeLeaky();
+  const e2 = makeLeaky();
+  const e3 = makeLeaky();
+  const a1 = provider.assignSeat(0, { endpoint: e1.endpoint, observationSchema: LANE_PILOT_SCHEMA });
+  const a2 = provider.assignSeat(0, { endpoint: e2.endpoint, observationSchema: LANE_PILOT_SCHEMA });
+  const a3 = provider.assignSeat(1, { endpoint: e3.endpoint, observationSchema: LANE_PILOT_SCHEMA });
+
+  provider.dispatch(0, { sourceFrame: 0, targetFrame: 0, observation: obs });
+  // Leaky prior endpoint sends both old generation and forged new generation: both must be ignored!
+  e1.send({ version: PROTOCOL_VERSION, kind: 'bot.input', seat: 0, generation: a1.generation, targetFrame: 0, pad: { buttons: 2, lx: 20, ly: 0, cx: 0, cy: 0 } });
+  e1.send({ version: PROTOCOL_VERSION, kind: 'bot.input', seat: 0, generation: a2.generation, targetFrame: 0, pad: { buttons: 2, lx: 20, ly: 0, cx: 0, cy: 0 } });
+  e2.send({ version: PROTOCOL_VERSION, kind: 'bot.input', seat: 0, generation: a2.generation, targetFrame: 0, pad: { buttons: 4, lx: 30, ly: 0, cx: 0, cy: 0 } });
+  assert.deepEqual(provider.collect(0, 0).pad, { buttons: 4, lx: 30, ly: 0, cx: 0, cy: 0 });
+  assert.equal(provider.seatInfo(0).stats.staleGenerations, 2);
+
+  // waitForFrame on [0, 1] while seat 0 is collected & re-dispatched (reusing pendingSlot) for frame 2.
+  provider.dispatch(0, { sourceFrame: 1, targetFrame: 1, observation: obs });
+  provider.dispatch(1, { sourceFrame: 1, targetFrame: 1, observation: obs });
+  let resolved = false;
+  const waiting = provider.waitForFrame(1, [0, 1]).then(() => {
+    resolved = true;
+  });
+  provider.collect(0, 1);
+  provider.dispatch(0, { sourceFrame: 2, targetFrame: 2, observation: obs });
+  await Promise.resolve();
+  assert.equal(resolved, false, 'waitForFrame must keep waiting for seat 1');
+  e3.send({ version: PROTOCOL_VERSION, kind: 'bot.input', seat: 1, generation: a3.generation, targetFrame: 1, pad: { buttons: 1, lx: -10, ly: 0, cx: 0, cy: 0 } });
+  await waiting;
+  assert.equal(resolved, true);
+  assert.deepEqual(provider.collect(1, 1).pad, { buttons: 1, lx: -10, ly: 0, cx: 0, cy: 0 });
+  e2.send({ version: PROTOCOL_VERSION, kind: 'bot.input', seat: 0, generation: a2.generation, targetFrame: 2, pad: { buttons: 1, lx: 50, ly: 0, cx: 0, cy: 0 } });
+  assert.deepEqual(provider.collect(0, 2).pad, { buttons: 1, lx: 50, ly: 0, cx: 0, cy: 0 });
+
+  // Getter on matching bot.input pad or envelope must never be invoked.
+  let getterHits = 0;
+  provider.dispatch(0, { sourceFrame: 3, targetFrame: 3, observation: obs });
+  e2.send({
+    version: PROTOCOL_VERSION,
+    kind: 'bot.input',
+    seat: 0,
+    generation: a2.generation,
+    targetFrame: 3,
+    pad: {
+      get buttons() {
+        getterHits++;
+        return 1;
+      },
+      lx: 0,
+      ly: 0,
+      cx: 0,
+      cy: 0,
+    },
+  });
+  assert.equal(getterHits, 0);
+  assert.equal(provider.collect(0, 3).source, 'neutral-invalid');
+  await provider.close();
+});

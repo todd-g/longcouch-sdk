@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
+import { createResultsObserver } from '../results/observer.ts';
 import type { GameReader } from '../results/types.ts';
 import { confirmedReader, type ConfirmedEvent, type ReaderCheckpoint } from './confirmed.mts';
 
@@ -286,4 +287,335 @@ test('memory cache deduplicates reads across both inline slots and overflow map 
   for (const [addr, count] of reads) {
     assert.equal(count, 1, `expected cached single read for 0x${addr.toString(16)}, got ${count}`);
   }
+});
+
+test('views() and now() receive defensive seen copies so mutating readers cannot alias snapshots or EMPTY_SEEN', () => {
+  const mutatingReader: GameReader = {
+    game: 'mut',
+    signature: [],
+    observe: () => ({ phase: 'play' }),
+    watch(mem, seen, emit) {
+      const n = mem.u32(0);
+      if (seen.get('n') !== n) {
+        seen.set('n', n);
+        emit({ kind: 'lead', by: n, on: null, n });
+      }
+    },
+    keep(mem, seen) {
+      seen.set('now:leader', mem.u32(0));
+    },
+    views(seen) {
+      const v = seen.get('n') ?? 1;
+      (seen as Map<string, number>).set('now:leader', 999);
+      (seen as Map<string, number>).set('poison', 1);
+      return v + 1;
+    },
+    now(seen, port) {
+      const leader = seen.get('now:leader');
+      (seen as Map<string, number>).set('now:leader', 888);
+      if (leader === undefined || port === null) return null;
+      return { kind: 'race', place: port === leader ? 1 : 2, of: 4, lap: 1, laps: 3 };
+    },
+  };
+
+  const fastEvents: ConfirmedEvent[] = [];
+  const refEvents: ConfirmedEvent[] = [];
+  const fast = confirmedReader(mutatingReader, (e) => fastEvents.push(e));
+  const ref = confirmedReader(mutatingReader, (e) => refEvents.push(e), undefined, (r, emit) =>
+    createResultsObserver(r, emit),
+  );
+  for (let f = 1; f <= 8; f++) {
+    fast.step(f, () => 1);
+    ref.step(f, () => 1);
+  }
+  fast.confirm(8);
+  ref.confirm(8);
+  assert.deepEqual(fastEvents, refEvents);
+  // Repeated now() queries must see untouched committed state, never 999 or 888.
+  assert.deepEqual(fast.now(1), ref.now(1));
+  assert.deepEqual(fast.now(1), { kind: 'race', place: 1, of: 4, lap: 1, laps: 3 });
+
+  // Also ensure an armed reader with empty seen cannot poison EMPTY_SEEN across instances.
+  const emptySeenReader: GameReader = {
+    game: 'empty-seen',
+    signature: [],
+    observe: () => ({ phase: 'play' }),
+    now(seen) {
+      (seen as Map<string, number>).set('global-poison', 42);
+      return seen.size > 1 ? { kind: 'race', place: 1, of: 2, lap: 1, laps: 1 } : null;
+    },
+  };
+  const a = confirmedReader(emptySeenReader, () => {});
+  const b = confirmedReader(emptySeenReader, () => {});
+  for (let f = 1; f <= 8; f++) {
+    a.step(f, () => 0);
+    b.step(f, () => 0);
+  }
+  a.confirm(8);
+  b.confirm(8);
+  assert.equal(a.now(0), null);
+  assert.equal(b.now(0), null);
+});
+
+test('seeded differential oracle: O(1) confirmedReader matches reference observer across rewinds, rounds, caps, Unreadable, and checkpoints', () => {
+  function makeRng(seed: number) {
+    let s = seed >>> 0;
+    return () => {
+      s = (s + 0x6d2b79f5) >>> 0;
+      let t = Math.imul(s ^ (s >>> 15), 1 | s);
+      t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+      return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+    };
+  }
+
+  function runTrial(
+    seed: number,
+    opts: { equalRepeatedRounds?: boolean; capTimeline?: boolean; settleFrames?: number } = {},
+  ) {
+    const rng = makeRng(seed);
+    const { equalRepeatedRounds = false, capTimeline = false } = opts;
+    const branchCache = new Map<
+      number,
+      {
+        phase: number;
+        restart: boolean;
+        score: number;
+        leader: number;
+        lap: number;
+        views: number;
+        unreadable: boolean;
+        sigBad: boolean;
+        passingBurst: boolean;
+      }
+    >();
+    let branchId = 0;
+
+    function frameState(branch: number, frame: number) {
+      const key = branch * 100000 + frame;
+      const hit = branchCache.get(key);
+      if (hit) return hit;
+      const r = makeRng(seed ^ (branch * 2654435761) ^ (frame * 2246822519));
+      let phase = 1;
+      if (equalRepeatedRounds) {
+        const cycle = frame % 152;
+        phase = cycle < 8 ? 0 : cycle < 40 ? 1 : 2;
+      } else {
+        const cycle = frame % 240;
+        phase = cycle < 8 ? 0 : cycle < 120 ? 1 : 2;
+      }
+      const st = {
+        phase,
+        restart: !equalRepeatedRounds && phase === 1 && r() < 0.09,
+        score: equalRepeatedRounds ? frame % 152 : ((frame >> 3) + branch) & 0xff,
+        leader: equalRepeatedRounds ? (frame >> 4) & 3 : Math.floor(r() * 4),
+        lap: 1 + ((frame >> 5) % 3),
+        views: (branch + (frame >> 4)) % 3 === 0 ? 4 : 2,
+        unreadable: !equalRepeatedRounds && r() < 0.04,
+        sigBad: !equalRepeatedRounds && r() < 0.03,
+        passingBurst: !equalRepeatedRounds && r() < 0.25,
+      };
+      branchCache.set(key, st);
+      return st;
+    }
+
+    const diffReader: GameReader = {
+      game: 'diff-oracle',
+      signature: [[0x80000000, 0x12345678]],
+      passing: new Set(['hint']),
+      observe(mem, memo) {
+        const phase = mem.u32(0x80000004);
+        const score = mem.u32(0x80000008);
+        memo.set('lastScore', score);
+        if (phase === 0) return { phase: 'idle' };
+        if (phase === 1) return { phase: 'play' };
+        return {
+          phase: 'final',
+          result: {
+            game: 'diff-oracle',
+            mode: 'vs',
+            verified: false,
+            players: [
+              { port: 0, place: 1, score: equalRepeatedRounds ? 100 : score },
+              { port: 1, place: 2, score: 50 },
+            ],
+            summary: null,
+            winners: [0],
+          },
+        };
+      },
+      watch(mem, seen, emit) {
+        const restart = mem.u32(0x8000000c);
+        const leader = mem.u32(0x80000010);
+        const score = mem.u32(0x80000008);
+        const passingBurst = mem.u32(0x80000024);
+        if (restart === 1 && seen.get('restartedAt') !== score) {
+          seen.set('restartedAt', score);
+          return 'restart';
+        }
+        const prev = seen.get('leader');
+        if (prev !== leader) {
+          seen.set('leader', leader);
+          emit({ kind: 'lead', by: leader, on: prev ?? null, n: score });
+        }
+        if (capTimeline) {
+          for (let k = 0; k < 25; k++) emit({ kind: 'ko', by: leader, on: (leader + 1) & 3, n: k });
+        }
+        if (passingBurst === 1) emit({ kind: 'hint', by: leader, on: null, n: score });
+      },
+      keep(mem, seen) {
+        seen.set('now:leader', mem.u32(0x80000010));
+        seen.set('now:lap', mem.u32(0x80000014));
+        seen.set('views', mem.u32(0x80000018));
+      },
+      views: (seen) => seen.get('views') ?? null,
+      now(seen, port) {
+        const leader = seen.get('now:leader');
+        const lap = seen.get('now:lap');
+        if (leader === undefined || port === null) return null;
+        return { kind: 'race', place: port === leader ? 1 : 2, of: 4, lap: lap ?? 1, laps: 3 };
+      },
+    };
+
+    const makeRead32 = (branch: number, frame: number) => {
+      const st = frameState(branch, frame);
+      return (addr: number): number | null => {
+        if (addr === 0x80000000) return st.sigBad ? 0 : 0x12345678;
+        if (st.unreadable && addr === 0x80000004) return null; // triggers Unreadable inside observe
+        switch (addr) {
+          case 0x80000004:
+            return st.phase;
+          case 0x80000008:
+            return st.score;
+          case 0x8000000c:
+            return st.restart ? 1 : 0;
+          case 0x80000010:
+            return st.leader;
+          case 0x80000014:
+            return st.lap;
+          case 0x80000018:
+            return st.views;
+          case 0x80000024:
+            return st.passingBurst ? 1 : 0;
+          default:
+            return 0;
+        }
+      };
+    };
+
+    const fastEvents: ConfirmedEvent[] = [];
+    const refEvents: ConfirmedEvent[] = [];
+    let fast = confirmedReader(diffReader, (e) => fastEvents.push(structuredClone(e)));
+    let ref = confirmedReader(diffReader, (e) => refEvents.push(structuredClone(e)), undefined, (r, emit) =>
+      createResultsObserver(r, emit),
+    );
+    let through = 0;
+    let head = 0;
+
+    for (let op = 0; op < 420; op++) {
+      const action = rng();
+      if (action < 0.62) {
+        const nextFrame = head + 1;
+        const read = makeRead32(branchId, nextFrame);
+        let errFast: string | null = null;
+        let errRef: string | null = null;
+        try {
+          fast.step(nextFrame, read);
+        } catch (e) {
+          errFast = (e as Error).message;
+        }
+        try {
+          ref.step(nextFrame, read);
+        } catch (e) {
+          errRef = (e as Error).message;
+        }
+        assert.equal(errFast, errRef, `seed=${seed} op=${op} step(${nextFrame}) error mismatch`);
+        if (errFast === null) {
+          head = nextFrame;
+        } else {
+          // Recover from pending-limit throw by confirming one poll window.
+          const target = Math.min(head, through + 8);
+          fast.confirm(target);
+          ref.confirm(target);
+          through = target;
+        }
+      } else if (action < 0.8 && head > through) {
+        // Nested rewind over poll and round boundaries onto a new speculative branch.
+        const target = through + 1 + Math.floor(rng() * (head - through));
+        branchId++;
+        const read = makeRead32(branchId, target);
+        fast.step(target, read);
+        ref.step(target, read);
+        head = target;
+      } else if (action < 0.94 && head > through) {
+        const target = through + Math.floor(rng() * (head - through + 1));
+        fast.confirm(target);
+        ref.confirm(target);
+        through = target;
+      } else if (head === through) {
+        const cpFast = fast.checkpoint();
+        const cpRef = ref.checkpoint();
+        assert.deepEqual(cpFast, cpRef, `seed=${seed} op=${op} checkpoint mismatch`);
+        const cpF2 = structuredClone(cpFast);
+        const cpR2 = structuredClone(cpRef);
+        fast = confirmedReader(diffReader, (e) => fastEvents.push(structuredClone(e)), cpF2);
+        ref = confirmedReader(diffReader, (e) => refEvents.push(structuredClone(e)), cpR2, (r, emit) =>
+          createResultsObserver(r, emit),
+        );
+        // Mutate previously handed-out checkpoint copies after resume.
+        cpF2.state.timeline.push({ f: 9999, kind: 'poison', by: null, on: null, n: null });
+        cpR2.state.timeline.push({ f: 9999, kind: 'poison', by: null, on: null, n: null });
+        cpF2.state.seen.push(['poison', 1]);
+        cpR2.state.seen.push(['poison', 1]);
+      }
+
+      assert.deepEqual(fast.status(), ref.status(), `seed=${seed} op=${op} status mismatch`);
+      for (const port of [0, 1, 2, null]) {
+        assert.deepEqual(fast.now(port), ref.now(port), `seed=${seed} op=${op} now(${port}) mismatch`);
+      }
+      assert.deepEqual(fastEvents, refEvents, `seed=${seed} op=${op} events mismatch`);
+    }
+  }
+
+  for (let s = 1; s <= 15; s++) runTrial(s);
+  for (let s = 101; s <= 106; s++) runTrial(s, { equalRepeatedRounds: true });
+  for (let s = 201; s <= 205; s++) runTrial(s, { capTimeline: true });
+
+  // Explicit rewind across the TIMELINE_MAX (240) boundary: cut must revert from true back to false.
+  let burst = 0;
+  const capReader: GameReader = {
+    game: 'cap-rewind',
+    signature: [],
+    observe: () => ({ phase: 'play' }),
+    watch(_mem, _seen, emit) {
+      for (let i = 0; i < burst; i++) emit({ kind: 'ko', by: 0, on: 1, n: i });
+    },
+  };
+  const fEv: ConfirmedEvent[] = [];
+  const rEv: ConfirmedEvent[] = [];
+  const fC = confirmedReader(capReader, (e) => fEv.push(e));
+  const rC = confirmedReader(capReader, (e) => rEv.push(e), undefined, (r, emit) => createResultsObserver(r, emit));
+  // Frame 8: emit 239 kept moments (below cap), confirm.
+  burst = 239;
+  for (let f = 1; f <= 8; f++) {
+    fC.step(f, () => 0);
+    rC.step(f, () => 0);
+  }
+  fC.confirm(8);
+  rC.confirm(8);
+  // Frame 16: speculatively emit 5 moments -> overflows 240, sets cut = true!
+  burst = 5;
+  for (let f = 9; f <= 16; f++) {
+    fC.step(f, () => 0);
+    rC.step(f, () => 0);
+  }
+  // Rewind to frame 16 with burst = 1 -> exactly 240 kept moments, cut MUST revert to false!
+  burst = 1;
+  fC.step(16, () => 0);
+  rC.step(16, () => 0);
+  fC.confirm(16);
+  rC.confirm(16);
+  assert.deepEqual(fC.checkpoint(), rC.checkpoint());
+  assert.equal(fC.checkpoint().state.cut, false, 'cut must revert to false after rewinding below TIMELINE_MAX');
+  assert.equal(fEv.length, 240);
+  assert.deepEqual(fEv, rEv);
 });

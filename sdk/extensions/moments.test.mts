@@ -104,45 +104,100 @@ test('cleanCardAsk rejects duplicate seats across ports 0..15, invalid fields, a
   );
 });
 
-test('LiveMomentContext supports destructuring, freezes prototype, and rejects stashed ctx during later moments', () => {
-  const banners: string[] = [];
-  const bus = createMomentPlugins({
+test('MomentPluginContext preserves own methods, identity, spread/destructuring, expiration, and reentry isolation', () => {
+  const log: unknown[] = [];
+  let bus!: ReturnType<typeof createMomentPlugins>;
+  bus = createMomentPlugins({
     matchId: 'm-ctx',
     game: 'g',
-    onBanner: (r) => banners.push(r.text),
+    onBanner(r) {
+      log.push(['banner', r.pluginId, r.text]);
+      if (r.text === 'HostThrow') throw new Error('host callback boom');
+      if (r.text === 'RetireSelf') bus.unregister(r.pluginId);
+    },
+    onCard(r) {
+      log.push(['card', r.pluginId, r.words]);
+    },
+    onSound(r) {
+      log.push(['sound', r.pluginId, r.cue]);
+    },
+    onRetire(id) {
+      log.push(['retire', id]);
+      if (id === 'p-crash') throw new Error('retire hook boom');
+    },
   });
+
   let stashedBanner: ((text: string) => boolean) | null = null;
   let stashedCtx: Parameters<Parameters<typeof bus.register>[0]['onMoment']>[1] | null = null;
-  let protoFrozen = false;
-  let ownKeyCount = -1;
-  let staleResultDuringNextMoment: boolean | null = null;
 
   bus.register({
     id: 'p1',
     onMoment(m, ctx) {
       if (m.seq === 1) {
-        protoFrozen = Object.isFrozen(Object.getPrototypeOf(ctx));
-        ownKeyCount = Reflect.ownKeys(ctx).length;
+        assert.deepEqual(Object.keys(ctx), ['banner', 'clipMark', 'sound', 'haptic', 'card']);
+        assert.deepEqual(Object.keys({ ...ctx }), ['banner', 'clipMark', 'sound', 'haptic', 'card']);
+        assert.equal(Object.hasOwn(ctx, 'banner'), true);
+        assert.equal(ctx.banner === ctx.banner, true);
         const { banner } = ctx;
         stashedBanner = banner;
         stashedCtx = ctx;
         assert.equal(banner('First'), true);
         assert.equal(banner('Duplicate'), false);
       } else if (m.seq === 2) {
-        // Stashed ctx and destructured method from seq 1 must remain expired even during seq 2.
-        staleResultDuringNextMoment = stashedBanner!('Stale1') || stashedCtx!.banner('Stale2');
-        assert.equal(ctx.banner('Second'), true);
+        // Stashed ctx and destructured method from seq 1 must stay expired during seq 2.
+        assert.equal(stashedBanner!('Stale1'), false);
+        assert.equal(stashedCtx!.banner('Stale2'), false);
+        // Throwing host callback must not break delivery or retire the plugin.
+        assert.equal(ctx.banner('HostThrow'), true);
+        // Reentrant card() inside ask getter: inner wins, outer is blocked on second check.
+        let innerRes = false;
+        const outerRes = ctx.card({
+          over: { picture: true },
+          get show() {
+            innerRes = ctx.card({ over: { picture: true }, show: [{ seat: 0, source: 'snap' }], words: 'Inner' });
+            return [{ seat: 1, source: 'snap' }];
+          },
+          words: 'Outer',
+        });
+        assert.equal(innerRes, true);
+        assert.equal(outerRes, false);
+      } else if (m.seq === 3) {
+        // Unregistering self inside onBanner immediately expires remaining ctx actions.
+        assert.equal(ctx.banner('RetireSelf'), true);
+        assert.equal(ctx.sound('after-retire'), false);
       }
+    },
+  });
+
+  bus.register({
+    id: 'p-crash',
+    onMoment(m) {
+      if (m.seq === 2) throw new Error('plugin fault');
+    },
+  });
+
+  bus.register({
+    id: 'p-survivor',
+    onMoment(m, ctx) {
+      ctx.sound(`s${m.seq}`);
     },
   });
 
   bus.receive({ seq: 1, frame: 10, roundStart: 0, event: { kind: 'kill', by: 0, on: 1 } });
   assert.equal(stashedBanner!('AfterReturn'), false);
   bus.receive({ seq: 2, frame: 20, roundStart: 0, event: { kind: 'kill', by: 0, on: 1 } });
+  bus.receive({ seq: 3, frame: 30, roundStart: 0, event: { kind: 'kill', by: 0, on: 1 } });
 
-  assert.equal(protoFrozen, true, 'LiveMomentContext prototype must be frozen against cross-plugin tampering');
-  assert.equal(ownKeyCount, 0, 'LiveMomentContext must not expose private state as own keys');
-  assert.equal(staleResultDuringNextMoment, false);
-  assert.deepEqual(banners, ['First', 'Second']);
+  assert.deepEqual(log, [
+    ['banner', 'p1', 'First'],
+    ['sound', 'p-survivor', 's1'],
+    ['banner', 'p1', 'HostThrow'],
+    ['card', 'p1', 'Inner'],
+    ['retire', 'p-crash'],
+    ['sound', 'p-survivor', 's2'],
+    ['banner', 'p1', 'RetireSelf'],
+    ['retire', 'p1'],
+    ['sound', 'p-survivor', 's3'],
+  ]);
   bus.close();
 });

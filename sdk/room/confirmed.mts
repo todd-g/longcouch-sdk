@@ -104,7 +104,7 @@ export function confirmedReader(
           const hasResults = pollResults.length > 0;
           if (!hasMoments && !hasResults) continue;
           // From the confirmed look itself, so every page hears the same number with the same moment.
-          const count = reader.views?.(state.seen) ?? null;
+          const count = reader.views?.(new Map(state.seen)) ?? null;
           const hasViews = Number.isSafeInteger(count) && count! > 0;
           const timeline = state.timelineRef;
           for (let i = first; i < state.timelineLen; i++) {
@@ -160,7 +160,7 @@ export function confirmedReader(
       now(port: number | null): NoteState | null {
         if (!committed.armed || !reader.now) return null;
         try {
-          return reader.now(committed.seen, port);
+          return reader.now(new Map(committed.seen), port);
         } catch {
           return null;
         }

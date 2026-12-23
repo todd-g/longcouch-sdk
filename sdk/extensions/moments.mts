@@ -375,142 +375,6 @@ interface PluginEntry {
   alive: boolean;
 }
 
-interface LiveBusHandle {
-  isClosed(): boolean;
-  onAction(): void;
-  readonly onBanner?: (request: BannerRequest) => void;
-  readonly onClipMark?: (request: ClipMarkRequest) => void;
-  readonly onSound?: (request: SoundRequest) => void;
-  readonly onHaptic?: (request: HapticRequest) => void;
-  readonly onCard?: (request: CardRequest) => void;
-}
-
-let closeLiveContext!: (ctx: LiveMomentContext) => void;
-
-// Tamper-proof per-delivery context using ES2022 private fields and lazy
-// prototype getters: plugins that do not invoke actions allocate zero closures,
-// destructured methods (`const { banner } = ctx`) remain bound to this single
-// delivery, and stashed references expire immediately when `onMoment` returns.
-class LiveMomentContext implements MomentPluginContext {
-  #bus: LiveBusHandle;
-  #entry: PluginEntry;
-  #envelope: ConfirmedMoment;
-  #open = true;
-  #did = 0;
-
-  static {
-    closeLiveContext = (ctx) => {
-      ctx.#open = false;
-    };
-  }
-
-  constructor(bus: LiveBusHandle, entry: PluginEntry, envelope: ConfirmedMoment) {
-    this.#bus = bus;
-    this.#entry = entry;
-    this.#envelope = envelope;
-  }
-
-  get banner(): MomentPluginContext['banner'] {
-    const self = this;
-    return (text, kind) => {
-      if (!self.#open || (self.#did & 1) !== 0 || !self.#entry.alive || self.#bus.isClosed()) return false;
-      const clean = cleanText(text);
-      if (!clean) return false;
-      self.#did |= 1;
-      self.#bus.onAction();
-      const cb = self.#bus.onBanner;
-      if (cb) {
-        const cleanKind = kind === undefined ? 'plugin' : (cleanText(kind) ?? 'plugin');
-        try {
-          cb({ pluginId: self.#entry.id, text: clean, kind: cleanKind, frame: self.#envelope.frame });
-        } catch {}
-      }
-      return true;
-    };
-  }
-
-  get clipMark(): MomentPluginContext['clipMark'] {
-    const self = this;
-    return (label, kind) => {
-      if (!self.#open || (self.#did & 2) !== 0 || !self.#entry.alive || self.#bus.isClosed()) return false;
-      const clean = cleanText(label);
-      if (!clean) return false;
-      self.#did |= 2;
-      self.#bus.onAction();
-      const cb = self.#bus.onClipMark;
-      if (cb) {
-        const cleanKind = kind === undefined ? 'plugin' : (cleanText(kind) ?? 'plugin');
-        try {
-          cb({ pluginId: self.#entry.id, text: clean, kind: cleanKind, frame: self.#envelope.frame });
-        } catch {}
-      }
-      return true;
-    };
-  }
-
-  get sound(): MomentPluginContext['sound'] {
-    const self = this;
-    return (cue) => {
-      if (!self.#open || (self.#did & 4) !== 0 || !self.#entry.alive || self.#bus.isClosed()) return false;
-      self.#did |= 4;
-      self.#bus.onAction();
-      const cb = self.#bus.onSound;
-      if (cb) {
-        const cleanCue = cue === undefined ? 'chime' : (cleanText(cue) ?? 'chime');
-        try {
-          cb({ pluginId: self.#entry.id, cue: cleanCue, frame: self.#envelope.frame });
-        } catch {}
-      }
-      return true;
-    };
-  }
-
-  get haptic(): MomentPluginContext['haptic'] {
-    const self = this;
-    return (kind) => {
-      if (!self.#open || (self.#did & 8) !== 0 || !self.#entry.alive || self.#bus.isClosed()) return false;
-      self.#did |= 8;
-      self.#bus.onAction();
-      const cb = self.#bus.onHaptic;
-      if (cb) {
-        const cleanKind = kind === undefined ? 'moment' : (cleanText(kind) ?? 'moment');
-        try {
-          cb({ pluginId: self.#entry.id, kind: cleanKind, frame: self.#envelope.frame });
-        } catch {}
-      }
-      return true;
-    };
-  }
-
-  get card(): MomentPluginContext['card'] {
-    const self = this;
-    return (ask) => {
-      if (!self.#open || (self.#did & 16) !== 0 || !self.#entry.alive || self.#bus.isClosed()) return false;
-      const clean = cleanCardAsk(ask);
-      // Checked again: reading the ask can run the plugin's own code, which may have asked already.
-      if (!clean || !self.#open || (self.#did & 16) !== 0 || !self.#entry.alive || self.#bus.isClosed()) return false;
-      self.#did |= 16;
-      self.#bus.onAction();
-      const cb = self.#bus.onCard;
-      if (cb) {
-        const env = self.#envelope;
-        const req: CardRequest = Object.freeze({
-          pluginId: self.#entry.id,
-          frame: env.frame,
-          seq: env.seq,
-          kind: env.kind,
-          ...clean,
-        });
-        try {
-          cb(req);
-        } catch {}
-      }
-      return true;
-    };
-  }
-}
-Object.freeze(LiveMomentContext.prototype);
-
 export function createMomentPlugins(options: MomentPluginHostOptions) {
   const {
     matchId,
@@ -540,18 +404,6 @@ export function createMomentPlugins(options: MomentPluginHostOptions) {
   let faults = 0;
   let delivered = 0;
   let actions = 0;
-
-  const liveBus: LiveBusHandle = {
-    isClosed: () => closed,
-    onAction() {
-      actions++;
-    },
-    onBanner,
-    onClipMark,
-    onSound,
-    onHaptic,
-    onCard,
-  };
 
   function getPluginSnapshot(): readonly PluginEntry[] {
     if (snapshotDirty) {
@@ -705,14 +557,99 @@ export function createMomentPlugins(options: MomentPluginHostOptions) {
 
     for (let i = 0; i < entries.length; i++) {
       const entry = entries[i]!;
-      const ctx = new LiveMomentContext(liveBus, entry, envelope);
+      const id = entry.id;
+      let didBanner = false;
+      let didMark = false;
+      let didSound = false;
+      let didHaptic = false;
+      let didCard = false;
+      // A ctx asks only during the call it was made for: kept for later, or past
+      // its plugin's time (retired, replaced, the bus closed), it asks for nothing.
+      let open = true;
+
+      const ctx: MomentPluginContext = {
+        banner(text, kind) {
+          if (!open || closed || didBanner || !entry.alive) return false;
+          const clean = cleanText(text);
+          if (!clean) return false;
+          didBanner = true;
+          actions++;
+          if (onBanner) {
+            const cleanKind = kind === undefined ? 'plugin' : (cleanText(kind) ?? 'plugin');
+            try {
+              onBanner({ pluginId: id, text: clean, kind: cleanKind, frame: envelope.frame });
+            } catch {}
+          }
+          return true;
+        },
+        clipMark(label, kind) {
+          if (!open || closed || didMark || !entry.alive) return false;
+          const clean = cleanText(label);
+          if (!clean) return false;
+          didMark = true;
+          actions++;
+          if (onClipMark) {
+            const cleanKind = kind === undefined ? 'plugin' : (cleanText(kind) ?? 'plugin');
+            try {
+              onClipMark({ pluginId: id, text: clean, kind: cleanKind, frame: envelope.frame });
+            } catch {}
+          }
+          return true;
+        },
+        sound(cue) {
+          if (!open || closed || didSound || !entry.alive) return false;
+          didSound = true;
+          actions++;
+          if (onSound) {
+            const cleanCue = cue === undefined ? 'chime' : (cleanText(cue) ?? 'chime');
+            try {
+              onSound({ pluginId: id, cue: cleanCue, frame: envelope.frame });
+            } catch {}
+          }
+          return true;
+        },
+        haptic(kind) {
+          if (!open || closed || didHaptic || !entry.alive) return false;
+          didHaptic = true;
+          actions++;
+          if (onHaptic) {
+            const cleanKind = kind === undefined ? 'moment' : (cleanText(kind) ?? 'moment');
+            try {
+              onHaptic({ pluginId: id, kind: cleanKind, frame: envelope.frame });
+            } catch {}
+          }
+          return true;
+        },
+        card(ask) {
+          if (!open || closed || didCard || !entry.alive) return false;
+          const clean = cleanCardAsk(ask);
+          // Checked again: reading the ask can run the plugin's own code, which may have asked already.
+          if (!clean || didCard || !open || closed || !entry.alive) return false;
+          didCard = true;
+          actions++;
+          if (onCard) {
+            const req: CardRequest = Object.freeze({
+              pluginId: id,
+              frame: envelope.frame,
+              seq: envelope.seq,
+              kind: envelope.kind,
+              ...clean,
+            });
+            try {
+              onCard(req);
+            } catch {}
+          }
+          return true;
+        },
+      };
+
       try {
         entry.plugin.onMoment(envelope, ctx);
       } catch {
         faults++;
-        retire(entry.id);
+        retire(id);
       } finally {
-        closeLiveContext(ctx);
+        open = false;
       }
     }
 
