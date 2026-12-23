@@ -76,6 +76,7 @@ export function decideLanePilotPad(observation: BotObservation, controls: Contro
   if (shouldDrift) buttons |= LANE_PILOT_BUTTONS.DRIFT;
   buttons = (buttons & controls.buttonMask) >>> 0;
 
+  if (buttons === 0 && lx === 0) return NEUTRAL_PAD;
   return Object.freeze({
     buttons,
     lx,

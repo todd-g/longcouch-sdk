@@ -317,7 +317,23 @@ export function createBotControllerProvider(options: BotProviderOptions = {}): B
   }
 
   function notifyWaiters(state: MutableSeatState) {
+    if (state.waiters.size === 0) return;
     for (const wake of state.waiters) wake();
+  }
+
+  function commitDecision(
+    seat: Slot,
+    targetFrame: number,
+    pad: Readonly<PadInput>,
+    source: InputSource,
+    generation: number,
+  ): FrameDecision {
+    if (internalRecorder !== null) {
+      const savedPad = internalRecorder.recordTrusted(seat, targetFrame, generation, pad, source);
+      return Object.freeze({ seat, frame: targetFrame, generation, pad: savedPad, source, replayed: false });
+    }
+    const recorded = recorder.record({ seat, frame: targetFrame, generation, pad, source });
+    return Object.freeze({ ...recorded, replayed: false });
   }
 
   function trackCleanup(result: void | Promise<void>): Promise<void> {
@@ -575,6 +591,16 @@ export function createBotControllerProvider(options: BotProviderOptions = {}): B
         unsubs.push(
           boundEndpoint.onMessage(
             guarded<Parameters<BotMessageListener>>((message) => {
+              // Skip parsing messages from detached, closed, or superseded endpoints.
+              if (
+                closed ||
+                state.endpoint !== boundEndpoint ||
+                state.generation !== boundGeneration ||
+                state.status !== 'active'
+              ) {
+                state.stats.staleGenerations += 1;
+                return;
+              }
               let parsed: ParsedBotEnvelope;
               try {
                 parsed = parseBotEnvelope(message);
@@ -736,22 +762,13 @@ export function createBotControllerProvider(options: BotProviderOptions = {}): B
         return Object.freeze({ ...existing, replayed: true });
       }
 
-      const commit = (pad: Readonly<PadInput>, source: InputSource, generation: number): FrameDecision => {
-        if (internalRecorder !== null) {
-          const savedPad = internalRecorder.recordTrusted(seat, targetFrame, generation, pad, source);
-          return Object.freeze({ seat, frame: targetFrame, generation, pad: savedPad, source, replayed: false });
-        }
-        const recorded = recorder.record({ seat, frame: targetFrame, generation, pad, source });
-        return Object.freeze({ ...recorded, replayed: false });
-      };
-
-      if (state.status === 'unassigned') return commit(NEUTRAL_PAD, 'neutral-unassigned', state.generation);
-      if (state.status === 'disabled') return commit(NEUTRAL_PAD, 'neutral-disabled', state.generation);
-      if (state.status === 'crashed') return commit(NEUTRAL_PAD, 'neutral-crashed', state.generation);
+      if (state.status === 'unassigned') return commitDecision(seat, targetFrame, NEUTRAL_PAD, 'neutral-unassigned', state.generation);
+      if (state.status === 'disabled') return commitDecision(seat, targetFrame, NEUTRAL_PAD, 'neutral-disabled', state.generation);
+      if (state.status === 'crashed') return commitDecision(seat, targetFrame, NEUTRAL_PAD, 'neutral-crashed', state.generation);
 
       const pending = state.pending;
       if (!pending || pending.targetFrame > targetFrame) {
-        return commit(NEUTRAL_PAD, 'neutral-missing', state.generation);
+        return commitDecision(seat, targetFrame, NEUTRAL_PAD, 'neutral-missing', state.generation);
       }
 
       const generation = state.generation;
@@ -784,7 +801,7 @@ export function createBotControllerProvider(options: BotProviderOptions = {}): B
             recordTimedOutFrame(state, pendingTargetFrame);
           }
         }
-        const decision = commit(NEUTRAL_PAD, 'neutral-missing', generation);
+        const decision = commitDecision(seat, targetFrame, NEUTRAL_PAD, 'neutral-missing', generation);
         if (state.consecutiveInvalid >= state.maxConsecutiveInvalid) {
           void transitionUnavailable(state, 'disabled', 'invalid-reply-limit');
         } else if (state.consecutiveTimeouts >= state.maxConsecutiveTimeouts) {
@@ -797,7 +814,7 @@ export function createBotControllerProvider(options: BotProviderOptions = {}): B
         state.consecutiveTimeouts = 0;
         state.consecutiveInvalid = 0;
         state.stats.accepted += 1;
-        return commit(pendingAccepted, 'bot', generation);
+        return commitDecision(seat, targetFrame, pendingAccepted, 'bot', generation);
       }
 
       if (pendingRejectedReason !== null) {
@@ -805,7 +822,7 @@ export function createBotControllerProvider(options: BotProviderOptions = {}): B
         if (state.consecutiveInvalid >= state.maxConsecutiveInvalid) {
           void transitionUnavailable(state, 'disabled', 'invalid-reply-limit');
         }
-        return commit(NEUTRAL_PAD, 'neutral-invalid', generation);
+        return commitDecision(seat, targetFrame, NEUTRAL_PAD, 'neutral-invalid', generation);
       }
 
       state.stats.timeouts += 1;
@@ -814,7 +831,7 @@ export function createBotControllerProvider(options: BotProviderOptions = {}): B
       if (state.consecutiveTimeouts >= state.maxConsecutiveTimeouts) {
         void transitionUnavailable(state, 'disabled', 'timeout-limit');
       }
-      return commit(NEUTRAL_PAD, 'neutral-timeout', generation);
+      return commitDecision(seat, targetFrame, NEUTRAL_PAD, 'neutral-timeout', generation);
     },
 
     collectFrame(targetFrame: number, targetSeats?: readonly Slot[]): CollectedFrame {

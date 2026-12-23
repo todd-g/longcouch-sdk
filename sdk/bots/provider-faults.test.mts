@@ -261,3 +261,36 @@ test('web worker errors stay local only when the seat handles them', () => {
   assert.equal(fail(), true, 'termination removed the listener');
   assert.equal(handled, 1);
 });
+
+test('detached endpoint stragglers are skipped before envelope parsing', async () => {
+  const provider = createBotControllerProvider({ clock: () => 0 });
+  let leaked: ((payload: unknown) => void) | null = null;
+  const leaky = {
+    postMessage() {},
+    onMessage(handler: (payload: unknown) => void) {
+      leaked = handler;
+      return () => {};
+    },
+    terminate() {},
+  };
+  provider.assignSeat(0, { endpoint: leaky, observationSchema: LANE_PILOT_SCHEMA });
+  await provider.releaseSeat(0);
+  let inspected = 0;
+  const trap = new Proxy(
+    {},
+    {
+      getPrototypeOf() {
+        inspected++;
+        return Object.prototype;
+      },
+      ownKeys() {
+        inspected++;
+        return [];
+      },
+    },
+  );
+  leaked!(trap);
+  assert.equal(inspected, 0, 'stale endpoint payload must not be inspected after release');
+  assert.equal(provider.seatInfo(0).stats.staleGenerations, 1);
+  await provider.close();
+});

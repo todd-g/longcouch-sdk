@@ -242,7 +242,14 @@ function frozenCopy(value: unknown, depth = 0): unknown {
   const keys = Object.keys(rec);
   for (let i = 0; i < keys.length; i++) {
     const key = keys[i]!;
-    out[key] = frozenCopy(rec[key], depth + 1);
+    const v = rec[key];
+    if (v === null || typeof v === 'string' || typeof v === 'boolean') {
+      out[key] = v;
+    } else if (typeof v === 'number') {
+      out[key] = Number.isFinite(v) ? v : null;
+    } else {
+      out[key] = frozenCopy(v, depth + 1);
+    }
   }
   return Object.freeze(out);
 }
@@ -379,6 +386,7 @@ export function createMomentPlugins(options: MomentPluginHostOptions) {
   let closed = false;
   let lastSeq = 0;
   let roundStart = -1;
+  let roundIdStr = '-1';
   let faults = 0;
   let delivered = 0;
   let actions = 0;
@@ -469,6 +477,7 @@ export function createMomentPlugins(options: MomentPluginHostOptions) {
     const newRound = message.roundStart > roundStart;
     if (newRound) {
       roundStart = message.roundStart;
+      roundIdStr = String(roundStart);
       const entries = getPluginSnapshot();
       for (let i = 0; i < entries.length; i++) {
         const [id, plugin] = entries[i]!;
@@ -491,7 +500,7 @@ export function createMomentPlugins(options: MomentPluginHostOptions) {
     const envelope: ConfirmedMoment = Object.freeze({
       version: 1,
       matchId,
-      roundId: String(roundStart),
+      roundId: roundIdStr,
       generation,
       game,
       seq: message.seq,
@@ -510,7 +519,11 @@ export function createMomentPlugins(options: MomentPluginHostOptions) {
     delivered++;
     // @ref LLP 0001#d5 — replaying the past updates what a plugin knows and shows nothing
     const live = delivery === 'live';
-    if (live) safeCall(() => onLive?.(envelope));
+    if (live && onLive) {
+      try {
+        onLive(envelope);
+      } catch {}
+    }
 
     const entries = getPluginSnapshot();
     if (!live) {
@@ -544,8 +557,12 @@ export function createMomentPlugins(options: MomentPluginHostOptions) {
           if (!clean) return false;
           didBanner = true;
           actions++;
-          const cleanKind = kind === undefined ? 'plugin' : (cleanText(kind) ?? 'plugin');
-          safeCall(() => onBanner?.({ pluginId: id, text: clean, kind: cleanKind, frame: envelope.frame }));
+          if (onBanner) {
+            const cleanKind = kind === undefined ? 'plugin' : (cleanText(kind) ?? 'plugin');
+            try {
+              onBanner({ pluginId: id, text: clean, kind: cleanKind, frame: envelope.frame });
+            } catch {}
+          }
           return true;
         },
         clipMark(label, kind) {
@@ -554,24 +571,36 @@ export function createMomentPlugins(options: MomentPluginHostOptions) {
           if (!clean) return false;
           didMark = true;
           actions++;
-          const cleanKind = kind === undefined ? 'plugin' : (cleanText(kind) ?? 'plugin');
-          safeCall(() => onClipMark?.({ pluginId: id, text: clean, kind: cleanKind, frame: envelope.frame }));
+          if (onClipMark) {
+            const cleanKind = kind === undefined ? 'plugin' : (cleanText(kind) ?? 'plugin');
+            try {
+              onClipMark({ pluginId: id, text: clean, kind: cleanKind, frame: envelope.frame });
+            } catch {}
+          }
           return true;
         },
         sound(cue) {
           if (!open || closed || didSound || plugins.get(id) !== plugin) return false;
           didSound = true;
           actions++;
-          const cleanCue = cue === undefined ? 'chime' : (cleanText(cue) ?? 'chime');
-          safeCall(() => onSound?.({ pluginId: id, cue: cleanCue, frame: envelope.frame }));
+          if (onSound) {
+            const cleanCue = cue === undefined ? 'chime' : (cleanText(cue) ?? 'chime');
+            try {
+              onSound({ pluginId: id, cue: cleanCue, frame: envelope.frame });
+            } catch {}
+          }
           return true;
         },
         haptic(kind) {
           if (!open || closed || didHaptic || plugins.get(id) !== plugin) return false;
           didHaptic = true;
           actions++;
-          const cleanKind = kind === undefined ? 'moment' : (cleanText(kind) ?? 'moment');
-          safeCall(() => onHaptic?.({ pluginId: id, kind: cleanKind, frame: envelope.frame }));
+          if (onHaptic) {
+            const cleanKind = kind === undefined ? 'moment' : (cleanText(kind) ?? 'moment');
+            try {
+              onHaptic({ pluginId: id, kind: cleanKind, frame: envelope.frame });
+            } catch {}
+          }
           return true;
         },
         card(ask) {
@@ -581,14 +610,18 @@ export function createMomentPlugins(options: MomentPluginHostOptions) {
           if (!clean || didCard || !open || closed || plugins.get(id) !== plugin) return false;
           didCard = true;
           actions++;
-          const req: CardRequest = Object.freeze({
-            pluginId: id,
-            frame: envelope.frame,
-            seq: envelope.seq,
-            kind: envelope.kind,
-            ...clean,
-          });
-          safeCall(() => onCard?.(req));
+          if (onCard) {
+            const req: CardRequest = Object.freeze({
+              pluginId: id,
+              frame: envelope.frame,
+              seq: envelope.seq,
+              kind: envelope.kind,
+              ...clean,
+            });
+            try {
+              onCard(req);
+            } catch {}
+          }
           return true;
         },
       };
