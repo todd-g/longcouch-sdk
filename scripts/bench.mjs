@@ -6,6 +6,7 @@
 //   node --expose-gc scripts/bench.mjs [distDir] [--only=name1,name2] [--json]
 //   node scripts/bench.mjs --compare <baselineDist> <candidateDist> [--pairs=5] [--only=name1,name2]
 import { execFileSync } from "node:child_process";
+import { existsSync } from "node:fs";
 import { performance, PerformanceObserver } from "node:perf_hooks";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { resolve, join } from "node:path";
@@ -477,7 +478,7 @@ const scenarios = {
     return { hash: h.toString(16), extra: { hostRetained: host.retained, guestLen: guest.length } };
   },
 
-  // 2. Pathological reconnect / slow-peer catch-up (30,000-frame backlog drain)
+  // 2. Connected stalled-sender backpressure catch-up (30,000-frame backlog drain; does not model disconnected checkpoint rejoin)
   'netplay.inputHistory.catchup'(scale = 1) {
     const host = seatsMod.inputHistory();
     const fastPeer = { ...seatsMod.seatState(2), connected: true, channel: { queued: 0, send: () => true } };
@@ -1929,6 +1930,341 @@ export async function auditE2eMatch4SeatWorkload(distDir, options = {}) {
     bus.close();
     await botProvider.close();
   }
+}
+
+// Explicit trusted baseline dist resolver for differential checks.
+// Returns null when envValue is undefined (no ambient /tmp fallback).
+// Fails closed with a clear error when explicitly configured but empty, missing, or incomplete.
+export function resolveBaselineDist(envValue) {
+  if (envValue === undefined) return null;
+  if (typeof envValue !== "string" || envValue.trim().length === 0) {
+    throw new Error(
+      "LC_BENCH_BASELINE_DIST is set but empty; unset it for standalone mode or pass a valid dist directory",
+    );
+  }
+  const dir = resolve(envValue);
+  if (!existsSync(dir)) {
+    throw new Error(`LC_BENCH_BASELINE_DIST="${envValue}" does not exist (resolved: ${dir})`);
+  }
+  const required = ["events.mjs", "netplay.mjs", "play/seats.mjs", "play/lobby.mjs", "bots/index.mjs", "plugins.mjs"];
+  for (const rel of required) {
+    if (!existsSync(join(dir, rel))) {
+      throw new Error(`LC_BENCH_BASELINE_DIST="${envValue}" is missing required module "${rel}"`);
+    }
+  }
+  return dir;
+}
+
+// Deterministic untimed public-API oracle distinguishing:
+// (A) connected stalled-sender backpressure catch-up (what netplay.inputHistory.catchup models),
+// (B) disconnect followed by history release + stale cursor (fails closed via slice throw),
+// (C) disconnect followed by resetSeat + valid checkpoint rejoin (contiguous delivery, zero stale seat state, peer isolation).
+export async function auditNetplayRecoveryContract(distDir) {
+  const absDist = resolve(distDir);
+  const netplay = await import(pathToFileURL(join(absDist, "netplay.mjs")).href);
+  const { inputHistory, seatState, resetSeat, deliverFrames, readGrid } = netplay;
+  const ZERO = Object.freeze({ buttons: 0, lx: 0, ly: 0, cx: 0, cy: 0 });
+  const rowFor = (f) => [f, f & 0xff, ((f * 7) % 160) - 80];
+  const rowEq = (a, b) => Array.isArray(a) && Array.isArray(b) && a.length === b.length && a.every((v, i) => v === b[i]);
+
+  const attachRecorder = (peer, allowFn = () => true) => {
+    const received = [];
+    peer.channel = {
+      queued: 0,
+      send(msg) {
+        if (!allowFn(msg)) return false;
+        for (let i = 0; i < msg.rows.length; i++) {
+          received.push({ frame: msg.from + i, head: msg.head, row: msg.rows[i] });
+        }
+        return true;
+      },
+    };
+    return received;
+  };
+
+  const verifyContiguous = (label, received, startFrame, count) => {
+    if (received.length !== count) {
+      throw new Error(`${label}: received ${received.length} rows, expected ${count}`);
+    }
+    let digest = fnvInit();
+    for (let i = 0; i < count; i++) {
+      const expectedFrame = startFrame + i;
+      const item = received[i];
+      if (item.frame !== expectedFrame) {
+        throw new Error(`${label}: gap/order mismatch at index ${i}, got frame ${item.frame}, expected ${expectedFrame}`);
+      }
+      const expectedRow = rowFor(expectedFrame);
+      if (!rowEq(item.row, expectedRow)) {
+        throw new Error(`${label}: row payload mismatch at frame ${expectedFrame}`);
+      }
+      for (let k = 0; k < item.row.length; k++) digest = fnvInt(digest, item.row[k]);
+    }
+    return digest.toString(16);
+  };
+
+  // --- Regime A: Connected backpressure (stalled sender drain + peer isolation) ---
+  const histA = inputHistory();
+  const fastA = { ...seatState(2), connected: true };
+  const slowA = { ...seatState(3), connected: true };
+  const steadyA = { ...seatState(4), connected: true };
+  const peersA = [fastA, slowA, steadyA];
+  const rxFastA = attachRecorder(fastA);
+  let slowAAllowed = 0;
+  const rxSlowA = attachRecorder(slowA, () => {
+    if (slowAAllowed <= 0) return false;
+    slowAAllowed--;
+    return true;
+  });
+  const rxSteadyA = attachRecorder(steadyA);
+
+  for (let f = 0; f < 250; f++) {
+    histA.push(rowFor(f));
+    for (const p of peersA) deliverFrames(p, histA);
+    histA.release(f + 1, peersA);
+  }
+  const backpressurePinnedFirst = histA.first;
+  const backpressureRetained = histA.retained;
+  if (backpressurePinnedFirst !== 0 || backpressureRetained !== 250) {
+    throw new Error(`Regime A: connected stalled peer failed to pin history (first=${histA.first}, retained=${histA.retained})`);
+  }
+  if (fastA.reader !== 250 || steadyA.reader !== 250 || slowA.reader !== 0) {
+    throw new Error(`Regime A: unexpected readers during stall fast=${fastA.reader} steady=${steadyA.reader} slow=${slowA.reader}`);
+  }
+  // Drain 1 batch (up to 100 rows) per tick while host keeps advancing 10 frames (crossing the 60-frame release threshold at 260).
+  for (let f = 250; f < 260; f++) {
+    histA.push(rowFor(f));
+    deliverFrames(fastA, histA);
+    deliverFrames(steadyA, histA);
+    slowAAllowed = 1;
+    deliverFrames(slowA, histA);
+    histA.release(f + 1, peersA);
+  }
+  if (histA.first !== 260 || histA.retained !== 0) {
+    throw new Error(`Regime A: history failed to release after catch-up (first=${histA.first}, retained=${histA.retained})`);
+  }
+  const digestFastA = verifyContiguous("Regime A fast", rxFastA, 0, 260);
+  const digestSlowA = verifyContiguous("Regime A slow", rxSlowA, 0, 260);
+  const digestSteadyA = verifyContiguous("Regime A steady", rxSteadyA, 0, 260);
+  if (digestFastA !== digestSlowA || digestFastA !== digestSteadyA) {
+    throw new Error("Regime A: peer digests diverged");
+  }
+
+  // --- Regimes B & C: Disconnect -> release drops offline cursor -> stale cursor throws -> valid checkpoint rejoin ---
+  const histBC = inputHistory();
+  const fastBC = { ...seatState(2), connected: true };
+  const slowBC = { ...seatState(3), connected: true };
+  const rejoiner = { ...seatState(4), connected: true };
+  const peersBC = [fastBC, slowBC, rejoiner];
+  const rxFastBC = attachRecorder(fastBC);
+  let slowBCStalled = false;
+  const rxSlowBC = attachRecorder(slowBC, () => !slowBCStalled);
+  let rejoinerStalled = false;
+  let rxRejoinerPre = attachRecorder(rejoiner, () => !rejoinerStalled);
+
+  // Frames 0..99: all 3 connected and receiving normally.
+  for (let f = 0; f < 100; f++) {
+    histBC.push(rowFor(f));
+    for (const p of peersBC) deliverFrames(p, histBC);
+    histBC.release(f + 1, peersBC);
+  }
+
+  // Poison rejoiner with rich non-default seat state before disconnect.
+  const poisonSeat = (peer) => {
+    peer.live = true;
+    peer.joining = true;
+    peer.pad = { buttons: 7, lx: 42, ly: -19, cx: 12, cy: -8 };
+    peer.latchedButtons = 4;
+    peer.lastPad = 1500;
+    peer.ackFrame = 95;
+    peer.activeTicks = 88;
+    peer.stale = 5;
+    peer.rttMs = 95;
+    peer.rttEnvelope = 120;
+    peer.lead = 4;
+    peer.hz = 60;
+    peer.wasm = 2;
+    peer.jitterExtra = 3;
+    peer.lastWaitAt = 1400;
+    peer.lastJitterBumpAt = 1300;
+    peer.calmSince = 1100;
+    peer.compare.record(0, 50, "host-hash", false);
+    peer.compare.record(1, 50, "stale-mismatch", false);
+  };
+  poisonSeat(rejoiner);
+
+  // Frame 100: rejoiner disconnects; slowBC has transient backpressure during 100..119 then recovers.
+  rejoiner.connected = false;
+  for (let f = 100; f < 220; f++) {
+    slowBCStalled = f < 120;
+    histBC.push(rowFor(f));
+    for (const p of peersBC) deliverFrames(p, histBC);
+    histBC.release(f + 1, peersBC);
+  }
+  slowBCStalled = false;
+  const firstAfterDisconnect = histBC.first;
+  if (firstAfterDisconnect <= rejoiner.reader) {
+    throw new Error(
+      `Regime B: expected release() to advance past disconnected reader (${rejoiner.reader}), got first=${firstAfterDisconnect}`,
+    );
+  }
+
+  // Regime B1: Naive reconnect flipping connected=true with stale reader=100 (< first) MUST throw.
+  rejoiner.connected = true;
+  let staleOldCursorError = null;
+  try {
+    deliverFrames(rejoiner, histBC);
+  } catch (err) {
+    staleOldCursorError = err instanceof Error ? err.message : String(err);
+  }
+  if (!staleOldCursorError || !/behind retained history/.test(staleOldCursorError)) {
+    throw new Error(`Regime B1: expected stale old cursor to throw behind retained history, got: ${staleOldCursorError}`);
+  }
+
+  // Regime B2: resetSeat(rejoiner, true, sigs) sets reader=0 (< first) — delivering without setting checkpoint MUST also throw.
+  const sigs = new Map([[250, [250, "ckpt-250-ram", true]]]);
+  resetSeat(rejoiner, true, sigs);
+  let staleResetCursorError = null;
+  try {
+    deliverFrames(rejoiner, histBC);
+  } catch (err) {
+    staleResetCursorError = err instanceof Error ? err.message : String(err);
+  }
+  if (!staleResetCursorError || !/behind retained history/.test(staleResetCursorError)) {
+    throw new Error(`Regime B2: expected un-advanced resetSeat cursor to throw behind retained history, got: ${staleResetCursorError}`);
+  }
+  rejoiner.connected = false;
+
+  // Regime C: Host advances 220..269; release() advances histBC.first to 241 (60-frame cadence).
+  // Host captures a checkpoint at frame 250 (inside retained [241, 270]) and rejoins seat 4 cleanly.
+  for (let f = 220; f < 270; f++) {
+    histBC.push(rowFor(f));
+    for (const p of peersBC) deliverFrames(p, histBC);
+    histBC.release(f + 1, peersBC);
+  }
+  const checkpointFrame = 250;
+  if (checkpointFrame < histBC.first || checkpointFrame > histBC.length) {
+    throw new Error(`Regime C: checkpoint ${checkpointFrame} outside retained [${histBC.first}, ${histBC.length}]`);
+  }
+
+  // Re-poison seat 4, then perform supported checkpoint rejoin: resetSeat + advance reader/ackFrame to checkpointFrame.
+  poisonSeat(rejoiner);
+  resetSeat(rejoiner, true, sigs);
+
+  // Verify ZERO stale seat state survived resetSeat.
+  const staleProps = {
+    number: rejoiner.number,
+    connected: rejoiner.connected,
+    live: rejoiner.live,
+    joining: rejoiner.joining,
+    reader: rejoiner.reader,
+    ackFrame: rejoiner.ackFrame,
+    latchedButtons: rejoiner.latchedButtons,
+    lastPad: rejoiner.lastPad,
+    activeTicks: rejoiner.activeTicks,
+    stale: rejoiner.stale,
+    jitterExtra: rejoiner.jitterExtra,
+    rttMs: rejoiner.rttMs,
+    rttEnvelope: rejoiner.rttEnvelope,
+    lead: rejoiner.lead,
+    hz: rejoiner.hz,
+    wasm: rejoiner.wasm,
+    lastWaitAt: rejoiner.lastWaitAt,
+    lastJitterBumpAt: rejoiner.lastJitterBumpAt,
+    calmSince: rejoiner.calmSince,
+  };
+  if (
+    staleProps.number !== 4 ||
+    staleProps.connected !== true ||
+    staleProps.live !== false ||
+    staleProps.joining !== false ||
+    staleProps.reader !== 0 ||
+    staleProps.ackFrame !== 0 ||
+    staleProps.latchedButtons !== 0 ||
+    staleProps.lastPad !== -Infinity ||
+    staleProps.activeTicks !== 0 ||
+    staleProps.stale !== 0 ||
+    staleProps.jitterExtra !== 0 ||
+    staleProps.rttMs !== undefined ||
+    staleProps.rttEnvelope !== undefined ||
+    staleProps.lead !== undefined ||
+    staleProps.hz !== undefined ||
+    staleProps.wasm !== undefined ||
+    staleProps.lastWaitAt !== undefined ||
+    staleProps.lastJitterBumpAt !== undefined ||
+    staleProps.calmSince !== undefined ||
+    rejoiner.pad.buttons !== 0 ||
+    rejoiner.pad.lx !== 0 ||
+    rejoiner.pad.ly !== 0 ||
+    rejoiner.pad.cx !== 0 ||
+    rejoiner.pad.cy !== 0
+  ) {
+    throw new Error(`Regime C: stale seat state survived resetSeat: ${JSON.stringify(staleProps)}`);
+  }
+  const cBefore = rejoiner.compare.counts;
+  if (cBefore.compared !== 0 || cBefore.mismatches !== 0 || cBefore.firstMismatch !== undefined || cBefore.fullChecks !== 0) {
+    throw new Error(`Regime C: stale compare counts survived resetSeat: ${JSON.stringify(cBefore)}`);
+  }
+  // Verify reseeded host checkpoint signature matches cleanly without stale mismatch.
+  rejoiner.compare.record(1, 250, "ckpt-250-ram", true);
+  const cAfter = rejoiner.compare.counts;
+  if (cAfter.fullChecks !== 1 || cAfter.fullMismatch !== 0 || cAfter.mismatches !== 0) {
+    throw new Error(`Regime C: reseeded checkpoint signature failed: ${JSON.stringify(cAfter)}`);
+  }
+  // Verify readGrid with practice=false yields ZERO for reset non-live seat (never pre-disconnect pad/latchedButtons).
+  const gridAfterReset = readGrid(ZERO, peersBC, 270, 2000, false);
+  if (gridAfterReset[3].buttons !== 0 || gridAfterReset[3].lx !== 0 || gridAfterReset[3].ly !== 0) {
+    throw new Error(`Regime C: readGrid leaked stale pad for reset seat: ${JSON.stringify(gridAfterReset[3])}`);
+  }
+
+  // Advance cursor to checkpointFrame and attach fresh post-rejoin channel recorder.
+  rejoiner.reader = checkpointFrame;
+  rejoiner.ackFrame = checkpointFrame;
+  const rxRejoinerPost = attachRecorder(rejoiner, () => !rejoinerStalled);
+
+  // Frames 270..349: rejoiner stalls for 2 ticks while catching up; slowBC stalls during 270..309; fastBC stays uninterrupted.
+  for (let f = 270; f < 350; f++) {
+    rejoinerStalled = f < 272;
+    slowBCStalled = f >= 270 && f < 310;
+    histBC.push(rowFor(f));
+    for (const p of peersBC) deliverFrames(p, histBC);
+    histBC.release(f + 1, peersBC);
+    if (rejoinerStalled && histBC.first > checkpointFrame) {
+      throw new Error(`Regime C: release() dropped checkpoint frames while rejoiner was connected (first=${histBC.first})`);
+    }
+    if (slowBCStalled && histBC.first > slowBC.reader) {
+      throw new Error(`Regime C: release() dropped frames ahead of backpressured slow peer (first=${histBC.first}, slow=${slowBC.reader})`);
+    }
+  }
+  // Final drain tick to ensure all peers catch up to 350.
+  rejoinerStalled = false;
+  slowBCStalled = false;
+  for (const p of peersBC) deliverFrames(p, histBC);
+  histBC.release(350, peersBC);
+
+  const digestFastBC = verifyContiguous("Regime BC fast", rxFastBC, 0, 350);
+  const digestSlowBC = verifyContiguous("Regime BC slow", rxSlowBC, 0, 350);
+  const digestRejoinPre = verifyContiguous("Regime BC rejoiner pre-disconnect", rxRejoinerPre, 0, 100);
+  const digestRejoinPost = verifyContiguous("Regime BC rejoiner post-checkpoint", rxRejoinerPost, checkpointFrame, 350 - checkpointFrame);
+  if (digestFastBC !== digestSlowBC) {
+    throw new Error("Regime BC: fast and slow peer digests diverged");
+  }
+
+  return {
+    backpressurePinnedFirst,
+    backpressureRetained,
+    firstAfterDisconnect,
+    staleOldCursorError,
+    staleResetCursorError,
+    checkpointFrame,
+    finalFirst: histBC.first,
+    finalRetained: histBC.retained,
+    finalReaders: { fast: fastBC.reader, slow: slowBC.reader, rejoiner: rejoiner.reader },
+    compareAfterReseed: { ...cAfter },
+    digestFastA,
+    digestFastBC,
+    digestRejoinPre,
+    digestRejoinPost,
+  };
 }
 
 if (isMain && process.argv[2] !== "--compare") {

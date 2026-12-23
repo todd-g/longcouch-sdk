@@ -1,16 +1,18 @@
 // Lightweight deterministic fail-closed regression tests for scripts/bench.mjs.
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { mkdtempSync, cpSync, existsSync, readFileSync, writeFileSync, rmSync } from 'node:fs';
+import { mkdtempSync, cpSync, readFileSync, writeFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { join, resolve } from 'node:path';
 import test from 'node:test';
 import {
   SCENARIO_NAMES,
   auditE2eMatch4SeatWorkload,
+  auditNetplayRecoveryContract,
   compareRunBatches,
   parseOnlyFilter,
   parsePairsArg,
+  resolveBaselineDist,
   sumGcInWindow,
   validateCompareArgs,
   validateSingleArgs,
@@ -143,9 +145,9 @@ test('e2e.match4seat60hz untimed workload oracle proves bot dispatch/collect, se
   assert.equal(headAudit.busStats.faults, 0);
   assert.ok(headAudit.busStats.actions > 0);
 
-  // Differential check vs baseline dist when present (e.g., /tmp/lcsdk-night/baseline/dist or LC_BENCH_BASELINE_DIST).
-  const baselineDist = process.env.LC_BENCH_BASELINE_DIST || '/tmp/lcsdk-night/baseline/dist';
-  if (existsSync(join(baselineDist, 'events.mjs'))) {
+  // Explicit trusted baseline differential check ONLY when LC_BENCH_BASELINE_DIST is set (no ambient /tmp fallback).
+  const baselineDist = resolveBaselineDist(process.env.LC_BENCH_BASELINE_DIST);
+  if (baselineDist !== null) {
     const baseAudit = await auditE2eMatch4SeatWorkload(baselineDist, { frames: 2640 });
     assert.deepEqual(headAudit, baseAudit);
   }
@@ -163,6 +165,54 @@ test('e2e.match4seat60hz untimed workload oracle proves bot dispatch/collect, se
   assert.equal(e2e.extra.busStats.delivered, 240);
   assert.equal(e2e.extra.busStats.actions, 338);
   assert.equal(e2e.extra.busStats.faults, 0);
+});
+
+test('resolveBaselineDist has no ambient fallback and fails clearly when LC_BENCH_BASELINE_DIST is empty, missing, or broken', async () => {
+  // No env var -> standalone mode (null), never falls back to /tmp.
+  assert.equal(resolveBaselineDist(undefined), null);
+  assert.equal(resolveBaselineDist('./dist'), resolve('./dist'));
+
+  // Empty / whitespace / nonexistent paths fail closed with clear messages.
+  assert.throws(() => resolveBaselineDist(''), /set but empty/);
+  assert.throws(() => resolveBaselineDist('   '), /set but empty/);
+  assert.throws(() => resolveBaselineDist('/nonexistent-lc-baseline-dir-dec23'), /does not exist/);
+
+  // Incomplete or broken dist directory fails clearly.
+  const tmp = mkdtempSync(join(tmpdir(), 'lc-bench-baseline-'));
+  try {
+    assert.throws(() => resolveBaselineDist(tmp), /missing required module/);
+    cpSync('./dist', join(tmp, 'broken-dist'), { recursive: true });
+    writeFileSync(join(tmp, 'package.json'), '{"type":"module"}\n');
+    writeFileSync(join(tmp, 'broken-dist', 'events.mjs'), 'export const broken = (;\n');
+    const resolvedBroken = resolveBaselineDist(join(tmp, 'broken-dist'));
+    assert.equal(resolvedBroken, resolve(join(tmp, 'broken-dist')));
+    await assert.rejects(() => auditE2eMatch4SeatWorkload(resolvedBroken, { frames: 240 }), SyntaxError);
+  } finally {
+    rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('netplay public-API recovery oracle distinguishes connected backpressure from disconnect stale cursor vs valid checkpoint rejoin', async () => {
+  const head = await auditNetplayRecoveryContract('./dist');
+  assert.equal(head.backpressurePinnedFirst, 0);
+  assert.equal(head.backpressureRetained, 250);
+  assert.ok(head.firstAfterDisconnect > 100);
+  assert.match(head.staleOldCursorError, /behind retained history/);
+  assert.match(head.staleResetCursorError, /behind retained history/);
+  assert.equal(head.checkpointFrame, 250);
+  assert.deepEqual(head.finalReaders, { fast: 350, slow: 350, rejoiner: 350 });
+  assert.deepEqual(head.compareAfterReseed, {
+    compared: 0,
+    mismatches: 0,
+    fullChecks: 1,
+    fullMismatch: 0,
+  });
+
+  const baselineDist = resolveBaselineDist(process.env.LC_BENCH_BASELINE_DIST);
+  if (baselineDist !== null) {
+    const base = await auditNetplayRecoveryContract(baselineDist);
+    assert.deepEqual(head, base);
+  }
 });
 
 test('e2e.match4seat60hz workload oracle fails closed on negative controls when meaningful work vanishes', async () => {
