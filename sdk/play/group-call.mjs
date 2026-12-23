@@ -1,6 +1,6 @@
 // One capture per player. Only signaling travels through the room's existing
 // ordered channels. Each opted-in pair gets its own direct media connection.
-import { selectedRoute, routeCounts } from './routes.mjs';
+import { selectedRoute } from './routes.mjs';
 import {
   cameraControl,
   cameraConstraints,
@@ -33,14 +33,27 @@ export function createGroupCall({
     closed = false,
     counters = {},
     faults = 0;
-  const all = () => Array.from(peers.values());
-  const live = () => all().filter((p) => p.link?.live).length;
+  const live = () => {
+    let n = 0;
+    for (const p of peers.values()) if (p.link?.live) n++;
+    return n;
+  };
   for (const video of remoteVideos.values()) video.parentElement.hidden = true;
 
   function show(error) {
-    const count = live();
-    const invited = !closed && !error && !current && all().some((p) => p.id);
-    const needsPlay = all().some((p) => p.link?.blocked);
+    let count = 0;
+    let hasInvited = false;
+    let needsPlay = false;
+    let hasLink = false;
+    for (const p of peers.values()) {
+      if (p.id) hasInvited = true;
+      if (p.link) {
+        hasLink = true;
+        if (p.link.live) count++;
+        if (p.link.blocked) needsPlay = true;
+      }
+    }
+    const invited = !closed && !error && !current && hasInvited;
     let phase = 'idle',
       message = invited
         ? 'Other players are in video chat.'
@@ -58,7 +71,7 @@ export function createGroupCall({
       } else if (count) {
         phase = 'live';
         message = 'Video chat · ' + (count + 1) + ' players';
-      } else if (all().some((p) => p.link)) {
+      } else if (hasLink) {
         phase = 'connecting';
         message = 'Connecting video chat…';
       } else {
@@ -104,16 +117,20 @@ export function createGroupCall({
     clearInterval(s.poll);
     stop(s.stream);
     localVideo.srcObject = null;
-    for (const p of all()) {
+    for (const p of peers.values()) {
       if (s.stream) transmit(p, { kind: 'leave', id: s.id });
       detach(p);
     }
     show(error);
   }
+  function hasActiveCompany() {
+    for (const p of peers.values()) if (p.id && !p.failed) return true;
+    return false;
+  }
   function refresh() {
     // Once a call has had company, don't leave a lone camera running. One
     // departing player must not disconnect the rest of the group.
-    if (current && (!peers.size || (current.hadCompany && !all().some((p) => p.id && !p.failed)))) leave();
+    if (current && (!peers.size || (current.hadCompany && !hasActiveCompany()))) leave();
     else show();
   }
 
@@ -173,7 +190,7 @@ export function createGroupCall({
     }
     p.failed = true;
     detach(p);
-    if (!all().some((other) => other.id && !other.failed)) leave('Video chat interrupted. Join again to retry.');
+    if (!hasActiveCompany()) leave('Video chat interrupted. Join again to retry.');
     else show();
   }
 
@@ -327,8 +344,12 @@ export function createGroupCall({
 
   async function join() {
     if (closed || current || !peers.size) return;
-    const s = (current = { id: ++nextId, muted: false, hadCompany: all().some((p) => p.id) });
-    for (const p of all()) p.failed = false;
+    let hadCompany = false;
+    for (const p of peers.values()) {
+      if (p.id) hadCompany = true;
+      p.failed = false;
+    }
+    const s = (current = { id: ++nextId, muted: false, hadCompany });
     counters = {};
     show();
     s.deadline = setTimeout(() => {
@@ -368,9 +389,16 @@ export function createGroupCall({
       s.poll = setInterval(() => {
         for (const p of peers.values()) void sample(p);
       }, 1000);
-      for (const p of all()) announce(p);
+      for (const p of peers.values()) announce(p);
       if (current !== s) return;
-      if (all().every((p) => p.failed)) return leave('Video chat unavailable. Join again to retry.');
+      let allFailed = true;
+      for (const p of peers.values()) {
+        if (!p.failed) {
+          allFailed = false;
+          break;
+        }
+      }
+      if (allFailed) return leave('Video chat unavailable. Join again to retry.');
       refresh();
     } catch (error) {
       if (current !== s) return;
@@ -413,7 +441,11 @@ export function createGroupCall({
     receive,
     setPeers,
     leave: () => leave(),
-    play: () => Promise.all(all().map(play)),
+    play: () => {
+      const promises = [];
+      for (const p of peers.values()) promises.push(play(p));
+      return Promise.all(promises);
+    },
     mute(value) {
       if (!current) return;
       current.muted = !!value;
@@ -429,16 +461,24 @@ export function createGroupCall({
       }
     },
     stats() {
-      const count = live();
+      let count = 0;
+      let callDirect = 0;
+      let callRelay = 0;
+      let callUnknown = 0;
+      for (const p of peers.values()) {
+        if (!p.link?.live) continue;
+        count++;
+        const path = p.link.path;
+        if (path === 'direct') callDirect++;
+        else if (path === 'relay') callRelay++;
+        else callUnknown++;
+      }
       return {
         ...counters,
         ...(current?.camera?.stats() ?? current?.rxBudget?.stats()),
-        ...routeCounts(
-          'call',
-          all()
-            .filter((p) => p.link?.live)
-            .map((p) => p.link.path),
-        ),
+        callDirect,
+        callRelay,
+        callUnknown,
         callPeers: count,
         callLive: Number(count > 0),
         callMuted: Number(!!current?.muted),

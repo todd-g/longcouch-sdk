@@ -56,3 +56,26 @@ test('game and call route counts survive sanitization without network details', 
   assert.equal(routeLabel(sample, 'call'), 'TURN');
   assert.equal(routeLabel({}, 'game'), '—');
 });
+
+test('selectedRoute gives transport precedence over earlier selected candidate-pairs and handles multi-transport relay', () => {
+  // Selected relay candidate-pair appears BEFORE a transport selecting a direct pair: transport must win.
+  const ordered = new Map([
+    ['relay-pair', { type: 'candidate-pair', localCandidateId: 'rel', remoteCandidateId: 'r', selected: true }],
+    ['direct-pair', { type: 'candidate-pair', localCandidateId: 'l', remoteCandidateId: 'r', selected: false }],
+    ['t1', { type: 'transport', selectedCandidatePairId: 'direct-pair' }],
+    ['l', { candidateType: 'host' }],
+    ['r', { candidateType: 'srflx' }],
+    ['rel', { candidateType: 'relay' }],
+  ]);
+  assert.equal(selectedRoute(ordered), 'direct');
+
+  // Multiple transports: one unknown + one relay -> relay.
+  const multi = new Map([
+    ['t1', { type: 'transport', selectedCandidatePairId: 'missing' }],
+    ['t2', { type: 'transport', selectedCandidatePairId: 'relay-pair' }],
+    ['relay-pair', { type: 'candidate-pair', localCandidateId: 'rel', remoteCandidateId: 'r' }],
+    ['r', { candidateType: 'srflx' }],
+    ['rel', { candidateType: 'relay' }],
+  ]);
+  assert.equal(selectedRoute(multi), 'relay');
+});

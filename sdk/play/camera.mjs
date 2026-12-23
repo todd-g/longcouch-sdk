@@ -119,21 +119,39 @@ function serialized(apply, failed) {
   };
 }
 
-function linkRttMs(report) {
-  let selectedId;
-  for (const row of report.values()) {
-    if (row.type === 'transport' && row.selectedCandidatePairId) {
-      selectedId = row.selectedCandidatePairId;
-      break;
+function processOutbound(link, row, rttMs, target, previous) {
+  const seconds = (row.timestamp - previous?.timestamp) / 1000;
+  if (seconds > 0 && seconds < 5) {
+    link.fps = (row.framesEncoded - previous.framesEncoded) / seconds;
+    link.excess = link.fps > tiers[target].fps + 1.5 ? link.excess + 1 : 0;
+    link.kbps = ((row.bytesSent - previous.bytesSent) * 0.008) / seconds;
+    const elapsed = seconds * 1000;
+    const bwLimited = row.qualityLimitationReason === 'bandwidth';
+    const congested = bwLimited || (Number.isFinite(rttMs) && rttMs >= 120);
+    const severeCongested = (bwLimited && link.netTier >= 2) || (Number.isFinite(rttMs) && rttMs >= 200);
+    const clear = !bwLimited && (!Number.isFinite(rttMs) || rttMs < 85);
+    link.netBusy = congested ? link.netBusy + elapsed : 0;
+    link.netSevere = severeCongested ? link.netSevere + elapsed : 0;
+    if (congested) link.netEasy = 0;
+    else if (clear) link.netEasy += elapsed;
+    let nextNet = link.netTier;
+    if (link.netTier < 2 && link.netBusy >= 2800) nextNet = link.netTier + 1;
+    else if (link.netTier === 2 && link.netSevere >= 4800) nextNet = 3;
+    else if (link.netTier > 0 && link.netEasy >= 9500) nextNet = link.netTier - 1;
+    if (nextNet !== link.netTier) {
+      link.netTier = nextNet;
+      link.netBusy = link.netSevere = link.netEasy = 0;
+      link.update();
     }
   }
-  let fallback;
-  for (const row of report.values()) {
-    if (row.type !== 'candidate-pair' || !Number.isFinite(row.currentRoundTripTime)) continue;
-    if (selectedId && row.id === selectedId) return row.currentRoundTripTime * 1000;
-    if (row.state === 'succeeded' && (row.nominated || row.selected)) fallback = row.currentRoundTripTime * 1000;
+  link.height = row.frameHeight;
+  if (previous) {
+    previous.timestamp = row.timestamp;
+    previous.framesEncoded = row.framesEncoded;
+    previous.bytesSent = row.bytesSent;
+    return previous;
   }
-  return fallback;
+  return { timestamp: row.timestamp, framesEncoded: row.framesEncoded, bytesSent: row.bytesSent };
 }
 
 export function cameraControl(track, group = false, { floorTier = 0 } = {}) {
@@ -215,35 +233,55 @@ export function cameraControl(track, group = false, { floorTier = 0 } = {}) {
       },
       observe(report) {
         link.fps = link.kbps = link.height = undefined;
-        const rttMs = linkRttMs(report);
+        let selectedId;
+        let selectedRtt;
+        let fallbackRtt;
+        let outbound = null;
+        let extraOutbound = null;
+        const hasGet = typeof report.get === 'function';
         for (const row of report.values()) {
-          if (row.type !== 'outbound-rtp' || row.kind !== 'video') continue;
-          const seconds = (row.timestamp - previous?.timestamp) / 1000;
-          if (seconds > 0 && seconds < 5) {
-            link.fps = (row.framesEncoded - previous.framesEncoded) / seconds;
-            link.excess = link.fps > tiers[target].fps + 1.5 ? link.excess + 1 : 0;
-            link.kbps = ((row.bytesSent - previous.bytesSent) * 0.008) / seconds;
-            const elapsed = seconds * 1000;
-            const bwLimited = row.qualityLimitationReason === 'bandwidth';
-            const congested = bwLimited || (Number.isFinite(rttMs) && rttMs >= 120);
-            const severeCongested = (bwLimited && link.netTier >= 2) || (Number.isFinite(rttMs) && rttMs >= 200);
-            const clear = !bwLimited && (!Number.isFinite(rttMs) || rttMs < 85);
-            link.netBusy = congested ? link.netBusy + elapsed : 0;
-            link.netSevere = severeCongested ? link.netSevere + elapsed : 0;
-            if (congested) link.netEasy = 0;
-            else if (clear) link.netEasy += elapsed;
-            let nextNet = link.netTier;
-            if (link.netTier < 2 && link.netBusy >= 2800) nextNet = link.netTier + 1;
-            else if (link.netTier === 2 && link.netSevere >= 4800) nextNet = 3;
-            else if (link.netTier > 0 && link.netEasy >= 9500) nextNet = link.netTier - 1;
-            if (nextNet !== link.netTier) {
-              link.netTier = nextNet;
-              link.netBusy = link.netSevere = link.netEasy = 0;
-              link.update();
+          const type = row.type;
+          if (type === 'transport') {
+            if (selectedId === undefined && row.selectedCandidatePairId) {
+              selectedId = row.selectedCandidatePairId;
+              if (hasGet) {
+                const pair = report.get(selectedId);
+                if (pair && Number.isFinite(pair.currentRoundTripTime)) {
+                  selectedRtt = pair.currentRoundTripTime * 1000;
+                }
+              }
+            }
+          } else if (type === 'candidate-pair') {
+            if (selectedRtt === undefined && Number.isFinite(row.currentRoundTripTime)) {
+              if (selectedId && row.id === selectedId) {
+                selectedRtt = row.currentRoundTripTime * 1000;
+              } else if (row.state === 'succeeded' && (row.nominated || row.selected)) {
+                fallbackRtt = row.currentRoundTripTime * 1000;
+              }
+            }
+          } else if (type === 'outbound-rtp' && row.kind === 'video') {
+            if (outbound === null) outbound = row;
+            else {
+              if (extraOutbound === null) extraOutbound = [outbound];
+              extraOutbound.push(row);
             }
           }
-          link.height = row.frameHeight;
-          previous = { timestamp: row.timestamp, framesEncoded: row.framesEncoded, bytesSent: row.bytesSent };
+        }
+        if (selectedId !== undefined && selectedRtt === undefined && !hasGet) {
+          for (const row of report.values()) {
+            if (row.type === 'candidate-pair' && row.id === selectedId && Number.isFinite(row.currentRoundTripTime)) {
+              selectedRtt = row.currentRoundTripTime * 1000;
+              break;
+            }
+          }
+        }
+        const rttMs = selectedRtt !== undefined ? selectedRtt : fallbackRtt;
+        if (extraOutbound !== null) {
+          for (let i = 0; i < extraOutbound.length; i++) {
+            previous = processOutbound(link, extraOutbound[i], rttMs, target, previous);
+          }
+        } else if (outbound !== null) {
+          previous = processOutbound(link, outbound, rttMs, target, previous);
         }
       },
       get target() {
@@ -260,22 +298,36 @@ export function cameraControl(track, group = false, { floorTier = 0 } = {}) {
     attach,
     observe: policy.observe,
     stats() {
-      const all = [...links];
-      const measured = all.filter((l) => Number.isFinite(l.fps) && l.fps >= 0);
-      const heights = all.flatMap((l) => (Number.isFinite(l.height) ? [l.height] : []));
+      let sendTier = local;
+      let netTier = 0;
+      let overCap = 0;
+      let basicCaps = 0;
+      let minFps = Infinity;
+      let minHeight = Infinity;
+      let sumKbps = 0;
+      let allHaveKbps = links.size > 0;
+      for (const l of links) {
+        if (l.target > sendTier) sendTier = l.target;
+        if (l.netTier > netTier) netTier = l.netTier;
+        if (l.excess >= 2) overCap++;
+        if (l.basic) basicCaps++;
+        if (Number.isFinite(l.fps) && l.fps >= 0 && l.fps < minFps) minFps = l.fps;
+        if (Number.isFinite(l.height) && l.height < minHeight) minHeight = l.height;
+        if (allHaveKbps) {
+          if (Number.isFinite(l.kbps) && l.kbps >= 0) sumKbps += l.kbps;
+          else allHaveKbps = false;
+        }
+      }
       return {
         ...policy.stats(),
-        callSendTier: Math.max(local, ...all.map((l) => l.target)),
-        callNetTier: all.length ? Math.max(0, ...all.map((l) => l.netTier)) : 0,
+        callSendTier: sendTier,
+        callNetTier: netTier,
         callRateErrors: errors,
-        callOverCap: all.filter((l) => l.excess >= 2).length,
-        callBasicCaps: all.filter((l) => l.basic).length,
-        callTxFps: measured.length ? Math.min(...measured.map((l) => l.fps)) : undefined,
-        callTxHeight: heights.length ? Math.min(...heights) : undefined,
-        callTxKbps:
-          all.length && all.every((l) => Number.isFinite(l.kbps) && l.kbps >= 0)
-            ? all.reduce((n, l) => n + l.kbps, 0)
-            : undefined,
+        callOverCap: overCap,
+        callBasicCaps: basicCaps,
+        callTxFps: minFps === Infinity ? undefined : minFps,
+        callTxHeight: minHeight === Infinity ? undefined : minHeight,
+        callTxKbps: allHaveKbps ? sumKbps : undefined,
       };
     },
   };

@@ -295,3 +295,79 @@ test('watchRemoteVideo resumes silently paused video and kicks stalled decoders 
   for (let i = 0; i < 8; i++) assert.equal(watchRemoteVideo(state, vid, 20, play, false), false);
   assert.equal(rebinds, 1);
 });
+
+test('per-peer bandwidth congestion reaches tier 3 under severe loss/RTT, holds through hysteresis, and recovers cleanly', async () => {
+  const a = sender(),
+    b = sender();
+  const camera = cameraControl({ getSettings: () => ({ height: 180 }), applyConstraints: async () => {} }, true);
+  const linkA = camera.attach(a, () => {});
+  const linkB = camera.attach(b, () => {});
+  await tick();
+
+  // Exercise Map-based RTCStatsReport as well as Array order where candidate-pair precedes transport.
+  const pushMap = (link, sec, rttSec, reason) =>
+    link.observe(
+      new Map([
+        ['t', { type: 'transport', selectedCandidatePairId: 'p1' }],
+        ['p1', { type: 'candidate-pair', id: 'p1', state: 'succeeded', nominated: true, currentRoundTripTime: rttSec }],
+        [
+          'out',
+          {
+            type: 'outbound-rtp',
+            kind: 'video',
+            timestamp: sec * 1000,
+            framesEncoded: sec * 5,
+            bytesSent: sec * 5000,
+            frameHeight: 180,
+            qualityLimitationReason: reason,
+          },
+        ],
+      ]),
+    );
+
+  // Prime both links
+  pushMap(linkA, 0, 0.02, 'none');
+  pushMap(linkB, 0, 0.02, 'none');
+
+  // Escalate link A through bandwidth + high RTT: tier 0 -> 1 (3s) -> 2 (6s) -> 3 (11s)
+  for (let s = 1; s <= 12; s++) {
+    pushMap(linkA, s, 0.24, 'bandwidth');
+    pushMap(linkB, s, 0.02, 'none');
+  }
+  await tick();
+  assert.equal(linkA.target, 3);
+  assert.equal(linkB.target, 0);
+  assert.equal(camera.stats().callNetTier, 3);
+  assert.equal(camera.stats().callTier, 0);
+
+  // Neutral zone RTT (100ms, neither congested >=120ms nor clear <85ms) must hold tier without flapping.
+  for (let s = 13; s <= 25; s++) pushMap(linkA, s, 0.1, 'none');
+  await tick();
+  assert.equal(linkA.target, 3);
+
+  // Sustained clear link (<85ms, no bandwidth limit) recovers 1 tier per ~10s back to tier 0.
+  for (let s = 26; s <= 56; s++) pushMap(linkA, s, 0.03, 'none');
+  await tick();
+  assert.equal(linkA.target, 0);
+  assert.equal(camera.stats().callNetTier, 0);
+
+  // Array stats with candidate-pair before transport still picks selected transport RTT.
+  linkB.observe([
+    { type: 'candidate-pair', id: 'other', state: 'succeeded', nominated: true, currentRoundTripTime: 0.01 },
+    { type: 'candidate-pair', id: 'sel', state: 'succeeded', nominated: false, currentRoundTripTime: 0.18 },
+    { type: 'transport', selectedCandidatePairId: 'sel' },
+    { type: 'outbound-rtp', kind: 'video', timestamp: 13000, framesEncoded: 65, bytesSent: 65000, qualityLimitationReason: 'none' },
+  ]);
+  for (let s = 14; s <= 17; s++) {
+    linkB.observe([
+      { type: 'candidate-pair', id: 'other', state: 'succeeded', nominated: true, currentRoundTripTime: 0.01 },
+      { type: 'candidate-pair', id: 'sel', state: 'succeeded', nominated: false, currentRoundTripTime: 0.18 },
+      { type: 'transport', selectedCandidatePairId: 'sel' },
+      { type: 'outbound-rtp', kind: 'video', timestamp: s * 1000, framesEncoded: s * 5, bytesSent: s * 5000, qualityLimitationReason: 'none' },
+    ]);
+  }
+  await tick();
+  assert.equal(linkB.target, 1);
+  linkA.close();
+  linkB.close();
+});
