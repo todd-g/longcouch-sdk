@@ -160,10 +160,10 @@ export interface BotControllerProvider {
 }
 
 interface PendingDecision {
-  readonly sourceFrame: number;
-  readonly targetFrame: number;
-  readonly sentAt: number;
-  readonly deadlineAt: number;
+  sourceFrame: number;
+  targetFrame: number;
+  sentAt: number;
+  deadlineAt: number;
   accepted: Readonly<PadInput> | null;
   rejectedReason: string | null;
   late: boolean;
@@ -200,6 +200,7 @@ interface MutableSeatState {
   botMode: BotMode | null;
   playerViewOnly: boolean | null;
   pending: PendingDecision | null;
+  readonly pendingSlot: PendingDecision;
   consecutiveTimeouts: number;
   consecutiveInvalid: number;
   disabledReason: string | null;
@@ -292,6 +293,15 @@ export function createBotControllerProvider(options: BotProviderOptions = {}): B
       botMode: null,
       playerViewOnly: null,
       pending: null,
+      pendingSlot: {
+        sourceFrame: 0,
+        targetFrame: 0,
+        sentAt: 0,
+        deadlineAt: 0,
+        accepted: null,
+        rejectedReason: null,
+        late: false,
+      },
       consecutiveTimeouts: 0,
       consecutiveInvalid: 0,
       disabledReason: null,
@@ -673,15 +683,15 @@ export function createBotControllerProvider(options: BotProviderOptions = {}): B
       const sentAt = clock();
       const deadlineAt = sentAt + deadlineMs;
       const boundGeneration = state.generation;
-      state.pending = {
-        sourceFrame: request.sourceFrame,
-        targetFrame: request.targetFrame,
-        sentAt,
-        deadlineAt,
-        accepted: null,
-        rejectedReason: null,
-        late: false,
-      };
+      const slot = state.pendingSlot;
+      slot.sourceFrame = request.sourceFrame;
+      slot.targetFrame = request.targetFrame;
+      slot.sentAt = sentAt;
+      slot.deadlineAt = deadlineAt;
+      slot.accepted = null;
+      slot.rejectedReason = null;
+      slot.late = false;
+      state.pending = slot;
       state.stats.dispatched += 1;
 
       try {
@@ -745,16 +755,19 @@ export function createBotControllerProvider(options: BotProviderOptions = {}): B
       }
 
       const generation = state.generation;
+      const pendingTargetFrame = pending.targetFrame;
+      const pendingAccepted = pending.accepted;
+      const pendingRejectedReason = pending.rejectedReason;
       state.pending = null;
       notifyWaiters(state);
 
-      if (pending.targetFrame < targetFrame) {
+      if (pendingTargetFrame < targetFrame) {
         // Collection advanced past the outstanding decision. Never apply its
         // response to another tick, or leave the seat blocked on that request.
-        if (!recorder.has(seat, pending.targetFrame)) {
+        if (!recorder.has(seat, pendingTargetFrame)) {
           recorder.record({
             seat,
-            frame: pending.targetFrame,
+            frame: pendingTargetFrame,
             generation,
             pad: NEUTRAL_PAD,
             source: 'neutral-missing',
@@ -762,13 +775,13 @@ export function createBotControllerProvider(options: BotProviderOptions = {}): B
         }
         // A skipped, unanswered step still counts against the bot, so a stuck
         // bot cannot dodge the limits just because the host advanced past it.
-        if (pending.accepted === null) {
-          if (pending.rejectedReason !== null) {
+        if (pendingAccepted === null) {
+          if (pendingRejectedReason !== null) {
             state.consecutiveInvalid += 1;
           } else {
             state.stats.timeouts += 1;
             state.consecutiveTimeouts += 1;
-            recordTimedOutFrame(state, pending.targetFrame);
+            recordTimedOutFrame(state, pendingTargetFrame);
           }
         }
         const decision = commit(NEUTRAL_PAD, 'neutral-missing', generation);
@@ -780,14 +793,14 @@ export function createBotControllerProvider(options: BotProviderOptions = {}): B
         return decision;
       }
 
-      if (pending.accepted !== null) {
+      if (pendingAccepted !== null) {
         state.consecutiveTimeouts = 0;
         state.consecutiveInvalid = 0;
         state.stats.accepted += 1;
-        return commit(pending.accepted, 'bot', generation);
+        return commit(pendingAccepted, 'bot', generation);
       }
 
-      if (pending.rejectedReason !== null) {
+      if (pendingRejectedReason !== null) {
         state.consecutiveInvalid += 1;
         if (state.consecutiveInvalid >= state.maxConsecutiveInvalid) {
           void transitionUnavailable(state, 'disabled', 'invalid-reply-limit');
