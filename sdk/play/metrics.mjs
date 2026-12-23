@@ -187,18 +187,27 @@ export function sanitize(input) {
   return sample;
 }
 export function distribution(values) {
-  const a = values.slice().sort((x, y) => x - y);
-  const len = a.length;
+  /** @type {number} */
+  const len = values.length;
+  if (len === 0) return { steps: 0, p50: 0, p95: 0, p99: 0, worst: 0, overBudget: 0 };
+  if (len === 1) {
+    const v = Number(values[0]);
+    return { steps: 1, p50: v, p95: v, p99: v, worst: v, overBudget: v > FRAME_BUDGET_MS ? 1 : 0 };
+  }
+  const a = new Float64Array(len);
   let overBudget = 0;
   for (let i = 0; i < len; i++) {
-    if (a[i] > FRAME_BUDGET_MS) overBudget++;
+    const v = values[i];
+    a[i] = v;
+    if (v > FRAME_BUDGET_MS) overBudget++;
   }
+  a.sort();
   return {
     steps: len,
-    p50: a[Math.ceil(len * 0.5) - 1] ?? 0,
-    p95: a[Math.ceil(len * 0.95) - 1] ?? 0,
-    p99: a[Math.ceil(len * 0.99) - 1] ?? 0,
-    worst: a[len - 1] ?? 0,
+    p50: a[Math.ceil(len * 0.5) - 1],
+    p95: a[Math.ceil(len * 0.95) - 1],
+    p99: a[Math.ceil(len * 0.99) - 1],
+    worst: a[len - 1],
     overBudget,
   };
 }

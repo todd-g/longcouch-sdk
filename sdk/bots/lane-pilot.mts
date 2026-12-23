@@ -19,11 +19,6 @@ export const LANE_PILOT_BUTTONS = Object.freeze({
   DRIFT: 1 << 11, // N64 R button.
 });
 
-function readFiniteNumber(fields: BotObservation['fields'], key: string, fallback = 0): number {
-  const value = fields[key];
-  return typeof value === 'number' && Number.isFinite(value) ? value : fallback;
-}
-
 function clampInt(value: number, min: number, max: number): number {
   const rounded = Math.round(value);
   if (rounded < min) return min;
@@ -47,11 +42,16 @@ export function decideLanePilotPad(observation: BotObservation, controls: Contro
   }
 
   const fields = observation.fields;
-  const lateralOffset = readFiniteNumber(fields, 'lateralOffset', 0);
-  const headingError = readFiniteNumber(fields, 'headingError', 0);
-  const upcomingCurve = readFiniteNumber(fields, 'upcomingCurve', 0);
-  const speedRatio = readFiniteNumber(fields, 'speedRatio', 0);
-  const obstacleSide = readFiniteNumber(fields, 'obstacleSide', 0);
+  const rawLat = fields.lateralOffset;
+  const lateralOffset = typeof rawLat === 'number' && Number.isFinite(rawLat) ? rawLat : 0;
+  const rawHead = fields.headingError;
+  const headingError = typeof rawHead === 'number' && Number.isFinite(rawHead) ? rawHead : 0;
+  const rawCurve = fields.upcomingCurve;
+  const upcomingCurve = typeof rawCurve === 'number' && Number.isFinite(rawCurve) ? rawCurve : 0;
+  const rawSpeed = fields.speedRatio;
+  const speedRatio = typeof rawSpeed === 'number' && Number.isFinite(rawSpeed) ? rawSpeed : 0;
+  const rawObs = fields.obstacleSide;
+  const obstacleSide = typeof rawObs === 'number' && Number.isFinite(rawObs) ? rawObs : 0;
   const offTrack = fields.offTrack === true;
 
   // Target lateral position shifts slightly away from an obstacle ahead.
@@ -92,6 +92,22 @@ export function createLanePilotHandler(send: (message: BotToHostMessage) => void
   return (msg: HostToBotMessage) => {
     if (typeof msg !== 'object' || msg === null || msg.version !== PROTOCOL_VERSION) return;
 
+    if (msg.kind === 'bot.step') {
+      if (msg.seat !== assignedSeat || msg.generation !== assignedGeneration) return;
+      if (!msg.observation || !msg.controls || typeof msg.targetFrame !== 'number') return;
+      const pad = decideLanePilotPad(msg.observation, msg.controls);
+      const reply: BotStepReply = {
+        version: PROTOCOL_VERSION,
+        kind: 'bot.input',
+        seat: msg.seat,
+        generation: msg.generation,
+        targetFrame: msg.targetFrame,
+        pad,
+      };
+      send(reply);
+      return;
+    }
+
     if (msg.kind === 'bot.init') {
       assignedSeat = msg.seat ?? null;
       assignedGeneration = msg.generation ?? 0;
@@ -114,22 +130,6 @@ export function createLanePilotHandler(send: (message: BotToHostMessage) => void
         assignedSeat = null;
         stop();
       }
-      return;
-    }
-
-    if (msg.kind === 'bot.step') {
-      if (msg.seat !== assignedSeat || msg.generation !== assignedGeneration) return;
-      if (!msg.observation || !msg.controls || typeof msg.targetFrame !== 'number') return;
-      const pad = decideLanePilotPad(msg.observation, msg.controls);
-      const reply: BotStepReply = {
-        version: PROTOCOL_VERSION,
-        kind: 'bot.input',
-        seat: msg.seat,
-        generation: msg.generation,
-        targetFrame: msg.targetFrame,
-        pad,
-      };
-      send(reply);
     }
   };
 }

@@ -80,38 +80,74 @@ export function gridStats(peers, now, frame, adaptive = true) {
     mismatches: 0,
     fullMismatch: 0,
   };
+  /** @type {any} */
+  const out = result;
   for (const p of peers) {
-    const k = 'p' + p.number;
-    result[k + 'Live'] = Number(p.live);
+    const n = p.number;
+    const liveNum = p.live ? 1 : 0;
+    if (n === 2) out.p2Live = liveNum;
+    else if (n === 3) out.p3Live = liveNum;
+    else if (n === 4) out.p4Live = liveNum;
+    else out['p' + n + 'Live'] = liveNum;
     if (!p.connected) continue;
     result.connectedSeats++;
     result.sendKiB += p.channel.queued;
     const backlog = frame - p.reader;
     if (backlog > result.backlog) result.backlog = backlog;
     const budget = peerLeadBudget(p, adaptive);
-    result.leadBudget = Math.max(result.leadBudget ?? 0, budget);
+    out.leadBudget = Math.max(out.leadBudget ?? 0, budget);
     const c = p.compare.counts;
     result.compared += c.compared;
     result.fullChecks += c.fullChecks;
     result.mismatches += c.mismatches;
     result.fullMismatch += c.fullMismatch;
     if (c.firstMismatch !== undefined) {
-      result.firstMismatch = Math.min(result.firstMismatch ?? Infinity, c.firstMismatch);
+      out.firstMismatch = Math.min(out.firstMismatch ?? Infinity, c.firstMismatch);
     }
-    if (p.rttMs !== undefined) result.rttMs = Math.max(result.rttMs ?? 0, p.rttMs);
-    if (p.lead !== undefined) result.lead = Math.max(result.lead ?? 0, p.lead);
+    if (p.rttMs !== undefined) out.rttMs = Math.max(out.rttMs ?? 0, p.rttMs);
+    if (p.lead !== undefined) out.lead = Math.max(out.lead ?? 0, p.lead);
     if (p.live) {
       const inputAgeMs = now - p.lastPad;
-      result.inputAgeMs = Math.max(result.inputAgeMs ?? 0, inputAgeMs);
+      out.inputAgeMs = Math.max(out.inputAgeMs ?? 0, inputAgeMs);
     }
-    result[k + 'Ticks'] = p.activeTicks;
-    result[k + 'Stale'] = p.stale;
-    result[k + 'RttMs'] = p.rttMs;
-    result[k + 'Lead'] = p.lead;
-    result[k + 'Budget'] = budget;
-    result[k + 'Checks'] = c.compared;
-    result[k + 'Ram'] = c.fullChecks;
-    result[k + 'FirstMismatch'] = c.firstMismatch;
+    if (n === 2) {
+      out.p2Ticks = p.activeTicks;
+      out.p2Stale = p.stale;
+      out.p2RttMs = p.rttMs;
+      out.p2Lead = p.lead;
+      out.p2Budget = budget;
+      out.p2Checks = c.compared;
+      out.p2Ram = c.fullChecks;
+      out.p2FirstMismatch = c.firstMismatch;
+    } else if (n === 3) {
+      out.p3Ticks = p.activeTicks;
+      out.p3Stale = p.stale;
+      out.p3RttMs = p.rttMs;
+      out.p3Lead = p.lead;
+      out.p3Budget = budget;
+      out.p3Checks = c.compared;
+      out.p3Ram = c.fullChecks;
+      out.p3FirstMismatch = c.firstMismatch;
+    } else if (n === 4) {
+      out.p4Ticks = p.activeTicks;
+      out.p4Stale = p.stale;
+      out.p4RttMs = p.rttMs;
+      out.p4Lead = p.lead;
+      out.p4Budget = budget;
+      out.p4Checks = c.compared;
+      out.p4Ram = c.fullChecks;
+      out.p4FirstMismatch = c.firstMismatch;
+    } else {
+      const k = 'p' + n;
+      out[k + 'Ticks'] = p.activeTicks;
+      out[k + 'Stale'] = p.stale;
+      out[k + 'RttMs'] = p.rttMs;
+      out[k + 'Lead'] = p.lead;
+      out[k + 'Budget'] = budget;
+      out[k + 'Checks'] = c.compared;
+      out[k + 'Ram'] = c.fullChecks;
+      out[k + 'FirstMismatch'] = c.firstMismatch;
+    }
   }
   return result;
 }

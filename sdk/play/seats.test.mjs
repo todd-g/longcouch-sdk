@@ -255,3 +255,48 @@ test('comparisons ring64 + spillover matches accurately across 0, 8, 24, and 100
     assert.equal(cmp.counts.firstMismatch, 150, `lead=${lead}`);
   }
 });
+
+test('distribution Float64Array sort preserves input and handles single-element & boundary values', async () => {
+  const { distribution } = await import('./metrics.mjs');
+  assert.deepEqual(distribution([10]), { steps: 1, p50: 10, p95: 10, p99: 10, worst: 10, overBudget: 0 });
+  assert.deepEqual(distribution([20]), { steps: 1, p50: 20, p95: 20, p99: 20, worst: 20, overBudget: 1 });
+  const raw = [40, 5, 16.666666666666668, 16.66666666666667, 5, 12];
+  const snapshot = raw.slice();
+  const d = distribution(raw);
+  assert.deepEqual(raw, snapshot, 'distribution must not mutate caller array');
+  assert.equal(d.steps, 6);
+  assert.equal(d.p50, 12);
+  assert.equal(d.worst, 40);
+  assert.equal(d.overBudget, 2);
+});
+
+test('gridStats static seat keys match seats 2-4 and dynamic fallback for other seat numbers', () => {
+  const peers = [2, 3, 4, 5].map((n) => {
+    const s = seatState(n);
+    s.connected = n !== 3;
+    s.live = n === 2 || n === 5;
+    s.lastPad = 900;
+    s.reader = 100 - n;
+    s.rttMs = n * 10;
+    s.lead = n;
+    s.activeTicks = n * 100;
+    s.stale = n;
+    s.channel = { queued: n };
+    s.compare.record(0, n * 10, 'a', false);
+    s.compare.record(1, n * 10, n === 4 ? 'b' : 'a', false);
+    return s;
+  });
+  const g = gridStats(peers, 1000, 110, true);
+  assert.equal(g.connectedSeats, 4); // host + seats 2, 4, 5
+  assert.equal(g.p2Live, 1);
+  assert.equal(g.p3Live, 0);
+  assert.equal(g.p3Ticks, undefined);
+  assert.equal(g.p4Live, 0);
+  assert.equal(g.p4Ticks, 400);
+  assert.equal(g.p4FirstMismatch, 40);
+  assert.equal(g.p5Live, 1);
+  assert.equal(g.p5Ticks, 500);
+  assert.equal(g.firstMismatch, 40);
+  assert.equal(g.rttMs, 50);
+  assert.equal(g.sendKiB, 2 + 4 + 5);
+});

@@ -116,6 +116,8 @@ export interface InternalBotInputRecorder extends BotInputRecorder {
     pad: Readonly<PadInput>,
     source: InputSource,
   ): Readonly<PadInput>;
+  hasTrusted(seat: Slot, frame: number): boolean;
+  padForTrusted(seat: Slot, frame: number): RecordedInput | null;
 }
 
 export function createInternalInputRecorder(): InternalBotInputRecorder {
@@ -180,6 +182,18 @@ export function createInternalInputRecorder(): InternalBotInputRecorder {
   return {
     recordTrusted(seat, frame, generation, pad, source) {
       return appendTrusted(seat, frame, generation, pad, source);
+    },
+
+    hasTrusted(seat, frame) {
+      const track = tracks[seat]!;
+      return track !== null && frame >= track.firstFrame && frame <= track.lastFrame;
+    },
+
+    padForTrusted(seat, frame) {
+      const track = tracks[seat]!;
+      return track !== null && frame >= track.firstFrame && frame <= track.lastFrame
+        ? lookupTrack(track, frame)
+        : null;
     },
 
     record(entry: RecordedInput): RecordedInput {

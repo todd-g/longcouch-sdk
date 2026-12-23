@@ -294,3 +294,39 @@ test('detached endpoint stragglers are skipped before envelope parsing', async (
   assert.equal(provider.seatInfo(0).stats.staleGenerations, 1);
   await provider.close();
 });
+
+test('collectFrame handles mixed replayed/live seats and preserves invalid-frame behavior', async () => {
+  const provider = createBotControllerProvider({ clock: () => 0 });
+  // No assigned seats: omitted targetSeats returns empty frame without throwing.
+  const empty = provider.collectFrame(-1);
+  assert.deepEqual(empty.decisions, []);
+
+  const pad = { buttons: 1, lx: 12, ly: 0, cx: 0, cy: 0 };
+  const h0 = createMemoryEndpoint((msg, ctx) => {
+    if (msg.kind === 'bot.step') {
+      ctx.reply({ version: PROTOCOL_VERSION, kind: 'bot.input', seat: 0, generation: msg.generation, targetFrame: msg.targetFrame, pad });
+    }
+  });
+  const h1 = createMemoryEndpoint((msg, ctx) => {
+    if (msg.kind === 'bot.step') {
+      ctx.reply({ version: PROTOCOL_VERSION, kind: 'bot.input', seat: 1, generation: msg.generation, targetFrame: msg.targetFrame, pad });
+    }
+  });
+  provider.assignSeat(0, { endpoint: h0.endpoint, observationSchema: LANE_PILOT_SCHEMA });
+  provider.assignSeat(1, { endpoint: h1.endpoint, observationSchema: LANE_PILOT_SCHEMA });
+  assert.throws(() => provider.collectFrame(-1), /Invalid targetFrame/);
+
+  const obs = { schema: LANE_PILOT_SCHEMA, view: 'player' as const, fields: { lateralOffset: 0 } };
+  provider.dispatch(0, { sourceFrame: 0, targetFrame: 0, observation: obs });
+  provider.dispatch(1, { sourceFrame: 0, targetFrame: 0, observation: obs });
+  // Collect seat 0 individually, then collectFrame across all seats: seat 0 replays, seat 1 commits live.
+  const d0 = provider.collect(0, 0);
+  assert.equal(d0.replayed, false);
+  const frame0 = provider.collectFrame(0);
+  assert.equal(frame0.decisions.length, 2);
+  assert.equal(frame0.decisions[0]!.replayed, true);
+  assert.equal(frame0.decisions[1]!.replayed, false);
+  assert.deepEqual(frame0.pads[0], pad);
+  assert.deepEqual(frame0.pads[1], pad);
+  await provider.close();
+});

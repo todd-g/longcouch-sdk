@@ -337,6 +337,105 @@ export function createBotControllerProvider(options: BotProviderOptions = {}): B
     return Object.freeze({ ...recorded, replayed: false });
   }
 
+  function collectSeatUnrecorded(seat: Slot, state: MutableSeatState, targetFrame: number): FrameDecision {
+    if (state.status === 'unassigned') {
+      return commitDecision(seat, targetFrame, NEUTRAL_PAD, 'neutral-unassigned', state.generation);
+    }
+    if (state.status === 'disabled') {
+      return commitDecision(seat, targetFrame, NEUTRAL_PAD, 'neutral-disabled', state.generation);
+    }
+    if (state.status === 'crashed') {
+      return commitDecision(seat, targetFrame, NEUTRAL_PAD, 'neutral-crashed', state.generation);
+    }
+
+    const pending = state.pending;
+    if (!pending || pending.targetFrame > targetFrame) {
+      return commitDecision(seat, targetFrame, NEUTRAL_PAD, 'neutral-missing', state.generation);
+    }
+
+    const generation = state.generation;
+    const pendingTargetFrame = pending.targetFrame;
+    const pendingAccepted = pending.accepted;
+    const pendingRejectedReason = pending.rejectedReason;
+    state.pending = null;
+    notifyWaiters(state);
+
+    if (pendingTargetFrame < targetFrame) {
+      // Collection advanced past the outstanding decision. Never apply its
+      // response to another tick, or leave the seat blocked on that request.
+      if (
+        internalRecorder !== null
+          ? !internalRecorder.hasTrusted(seat, pendingTargetFrame)
+          : !recorder.has(seat, pendingTargetFrame)
+      ) {
+        if (internalRecorder !== null) {
+          internalRecorder.recordTrusted(seat, pendingTargetFrame, generation, NEUTRAL_PAD, 'neutral-missing');
+        } else {
+          recorder.record({
+            seat,
+            frame: pendingTargetFrame,
+            generation,
+            pad: NEUTRAL_PAD,
+            source: 'neutral-missing',
+          });
+        }
+      }
+      // A skipped, unanswered step still counts against the bot, so a stuck
+      // bot cannot dodge the limits just because the host advanced past it.
+      if (pendingAccepted === null) {
+        if (pendingRejectedReason !== null) {
+          state.consecutiveInvalid += 1;
+        } else {
+          state.stats.timeouts += 1;
+          state.consecutiveTimeouts += 1;
+          recordTimedOutFrame(state, pendingTargetFrame);
+        }
+      }
+      const decision = commitDecision(seat, targetFrame, NEUTRAL_PAD, 'neutral-missing', generation);
+      if (state.consecutiveInvalid >= state.maxConsecutiveInvalid) {
+        void transitionUnavailable(state, 'disabled', 'invalid-reply-limit');
+      } else if (state.consecutiveTimeouts >= state.maxConsecutiveTimeouts) {
+        void transitionUnavailable(state, 'disabled', 'timeout-limit');
+      }
+      return decision;
+    }
+
+    if (pendingAccepted !== null) {
+      state.consecutiveTimeouts = 0;
+      state.consecutiveInvalid = 0;
+      state.stats.accepted += 1;
+      return commitDecision(seat, targetFrame, pendingAccepted, 'bot', generation);
+    }
+
+    if (pendingRejectedReason !== null) {
+      state.consecutiveInvalid += 1;
+      if (state.consecutiveInvalid >= state.maxConsecutiveInvalid) {
+        void transitionUnavailable(state, 'disabled', 'invalid-reply-limit');
+      }
+      return commitDecision(seat, targetFrame, NEUTRAL_PAD, 'neutral-invalid', generation);
+    }
+
+    state.stats.timeouts += 1;
+    state.consecutiveTimeouts += 1;
+    recordTimedOutFrame(state, targetFrame);
+    if (state.consecutiveTimeouts >= state.maxConsecutiveTimeouts) {
+      void transitionUnavailable(state, 'disabled', 'timeout-limit');
+    }
+    return commitDecision(seat, targetFrame, NEUTRAL_PAD, 'neutral-timeout', generation);
+  }
+
+  function collectSeat(seat: Slot, state: MutableSeatState, targetFrame: number): FrameDecision {
+    // During rollback or replay, reuse the exact recorded pad without touching the bot.
+    const existing =
+      internalRecorder !== null
+        ? internalRecorder.padForTrusted(seat, targetFrame)
+        : recorder.padFor(seat, targetFrame);
+    if (existing !== null) {
+      return Object.freeze({ ...existing, replayed: true });
+    }
+    return collectSeatUnrecorded(seat, state, targetFrame);
+  }
+
   function trackCleanup(result: void | Promise<void>): Promise<void> {
     if (!result) return Promise.resolve();
     const p = Promise.resolve(result).catch(() => undefined);
@@ -572,26 +671,21 @@ export function createBotControllerProvider(options: BotProviderOptions = {}): B
       const unsubs: (() => void)[] = [];
       // Bot callbacks never throw back into the endpoint: a fault while handling
       // one seat's message ends that seat, not the delivery loop or the host.
-      const guarded =
-        <A extends unknown[]>(fn: (...args: A) => void) =>
-        (...args: A) => {
-          try {
-            fn(...args);
-          } catch {
-            try {
-              handleBotCrash(state, boundGeneration, boundEndpoint, 'host-handler-error');
-            } catch {
-              // Nothing more to do for this seat.
-            }
-          }
-        };
+      // Direct zero-rest-arg handlers avoid allocating a rest array on every message.
+      const crashOnHostError = () => {
+        try {
+          handleBotCrash(state, boundGeneration, boundEndpoint, 'host-handler-error');
+        } catch {
+          // Nothing more to do for this seat.
+        }
+      };
       // Unsubscribers live on the seat as they are added, so a throwing
       // subscribe still leaves cleanup able to undo the earlier ones.
       state.unsubscribers = unsubs;
       try {
         unsubs.push(
-          boundEndpoint.onMessage(
-            guarded<Parameters<BotMessageListener>>((message) => {
+          boundEndpoint.onMessage((message) => {
+            try {
               // Skip parsing messages from detached, closed, or superseded endpoints.
               if (
                 closed ||
@@ -609,28 +703,36 @@ export function createBotControllerProvider(options: BotProviderOptions = {}): B
                 parsed = { ok: false, reason: 'message could not be read' };
               }
               handleBotMessage(state, boundGeneration, boundEndpoint, parsed);
-            }),
-          ),
+            } catch {
+              crashOnHostError();
+            }
+          }),
         );
         if (boundEndpoint.onError) {
           unsubs.push(
-            boundEndpoint.onError(
-              guarded(() => handleBotCrash(state, boundGeneration, boundEndpoint, 'endpoint-error')),
-            ),
+            boundEndpoint.onError(() => {
+              try {
+                handleBotCrash(state, boundGeneration, boundEndpoint, 'endpoint-error');
+              } catch {
+                crashOnHostError();
+              }
+            }),
           );
         }
         if (boundEndpoint.onClose) {
           unsubs.push(
-            boundEndpoint.onClose(
-              guarded((code?: number) =>
+            boundEndpoint.onClose((code?: number) => {
+              try {
                 handleBotCrash(
                   state,
                   boundGeneration,
                   boundEndpoint,
                   code === undefined ? 'endpoint-closed' : `exit-${code}`,
-                ),
-              ),
-            ),
+                );
+              } catch {
+                crashOnHostError();
+              }
+            }),
           );
         }
       } catch {
@@ -685,7 +787,11 @@ export function createBotControllerProvider(options: BotProviderOptions = {}): B
         return { ok: false, seat, reason: 'invalid-deadline' };
       }
 
-      if (recorder.has(seat, request.targetFrame)) {
+      if (
+        internalRecorder !== null
+          ? internalRecorder.hasTrusted(seat, request.targetFrame)
+          : recorder.has(seat, request.targetFrame)
+      ) {
         return { ok: false, seat, reason: 'already-recorded' };
       }
 
@@ -756,100 +862,42 @@ export function createBotControllerProvider(options: BotProviderOptions = {}): B
     collect(seat: Slot, targetFrame: number): FrameDecision {
       const state = requireSeat(seat);
       if (!isFrameIndex(targetFrame)) throw new RangeError(`Invalid targetFrame: ${String(targetFrame)}`);
-
-      // During rollback or replay, reuse the exact recorded pad without touching the bot.
-      const existing = recorder.padFor(seat, targetFrame);
-      if (existing) {
-        return Object.freeze({ ...existing, replayed: true });
-      }
-
-      if (state.status === 'unassigned') return commitDecision(seat, targetFrame, NEUTRAL_PAD, 'neutral-unassigned', state.generation);
-      if (state.status === 'disabled') return commitDecision(seat, targetFrame, NEUTRAL_PAD, 'neutral-disabled', state.generation);
-      if (state.status === 'crashed') return commitDecision(seat, targetFrame, NEUTRAL_PAD, 'neutral-crashed', state.generation);
-
-      const pending = state.pending;
-      if (!pending || pending.targetFrame > targetFrame) {
-        return commitDecision(seat, targetFrame, NEUTRAL_PAD, 'neutral-missing', state.generation);
-      }
-
-      const generation = state.generation;
-      const pendingTargetFrame = pending.targetFrame;
-      const pendingAccepted = pending.accepted;
-      const pendingRejectedReason = pending.rejectedReason;
-      state.pending = null;
-      notifyWaiters(state);
-
-      if (pendingTargetFrame < targetFrame) {
-        // Collection advanced past the outstanding decision. Never apply its
-        // response to another tick, or leave the seat blocked on that request.
-        if (!recorder.has(seat, pendingTargetFrame)) {
-          recorder.record({
-            seat,
-            frame: pendingTargetFrame,
-            generation,
-            pad: NEUTRAL_PAD,
-            source: 'neutral-missing',
-          });
-        }
-        // A skipped, unanswered step still counts against the bot, so a stuck
-        // bot cannot dodge the limits just because the host advanced past it.
-        if (pendingAccepted === null) {
-          if (pendingRejectedReason !== null) {
-            state.consecutiveInvalid += 1;
-          } else {
-            state.stats.timeouts += 1;
-            state.consecutiveTimeouts += 1;
-            recordTimedOutFrame(state, pendingTargetFrame);
-          }
-        }
-        const decision = commitDecision(seat, targetFrame, NEUTRAL_PAD, 'neutral-missing', generation);
-        if (state.consecutiveInvalid >= state.maxConsecutiveInvalid) {
-          void transitionUnavailable(state, 'disabled', 'invalid-reply-limit');
-        } else if (state.consecutiveTimeouts >= state.maxConsecutiveTimeouts) {
-          void transitionUnavailable(state, 'disabled', 'timeout-limit');
-        }
-        return decision;
-      }
-
-      if (pendingAccepted !== null) {
-        state.consecutiveTimeouts = 0;
-        state.consecutiveInvalid = 0;
-        state.stats.accepted += 1;
-        return commitDecision(seat, targetFrame, pendingAccepted, 'bot', generation);
-      }
-
-      if (pendingRejectedReason !== null) {
-        state.consecutiveInvalid += 1;
-        if (state.consecutiveInvalid >= state.maxConsecutiveInvalid) {
-          void transitionUnavailable(state, 'disabled', 'invalid-reply-limit');
-        }
-        return commitDecision(seat, targetFrame, NEUTRAL_PAD, 'neutral-invalid', generation);
-      }
-
-      state.stats.timeouts += 1;
-      state.consecutiveTimeouts += 1;
-      recordTimedOutFrame(state, targetFrame);
-      if (state.consecutiveTimeouts >= state.maxConsecutiveTimeouts) {
-        void transitionUnavailable(state, 'disabled', 'timeout-limit');
-      }
-      return commitDecision(seat, targetFrame, NEUTRAL_PAD, 'neutral-timeout', generation);
+      return collectSeat(seat, state, targetFrame);
     },
 
     collectFrame(targetFrame: number, targetSeats?: readonly Slot[]): CollectedFrame {
       const pads: Partial<Record<Slot, Readonly<PadInput>>> = {};
       const decisions: FrameDecision[] = [];
       if (targetSeats) {
+        if (targetSeats.length > 0 && !isFrameIndex(targetFrame)) {
+          throw new RangeError(`Invalid targetFrame: ${String(targetFrame)}`);
+        }
         for (let i = 0; i < targetSeats.length; i++) {
           const seat = targetSeats[i]!;
-          const decision = this.collect(seat, targetFrame);
+          const state = requireSeat(seat);
+          const decision = collectSeat(seat, state, targetFrame);
           pads[seat] = decision.pad;
           decisions.push(decision);
         }
       } else {
-        for (let i = 0; i < ALL_SEATS.length; i++) {
-          const seat = ALL_SEATS[i]!;
-          if (seats[seat].status === 'unassigned' && !recorder.has(seat, targetFrame)) continue;
-          const decision = this.collect(seat, targetFrame);
+        const validFrame = isFrameIndex(targetFrame);
+        for (let i = 0; i < 4; i++) {
+          const seat = i as Slot;
+          const state = seats[seat];
+          const existing = validFrame
+            ? internalRecorder !== null
+              ? internalRecorder.padForTrusted(seat, targetFrame)
+              : recorder.padFor(seat, targetFrame)
+            : null;
+          if (existing !== null) {
+            const decision = Object.freeze({ ...existing, replayed: true });
+            pads[seat] = decision.pad;
+            decisions.push(decision);
+            continue;
+          }
+          if (state.status === 'unassigned') continue;
+          if (!validFrame) throw new RangeError(`Invalid targetFrame: ${String(targetFrame)}`);
+          const decision = collectSeatUnrecorded(seat, state, targetFrame);
           pads[seat] = decision.pad;
           decisions.push(decision);
         }
