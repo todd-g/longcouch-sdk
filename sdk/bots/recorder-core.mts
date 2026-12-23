@@ -162,8 +162,8 @@ export function createInternalInputRecorder(): InternalBotInputRecorder {
             seat,
             frame: existingTrack.lastFrame + 1,
             generation: prior.generation,
-            source: 'neutral-missing',
             pad: NEUTRAL_PAD,
+            source: 'neutral-missing',
           }),
         );
       }
@@ -245,8 +245,8 @@ export function createInternalInputRecorder(): InternalBotInputRecorder {
                 seat,
                 frame: existingTrack.lastFrame + 1,
                 generation: prior.generation,
-                source: 'neutral-missing',
                 pad: NEUTRAL_PAD,
+                source: 'neutral-missing',
               },
               NEUTRAL_PAD,
             ),

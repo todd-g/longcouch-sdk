@@ -8,6 +8,7 @@ import {
   NEUTRAL_PAD,
   PROTOCOL_VERSION,
   createBotControllerProvider,
+  createInputRecorder,
   createMemoryEndpoint,
   createNodeWorkerEndpoint,
   createReplayController,
@@ -20,10 +21,13 @@ import {
   validateControlLimits,
   validatePadInput,
   type BotEndpoint,
+  type BotInputTape,
   type BotMessageListener,
   type BotObservation,
   type HostToBotMessage,
+  type InputSource,
   type PadInput,
+  type Slot,
   type WebWorkerLike,
 } from './index.mts';
 
@@ -928,4 +932,160 @@ test('parseTape rejects extra pad keys, __proto__, non-neutral fallbacks, and ou
     parseTape(wrap({ ...baseEntry, source: 'neutral-timeout', pad: { buttons: 1, lx: 0, ly: 0, cx: 0, cy: 0 } })),
   );
   assert.throws(() => parseTape(wrap({ ...baseEntry, pad: { buttons: 0, lx: 99999, ly: 0, cx: 0, cy: 0 } })));
+});
+
+test('serializeTape(parseTape(...)) canonicalizes reordered pad keys and normalizes -0', () => {
+  const reordered = JSON.stringify({
+    version: PROTOCOL_VERSION,
+    tracks: [
+      {
+        seat: 0,
+        firstFrame: 0,
+        lastFrame: 1,
+        changes: [
+          { seat: 0, frame: 0, generation: 1, source: 'bot', pad: { cy: 0, cx: -5, ly: 10, lx: 20, buttons: 3 } },
+          { seat: 0, frame: 1, generation: 1, source: 'bot', pad: { lx: 1, buttons: 0, cy: 0, cx: 0, ly: 0 } },
+        ],
+      },
+    ],
+  }).replace('"cy":0,"cx":-5', '"cy":-0,"cx":-5');
+
+  const parsed = parseTape(reordered);
+  assert.deepEqual(Object.keys(parsed.tracks[0]!.changes[0]!.pad), ['buttons', 'lx', 'ly', 'cx', 'cy']);
+  assert.ok(Object.is(parsed.tracks[0]!.changes[0]!.pad.cy, 0));
+  assert.equal(
+    serializeTape(parsed),
+    '{"version":1,"tracks":[{"seat":0,"firstFrame":0,"lastFrame":1,"changes":[{"seat":0,"frame":0,"generation":1,"pad":{"buttons":3,"lx":20,"ly":10,"cx":-5,"cy":0},"source":"bot"},{"seat":0,"frame":1,"generation":1,"pad":{"buttons":0,"lx":1,"ly":0,"cx":0,"cy":0},"source":"bot"}]}]}',
+  );
+});
+
+test('4-seat mixed sparse/dense recorder, partial export immutability, trusted vs public parity, and replay seeks match per-frame oracle', async () => {
+  // Independent per-frame ground-truth map
+  const truth: Map<number, { seat: Slot; frame: number; generation: number; pad: PadInput; source: string }>[] = [
+    new Map(),
+    new Map(),
+    new Map(),
+    new Map(),
+  ];
+  const lastRecorded: (number | null)[] = [null, null, null, null];
+  const rec = createInputRecorder();
+  const recordBoth = (entry: { seat: Slot; frame: number; generation: number; pad: PadInput; source: InputSource }) => {
+    rec.record(entry);
+    const map = truth[entry.seat]!;
+    const prevLast = lastRecorded[entry.seat];
+    if (prevLast !== null && entry.frame > prevLast + 1) {
+      const prev = map.get(prevLast)!;
+      for (let gf = prevLast + 1; gf < entry.frame; gf++) {
+        map.set(gf, { seat: entry.seat, frame: gf, generation: prev.generation, pad: { ...NEUTRAL_PAD }, source: 'neutral-missing' });
+      }
+    }
+    lastRecorded[entry.seat] = entry.frame;
+    map.set(entry.frame, { ...entry, pad: { ...entry.pad } });
+  };
+
+  let partialTape: BotInputTape | null = null;
+  let partialJson = '';
+  for (let f = 0; f <= 300; f++) {
+    // Seat 0: dense with generation bump at 120
+    recordBoth({
+      seat: 0,
+      frame: f,
+      generation: f >= 120 ? 2 : 1,
+      pad: f % 3 === 0 ? { buttons: 1, lx: 10, ly: 0, cx: 0, cy: 0 } : { buttons: f & 7, lx: ((f * 7) % 121) - 60, ly: 0, cx: 0, cy: 0 },
+      source: 'bot',
+    });
+    // Seat 1: sparse with gaps
+    if ((f >= 10 && f <= 80) || (f >= 160 && f <= 260)) {
+      recordBoth({
+        seat: 1,
+        frame: f,
+        generation: 1,
+        pad: f >= 200 ? { buttons: 2, lx: -20, ly: 0, cx: 0, cy: 0 } : { buttons: 4, lx: 20, ly: 0, cx: 0, cy: 0 },
+        source: 'bot',
+      });
+    }
+    // Seat 2: source transitions + gap
+    if (f < 30 || (f >= 40 && f <= 100) || f >= 220) {
+      const source: InputSource =
+        f >= 15 && f < 25 ? 'neutral-timeout' : f >= 40 && f < 50 ? 'neutral-missing' : f >= 80 && f <= 100 ? 'neutral-disabled' : 'bot';
+      recordBoth({
+        seat: 2,
+        frame: f,
+        generation: f >= 220 ? 2 : 1,
+        pad: source === 'bot' ? { buttons: 1, lx: 30, ly: 0, cx: 0, cy: 0 } : { ...NEUTRAL_PAD },
+        source,
+      });
+    }
+    // Seat 3: single frame at 40, huge gap to 250
+    if (f === 40 || f >= 250) {
+      recordBoth({
+        seat: 3,
+        frame: f,
+        generation: 1,
+        pad: f >= 260 ? { buttons: 8, lx: -40, ly: 40, cx: 0, cy: 0 } : { ...NEUTRAL_PAD },
+        source: f >= 250 && f < 260 ? 'neutral-invalid' : 'bot',
+      });
+    }
+    if (f === 90) {
+      partialTape = rec.exportTape();
+      partialJson = serializeTape(partialTape);
+    }
+  }
+  // Partial export taken at frame 90 must stay immutable after frames 91..300 were appended.
+  assert.equal(serializeTape(partialTape!), partialJson);
+
+  const replay = createReplayController(parseTape(serializeTape(rec.exportTape())));
+  const seeks = [0, 1, 2, 10, 40, 41, 80, 81, 159, 160, 249, 250, 300, 0, 299, 39, 9, 120, 119, 220, 35, 301, -1];
+  for (const f of seeks) {
+    const framePads = replay.padsForFrame(f);
+    for (const s of [0, 1, 2, 3] as const) {
+      const expected = truth[s]!.get(f) ?? null;
+      assert.deepEqual(replay.padFor(s, f), expected, `replay.padFor(${s},${f})`);
+      assert.deepEqual(rec.padFor(s, f), expected, `rec.padFor(${s},${f})`);
+      assert.deepEqual(replay.padAt(s, f), expected ? expected.pad : NEUTRAL_PAD);
+      assert.deepEqual(framePads[s], expected ? expected.pad : undefined);
+    }
+  }
+
+  // Trusted internal recorder vs external public recorder parity (including gap-fill key order & no bot rerun on replay).
+  const runProvider = async (external: boolean) => {
+    let calls = 0;
+    const provider = createBotControllerProvider({
+      clock: () => 0,
+      recorder: external ? createInputRecorder() : undefined,
+    });
+    const ep = createMemoryEndpoint(
+      (msg, ctx) => {
+        if (msg.kind === 'bot.step') {
+          calls++;
+          ctx.reply({
+            version: PROTOCOL_VERSION,
+            kind: 'bot.input',
+            seat: msg.seat,
+            generation: msg.generation,
+            targetFrame: msg.targetFrame,
+            pad: validPad({ buttons: 1, lx: (msg.targetFrame * 3) % 60 }),
+          });
+        }
+      },
+      { clone: false },
+    );
+    provider.assignSeat(0, { endpoint: ep.endpoint, observationSchema: LANE_PILOT_SCHEMA });
+    for (const f of [0, 1, 2, 10, 11]) {
+      provider.dispatch(0, { sourceFrame: f, targetFrame: f, observation: trackObs() });
+      provider.collect(0, f);
+    }
+    const callsAfterLive = calls;
+    // Replay across gap & live frames without invoking bot again.
+    const replayed = [0, 5, 10, 2, 11].map((f) => provider.collect(0, f));
+    assert.equal(calls, callsAfterLive);
+    assert.ok(replayed.every((d) => d.replayed === true));
+    assert.equal(replayed[1]!.source, 'neutral-missing');
+    const json = serializeTape(provider.exportTape());
+    await provider.close();
+    return { json, replayed };
+  };
+  const trusted = await runProvider(false);
+  const pub = await runProvider(true);
+  assert.deepEqual(trusted, pub, 'trusted internal recorder must produce byte-identical serialized tape and replay decisions');
 });
