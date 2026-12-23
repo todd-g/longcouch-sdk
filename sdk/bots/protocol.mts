@@ -440,9 +440,49 @@ function cloneObservationValue(
           st.failReason = `observation array[${i}] must be a data property`;
           return VALIDATE_FAIL;
         }
-        const item = cloneObservationValue(desc.value, depth + 1, st);
-        if (item === VALIDATE_FAIL) return VALIDATE_FAIL;
-        out[i] = item;
+        const v = desc.value;
+        const t = typeof v;
+        if (t === 'number') {
+          if (++st.nodes > st.maxNodes) {
+            st.failReason = `observation exceeds maxNodes (${st.maxNodes})`;
+            return VALIDATE_FAIL;
+          }
+          if (!Number.isFinite(v as number)) {
+            st.failReason = 'observation contains a non-finite number';
+            return VALIDATE_FAIL;
+          }
+          st.upperBoundBytes += 26;
+          out[i] = v === 0 ? 0 : (v as number);
+        } else if (t === 'boolean') {
+          if (++st.nodes > st.maxNodes) {
+            st.failReason = `observation exceeds maxNodes (${st.maxNodes})`;
+            return VALIDATE_FAIL;
+          }
+          st.upperBoundBytes += v ? 4 : 5;
+          out[i] = v as boolean;
+        } else if (t === 'string') {
+          if (++st.nodes > st.maxNodes) {
+            st.failReason = `observation exceeds maxNodes (${st.maxNodes})`;
+            return VALIDATE_FAIL;
+          }
+          if ((v as string).length > st.maxStringLength) {
+            st.failReason = `observation string exceeds maxStringLength (${st.maxStringLength})`;
+            return VALIDATE_FAIL;
+          }
+          st.upperBoundBytes += 2 + (v as string).length * 6;
+          out[i] = v as string;
+        } else if (v === null) {
+          if (++st.nodes > st.maxNodes) {
+            st.failReason = `observation exceeds maxNodes (${st.maxNodes})`;
+            return VALIDATE_FAIL;
+          }
+          st.upperBoundBytes += 4;
+          out[i] = null;
+        } else {
+          const item = cloneObservationValue(v, depth + 1, st);
+          if (item === VALIDATE_FAIL) return VALIDATE_FAIL;
+          out[i] = item;
+        }
       }
       return Object.freeze(out);
     } finally {

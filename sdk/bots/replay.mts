@@ -188,13 +188,12 @@ function validateParsedPad(raw: unknown, controls: ControlLimits): Readonly<PadI
     throw new RangeError('Invalid recorded pad: c-stick axis out of legal range');
   }
   if (buttons === 0 && lx === 0 && ly === 0 && cx === 0 && cy === 0) return NEUTRAL_PAD;
-  return Object.freeze({
-    buttons: buttons === 0 ? 0 : buttons,
-    lx: lx === 0 ? 0 : lx,
-    ly: ly === 0 ? 0 : ly,
-    cx: cx === 0 ? 0 : cx,
-    cy: cy === 0 ? 0 : cy,
-  });
+  if (buttons === 0) rec.buttons = 0;
+  if (lx === 0) rec.lx = 0;
+  if (ly === 0) rec.ly = 0;
+  if (cx === 0) rec.cx = 0;
+  if (cy === 0) rec.cy = 0;
+  return Object.freeze(rec as unknown as PadInput);
 }
 
 export function parseTape(json: string, controls: ControlLimits = TAPE_LIMITS): BotInputTape {
