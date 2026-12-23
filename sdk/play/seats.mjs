@@ -59,10 +59,13 @@ export function readGrid(local, peers, frame, now, practice = true) {
 export function deliverFrames(peer, history, metadata) {
   if (!peer.connected) return;
   for (let i = 0; i < 4 && peer.reader < history.length; i++) {
-    const rows = history.slice(peer.reader, peer.reader + 100);
-    const extra = metadata?.(peer.reader, peer.reader + rows.length);
-    if (!peer.channel.send({ ...extra, type: 'frames', from: peer.reader, head: history.length, rows })) break;
-    peer.reader += rows.length;
+    const from = peer.reader;
+    const rows = history.slice(from, from + 100);
+    const msg = metadata
+      ? { ...metadata(from, from + rows.length), type: 'frames', from, head: history.length, rows }
+      : { type: 'frames', from, head: history.length, rows };
+    if (!peer.channel.send(msg)) break;
+    peer.reader = from + rows.length;
   }
 }
 
@@ -82,30 +85,32 @@ export function gridStats(peers, now, frame, adaptive = true) {
     if (!p.connected) continue;
     result.connectedSeats++;
     result.sendKiB += p.channel.queued;
-    result.backlog = Math.max(result.backlog, frame - p.reader);
+    const backlog = frame - p.reader;
+    if (backlog > result.backlog) result.backlog = backlog;
     const budget = peerLeadBudget(p, adaptive);
     result.leadBudget = Math.max(result.leadBudget ?? 0, budget);
     const c = p.compare.counts;
-    for (const key of ['compared', 'fullChecks', 'mismatches', 'fullMismatch']) result[key] += c[key];
-    if (c.firstMismatch !== undefined)
+    result.compared += c.compared;
+    result.fullChecks += c.fullChecks;
+    result.mismatches += c.mismatches;
+    result.fullMismatch += c.fullMismatch;
+    if (c.firstMismatch !== undefined) {
       result.firstMismatch = Math.min(result.firstMismatch ?? Infinity, c.firstMismatch);
-    for (const [key, value] of [
-      ['rttMs', p.rttMs],
-      ['lead', p.lead],
-      ['inputAgeMs', p.live ? now - p.lastPad : undefined],
-    ]) {
-      if (value !== undefined) result[key] = Math.max(result[key] ?? 0, value);
     }
-    Object.assign(result, {
-      [k + 'Ticks']: p.activeTicks,
-      [k + 'Stale']: p.stale,
-      [k + 'RttMs']: p.rttMs,
-      [k + 'Lead']: p.lead,
-      [k + 'Budget']: budget,
-      [k + 'Checks']: c.compared,
-      [k + 'Ram']: c.fullChecks,
-      [k + 'FirstMismatch']: c.firstMismatch,
-    });
+    if (p.rttMs !== undefined) result.rttMs = Math.max(result.rttMs ?? 0, p.rttMs);
+    if (p.lead !== undefined) result.lead = Math.max(result.lead ?? 0, p.lead);
+    if (p.live) {
+      const inputAgeMs = now - p.lastPad;
+      result.inputAgeMs = Math.max(result.inputAgeMs ?? 0, inputAgeMs);
+    }
+    result[k + 'Ticks'] = p.activeTicks;
+    result[k + 'Stale'] = p.stale;
+    result[k + 'RttMs'] = p.rttMs;
+    result[k + 'Lead'] = p.lead;
+    result[k + 'Budget'] = budget;
+    result[k + 'Checks'] = c.compared;
+    result[k + 'Ram'] = c.fullChecks;
+    result[k + 'FirstMismatch'] = c.firstMismatch;
   }
   return result;
 }
@@ -114,36 +119,92 @@ export function gridStats(peers, now, frame, adaptive = true) {
 /** @returns {[number, number, number] | [number, number, number, number, number]} */
 export const pack = (p) => (p.cx || p.cy ? [p.buttons, p.lx, p.ly, p.cx, p.cy] : [p.buttons, p.lx, p.ly]);
 export const unpack = ([buttons, lx, ly, cx = 0, cy = 0]) => ({ buttons, lx, ly, cx, cy });
-export const valid = (a) =>
-  Array.isArray(a) &&
-  (a.length === 3 || a.length === 5) &&
-  a.every((n, i) => Number.isInteger(n) && (i === 0 ? n >= 0 && n < 65536 : Math.abs(n) <= 83));
+export const valid = (a) => {
+  if (!Array.isArray(a)) return false;
+  const len = a.length;
+  if (len !== 3 && len !== 5) return false;
+  const b = a[0];
+  if (!Number.isInteger(b) || b < 0 || b >= 65536) return false;
+  const lx = a[1];
+  const ly = a[2];
+  if (!Number.isInteger(lx) || lx < -83 || lx > 83 || !Number.isInteger(ly) || ly < -83 || ly > 83) return false;
+  if (len === 5) {
+    const cx = a[3];
+    const cy = a[4];
+    if (!Number.isInteger(cx) || cx < -83 || cx > 83 || !Number.isInteger(cy) || cy < -83 || cy > 83) return false;
+  }
+  return true;
+};
 
 // Absolute frame numbers stay stable on the wire. A locked room cannot add
 // seats, so only unsent rows and the guest's unplayed backlog need to survive.
 // Local late-join hosts keep the complete tape by never calling release().
 export function inputHistory() {
   let first = 0,
-    rows = [];
+    buf = new Array(128),
+    mask = 127,
+    head = 0,
+    count = 0;
+
+  function reallocate(nextCap) {
+    const next = new Array(nextCap);
+    const firstChunk = Math.min(count, buf.length - head);
+    for (let i = 0; i < firstChunk; i++) next[i] = buf[head + i];
+    for (let i = firstChunk; i < count; i++) next[i] = buf[i - firstChunk];
+    buf = next;
+    mask = nextCap - 1;
+    head = 0;
+  }
+
+  function grow(needed) {
+    let nextCap = buf.length;
+    while (nextCap < needed) nextCap <<= 1;
+    reallocate(nextCap);
+  }
+
   return {
     get first() {
       return first;
     },
     get length() {
-      return first + rows.length;
+      return first + count;
     },
     get retained() {
-      return rows.length;
+      return count;
     },
-    push(...batch) {
-      rows.push(...batch);
-    },
+    push: /** @type {(...batch: any[]) => void} */ (
+      function () {
+        const n = arguments.length;
+        if (n === 1) {
+          if (count === buf.length) grow(count + 1);
+          buf[(head + count) & mask] = arguments[0];
+          count++;
+          return;
+        }
+        if (n === 0) return;
+        if (count + n > buf.length) grow(count + n);
+        for (let i = 0; i < n; i++) buf[(head + count + i) & mask] = arguments[i];
+        count += n;
+      }
+    ),
     at(frame) {
-      return rows[frame - first];
+      const idx = frame - first;
+      if (idx < 0 || idx >= count || !Number.isInteger(idx)) return undefined;
+      return buf[(head + idx) & mask];
     },
     slice(from, end) {
       if (from < first) throw Error('Input cursor behind retained history');
-      return rows.slice(from - first, end - first);
+      const start = from - first;
+      if (start >= count) return [];
+      const stop = end === undefined ? 0 : Math.min(count, end - first);
+      if (!(stop > start)) return [];
+      const len = stop - start;
+      const out = new Array(len);
+      const startPos = (head + start) & mask;
+      const firstChunk = Math.min(len, buf.length - startPos);
+      for (let i = 0; i < firstChunk; i++) out[i] = buf[startPos + i];
+      for (let i = firstChunk; i < len; i++) out[i] = buf[i - firstChunk];
+      return out;
     },
     /** @param {number} consumed @param {Map<number, { connected: boolean, reader: number }>} [peers] */
     release(consumed, peers) {
@@ -152,9 +213,29 @@ export function inputHistory() {
         for (const peer of peers.values()) {
           if (peer.connected) consumed = Math.min(consumed, peer.reader);
         }
-      if (consumed - first < 60) return;
-      rows = rows.slice(consumed - first);
+      const drop = consumed - first;
+      if (drop < 60) return;
+      if (drop >= count) {
+        if (buf.length > 256) {
+          buf = new Array(128);
+          mask = 127;
+        } else {
+          for (let i = 0; i < count; i++) buf[(head + i) & mask] = undefined;
+        }
+        head = 0;
+        count = 0;
+        first = consumed;
+        return;
+      }
+      for (let i = 0; i < drop; i++) buf[(head + i) & mask] = undefined;
+      head = (head + drop) & mask;
+      count -= drop;
       first = consumed;
+      if (buf.length > 256 && count <= buf.length >>> 2) {
+        let nextCap = 128;
+        while (nextCap < count * 2) nextCap <<= 1;
+        reallocate(nextCap);
+      }
     },
   };
 }

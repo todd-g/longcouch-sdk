@@ -162,25 +162,42 @@ export function faultKind(error, stage) {
     return 'integrity';
   return stage;
 }
+const FRAME_BUDGET_MS = 1000 / 60;
+const MAX_NUMERIC_COMPARE_FRAME = 0xffffffffffff;
+
 export function sanitize(input) {
   if (!input || !phases.has(input.phase)) return null;
   const sample = { phase: input.phase };
   if (input.phase === 'error' && failures.has(input.failure)) sample.failure = input.failure;
-  if (['chromium', 'webkit', 'firefox', 'other'].includes(input.browser)) sample.browser = input.browser;
-  for (const key of fields)
-    if (Number.isFinite(input[key]) && Math.abs(input[key]) <= 1e9) sample[key] = Math.round(input[key] * 100) / 100;
+  if (
+    input.browser === 'chromium' ||
+    input.browser === 'webkit' ||
+    input.browser === 'firefox' ||
+    input.browser === 'other'
+  ) {
+    sample.browser = input.browser;
+  }
+  for (const key in input) {
+    if (!Object.hasOwn(input, key) || !fields.has(key)) continue;
+    const v = input[key];
+    if (Number.isFinite(v) && Math.abs(v) <= 1e9) sample[key] = Math.round(v * 100) / 100;
+  }
   return sample;
 }
 export function distribution(values) {
   const a = values.slice().sort((x, y) => x - y);
-  const pct = (p) => a[Math.ceil(a.length * p) - 1] ?? 0;
+  const len = a.length;
+  let overBudget = 0;
+  for (let i = 0; i < len; i++) {
+    if (a[i] > FRAME_BUDGET_MS) overBudget++;
+  }
   return {
-    steps: a.length,
-    p50: pct(0.5),
-    p95: pct(0.95),
-    p99: pct(0.99),
-    worst: pct(1),
-    overBudget: a.filter((x) => x > 1000 / 60).length,
+    steps: len,
+    p50: a[Math.ceil(len * 0.5) - 1] ?? 0,
+    p95: a[Math.ceil(len * 0.95) - 1] ?? 0,
+    p99: a[Math.ceil(len * 0.99) - 1] ?? 0,
+    worst: a[len - 1] ?? 0,
+    overBudget,
   };
 }
 export function comparisons() {
@@ -189,7 +206,10 @@ export function comparisons() {
   return {
     counts,
     record(side, frame, hash, full = false) {
-      const key = (full ? 'ram' : 'tick') + frame;
+      const key =
+        typeof frame === 'number' && Number.isSafeInteger(frame) && frame >= 0 && frame <= MAX_NUMERIC_COMPARE_FRAME
+          ? frame * 2 + (full ? 1 : 0)
+          : (full ? 'ram' : 'tick') + frame;
       const other = pending.get(key);
       if (!other) {
         pending.set(key, { side, hash });

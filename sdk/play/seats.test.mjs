@@ -155,3 +155,83 @@ test('optional frame metadata follows the accepted batch on retry and cannot rep
   assert.deepEqual(sent.flatMap((m, i) => i ? m.rows : []), history);
   assert.equal(peer.reader, 102);
 });
+
+test('inputHistory ring buffer handles wraparound, large backlog catch-up, shrink, and boundary queries', () => {
+  const hist = inputHistory();
+  assert.equal(hist.first, 0);
+  assert.equal(hist.length, 0);
+  assert.equal(hist.retained, 0);
+  assert.equal(hist.at(0), undefined);
+  assert.deepEqual(hist.slice(0, 10), []);
+
+  // Grow past initial capacity (128 -> 2048+), wrap around head, then drain to trigger shrink.
+  for (let i = 0; i < 1500; i++) hist.push([i]);
+  assert.equal(hist.length, 1500);
+  assert.equal(hist.retained, 1500);
+  assert.deepEqual(hist.slice(1495, 1505), [[1495], [1496], [1497], [1498], [1499]]);
+  assert.equal(hist.at(-1), undefined);
+  assert.equal(hist.at(1500), undefined);
+  assert.equal(hist.at(1.5), undefined);
+
+  // Release incrementally in chunks of 100 across wraparound and shrink thresholds.
+  for (let c = 100; c <= 1400; c += 100) {
+    hist.release(c);
+    assert.equal(hist.first, c);
+    assert.equal(hist.length, 1500);
+    assert.equal(hist.retained, 1500 - c);
+    assert.equal(hist.at(c - 1), undefined);
+    assert.deepEqual(hist.at(c), [c]);
+    assert.deepEqual(hist.slice(c, c + 3), [[c], [c + 1], [c + 2]]);
+  }
+
+  // Push again after shrinking to force wraparound across the new smaller buffer.
+  for (let i = 1500; i < 1900; i += 4) hist.push([i], [i + 1], [i + 2], [i + 3]);
+  hist.release(1800);
+  assert.equal(hist.first, 1800);
+  assert.equal(hist.retained, 100);
+  assert.deepEqual(hist.slice(1800, 1805), [[1800], [1801], [1802], [1803], [1804]]);
+  assert.deepEqual(hist.slice(1895, 1905), [[1895], [1896], [1897], [1898], [1899]]);
+  assert.throws(() => hist.slice(1799, 1805), /behind/);
+
+  // Releasing past retained length empties buffer cleanly.
+  hist.release(2000);
+  assert.equal(hist.first, 2000);
+  assert.equal(hist.retained, 0);
+  assert.equal(hist.length, 2000);
+  assert.equal(hist.at(2000), undefined);
+});
+
+test('comparisons numeric keying keeps tick/ram separate, evicts FIFO past 2048, and handles frame 0 mismatches', async () => {
+  const { comparisons, distribution } = await import('./metrics.mjs');
+  const cmp = comparisons();
+  // Same frame with full=false vs full=true never collides
+  cmp.record(0, 0, 'tick-a', false);
+  cmp.record(0, 0, 'ram-a', true);
+  cmp.record(1, 0, 'tick-b', false);
+  cmp.record(1, 0, 'ram-a', true);
+  assert.equal(cmp.counts.compared, 1);
+  assert.equal(cmp.counts.mismatches, 1);
+  assert.equal(cmp.counts.firstMismatch, 0);
+  assert.equal(cmp.counts.fullChecks, 1);
+  assert.equal(cmp.counts.fullMismatch, 0);
+  // Duplicate same-side record does not double count
+  cmp.record(0, 10, 'x', false);
+  cmp.record(0, 10, 'y', false);
+  cmp.record(1, 10, 'x', false);
+  assert.equal(cmp.counts.compared, 2);
+  assert.equal(cmp.counts.mismatches, 1);
+  // FIFO eviction past 2048 pending entries drops oldest entry (frame 100)
+  for (let f = 100; f < 2200; f++) cmp.record(0, f, 'h', false);
+  cmp.record(1, 100, 'mismatch', false); // frame 100 was evicted so treated as new pending
+  assert.equal(cmp.counts.compared, 2);
+  cmp.record(1, 2199, 'h', false); // newest still present
+  assert.equal(cmp.counts.compared, 3);
+
+  // distribution handles empty, exact budget boundary, and over-budget samples
+  assert.deepEqual(distribution([]), { steps: 0, p50: 0, p95: 0, p99: 0, worst: 0, overBudget: 0 });
+  const d = distribution([20, 10, 16.6, 16.7, 5]);
+  assert.equal(d.steps, 5);
+  assert.equal(d.p50, 16.6);
+  assert.equal(d.worst, 20);
+  assert.equal(d.overBudget, 2);
+});
