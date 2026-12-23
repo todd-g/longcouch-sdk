@@ -251,7 +251,9 @@ const VALIDATE_FAIL = Symbol('validate-fail');
 interface ObservationWalkState {
   nodes: number;
   upperBoundBytes: number;
-  failReason: string;
+  failMessage: string;
+  failAbsolute: boolean;
+  failSegments: (string | number)[] | null;
   ancestors: object[] | null;
   readonly rawFields: object;
   readonly maxDepth: number;
@@ -261,6 +263,33 @@ interface ObservationWalkState {
   readonly maxNodes: number;
 }
 
+function failAt(st: ObservationWalkState, message: string, segment?: string | number): typeof VALIDATE_FAIL {
+  st.failMessage = message;
+  st.failAbsolute = false;
+  st.failSegments = segment === undefined ? [] : [segment];
+  return VALIDATE_FAIL;
+}
+
+function failAbsolute(st: ObservationWalkState, reason: string): typeof VALIDATE_FAIL {
+  st.failMessage = reason;
+  st.failAbsolute = true;
+  st.failSegments = null;
+  return VALIDATE_FAIL;
+}
+
+function formatWalkFailure(st: ObservationWalkState, topKey: string): string {
+  if (st.failAbsolute) return st.failMessage;
+  let path = `fields.${topKey}`;
+  const segs = st.failSegments;
+  if (segs !== null) {
+    for (let i = segs.length - 1; i >= 0; i--) {
+      const seg = segs[i]!;
+      path += typeof seg === 'number' ? `[${seg}]` : `.${seg}`;
+    }
+  }
+  return `${path} ${st.failMessage}`;
+}
+
 function clonePlainObject(
   obj: object,
   depth: number,
@@ -268,14 +297,12 @@ function clonePlainObject(
 ): ObservationRecord | typeof VALIDATE_FAIL {
   st.nodes += 1;
   if (st.nodes > st.maxNodes) {
-    st.failReason = `observation exceeds maxNodes (${st.maxNodes})`;
-    return VALIDATE_FAIL;
+    return failAbsolute(st, `observation exceeds maxNodes (${st.maxNodes})`);
   }
   const keys = Object.keys(obj);
   const len = keys.length;
   if (len > st.maxKeysPerObject) {
-    st.failReason = `observation object exceeds maxKeysPerObject (${st.maxKeysPerObject})`;
-    return VALIDATE_FAIL;
+    return failAt(st, `exceeds maxKeysPerObject (${st.maxKeysPerObject})`);
   }
   if (depth > 0) {
     if (st.ancestors === null) st.ancestors = [st.rawFields];
@@ -287,60 +314,54 @@ function clonePlainObject(
     for (let i = 0; i < len; i++) {
       const key = keys[i]!;
       if (isForbiddenKey(key)) {
-        st.failReason = `observation key ${key} is forbidden`;
-        return VALIDATE_FAIL;
+        return failAt(st, 'is forbidden', key);
       }
       if (key.length > st.maxStringLength) {
-        st.failReason = 'observation key exceeds maxStringLength';
-        return VALIDATE_FAIL;
+        return failAt(st, 'key exceeds maxStringLength');
       }
       const desc = Object.getOwnPropertyDescriptor(obj, key);
       if (!desc || !('value' in desc)) {
-        st.failReason = `observation.${key} must be a data property`;
-        return VALIDATE_FAIL;
+        return failAt(st, 'must be a data property', key);
       }
       st.upperBoundBytes += 4 + key.length * 6; // "key":,
       const v = desc.value;
       const t = typeof v;
       if (t === 'number') {
         if (++st.nodes > st.maxNodes) {
-          st.failReason = `observation exceeds maxNodes (${st.maxNodes})`;
-          return VALIDATE_FAIL;
+          return failAbsolute(st, `observation exceeds maxNodes (${st.maxNodes})`);
         }
         if (!Number.isFinite(v as number)) {
-          st.failReason = 'observation contains a non-finite number';
-          return VALIDATE_FAIL;
+          return failAt(st, 'must be a finite number', key);
         }
         st.upperBoundBytes += 26;
         out[key] = v === 0 ? 0 : (v as number);
       } else if (t === 'boolean') {
         if (++st.nodes > st.maxNodes) {
-          st.failReason = `observation exceeds maxNodes (${st.maxNodes})`;
-          return VALIDATE_FAIL;
+          return failAbsolute(st, `observation exceeds maxNodes (${st.maxNodes})`);
         }
         st.upperBoundBytes += v ? 4 : 5;
         out[key] = v as boolean;
       } else if (t === 'string') {
         if (++st.nodes > st.maxNodes) {
-          st.failReason = `observation exceeds maxNodes (${st.maxNodes})`;
-          return VALIDATE_FAIL;
+          return failAbsolute(st, `observation exceeds maxNodes (${st.maxNodes})`);
         }
         if ((v as string).length > st.maxStringLength) {
-          st.failReason = `observation string exceeds maxStringLength (${st.maxStringLength})`;
-          return VALIDATE_FAIL;
+          return failAt(st, `exceeds maxStringLength (${st.maxStringLength})`, key);
         }
         st.upperBoundBytes += 2 + (v as string).length * 6;
         out[key] = v as string;
       } else if (v === null) {
         if (++st.nodes > st.maxNodes) {
-          st.failReason = `observation exceeds maxNodes (${st.maxNodes})`;
-          return VALIDATE_FAIL;
+          return failAbsolute(st, `observation exceeds maxNodes (${st.maxNodes})`);
         }
         st.upperBoundBytes += 4;
         out[key] = null;
       } else {
         const entry = cloneObservationValue(v, depth + 1, st);
-        if (entry === VALIDATE_FAIL) return VALIDATE_FAIL;
+        if (entry === VALIDATE_FAIL) {
+          if (st.failSegments !== null) st.failSegments.push(key);
+          return VALIDATE_FAIL;
+        }
         out[key] = entry;
       }
     }
@@ -358,72 +379,60 @@ function cloneObservationValue(
   const t = typeof value;
   if (t === 'number') {
     if (++st.nodes > st.maxNodes) {
-      st.failReason = `observation exceeds maxNodes (${st.maxNodes})`;
-      return VALIDATE_FAIL;
+      return failAbsolute(st, `observation exceeds maxNodes (${st.maxNodes})`);
     }
     if (!Number.isFinite(value as number)) {
-      st.failReason = 'observation contains a non-finite number';
-      return VALIDATE_FAIL;
+      return failAt(st, 'must be a finite number');
     }
     st.upperBoundBytes += 26;
     return value === 0 ? 0 : (value as number);
   }
   if (t === 'boolean') {
     if (++st.nodes > st.maxNodes) {
-      st.failReason = `observation exceeds maxNodes (${st.maxNodes})`;
-      return VALIDATE_FAIL;
+      return failAbsolute(st, `observation exceeds maxNodes (${st.maxNodes})`);
     }
     st.upperBoundBytes += value ? 4 : 5;
     return value as boolean;
   }
   if (t === 'string') {
     if (++st.nodes > st.maxNodes) {
-      st.failReason = `observation exceeds maxNodes (${st.maxNodes})`;
-      return VALIDATE_FAIL;
+      return failAbsolute(st, `observation exceeds maxNodes (${st.maxNodes})`);
     }
     const s = value as string;
     if (s.length > st.maxStringLength) {
-      st.failReason = `observation string exceeds maxStringLength (${st.maxStringLength})`;
-      return VALIDATE_FAIL;
+      return failAt(st, `exceeds maxStringLength (${st.maxStringLength})`);
     }
     st.upperBoundBytes += 2 + s.length * 6;
     return s;
   }
   if (value === null) {
     if (++st.nodes > st.maxNodes) {
-      st.failReason = `observation exceeds maxNodes (${st.maxNodes})`;
-      return VALIDATE_FAIL;
+      return failAbsolute(st, `observation exceeds maxNodes (${st.maxNodes})`);
     }
     st.upperBoundBytes += 4;
     return null;
   }
   if (t !== 'object') {
     if (++st.nodes > st.maxNodes) {
-      st.failReason = `observation exceeds maxNodes (${st.maxNodes})`;
-      return VALIDATE_FAIL;
+      return failAbsolute(st, `observation exceeds maxNodes (${st.maxNodes})`);
     }
-    st.failReason = `observation has unsupported type ${t}`;
-    return VALIDATE_FAIL;
+    return failAt(st, `has unsupported type ${t}`);
   }
 
   const obj = value as object;
   if (Array.isArray(obj)) {
     if (depth >= st.maxDepth) {
-      st.failReason = `observation exceeds maxDepth (${st.maxDepth})`;
-      return VALIDATE_FAIL;
+      return failAt(st, `exceeds maxDepth (${st.maxDepth})`);
     }
     if (st.ancestors !== null && st.ancestors.includes(obj)) {
-      st.failReason = 'observation contains a circular reference';
-      return VALIDATE_FAIL;
+      return failAt(st, 'contains a circular reference');
     }
     if (++st.nodes > st.maxNodes) {
-      st.failReason = `observation exceeds maxNodes (${st.maxNodes})`;
-      return VALIDATE_FAIL;
+      return failAbsolute(st, `observation exceeds maxNodes (${st.maxNodes})`);
     }
     const len = obj.length;
     if (len > st.maxArrayLength) {
-      st.failReason = `observation array exceeds maxArrayLength (${st.maxArrayLength})`;
-      return VALIDATE_FAIL;
+      return failAt(st, `exceeds maxArrayLength (${st.maxArrayLength})`);
     }
     if (st.ancestors === null) st.ancestors = [st.rawFields];
     st.ancestors.push(obj);
@@ -433,54 +442,49 @@ function cloneObservationValue(
       for (let i = 0; i < len; i++) {
         const desc = Object.getOwnPropertyDescriptor(obj, i);
         if (!desc) {
-          st.failReason = `observation array[${i}] must not be sparse`;
-          return VALIDATE_FAIL;
+          return failAt(st, 'must not be sparse', i);
         }
         if (desc.get || desc.set) {
-          st.failReason = `observation array[${i}] must be a data property`;
-          return VALIDATE_FAIL;
+          return failAt(st, 'must be a data property', i);
         }
         const v = desc.value;
-        const t = typeof v;
-        if (t === 'number') {
+        const vt = typeof v;
+        if (vt === 'number') {
           if (++st.nodes > st.maxNodes) {
-            st.failReason = `observation exceeds maxNodes (${st.maxNodes})`;
-            return VALIDATE_FAIL;
+            return failAbsolute(st, `observation exceeds maxNodes (${st.maxNodes})`);
           }
           if (!Number.isFinite(v as number)) {
-            st.failReason = 'observation contains a non-finite number';
-            return VALIDATE_FAIL;
+            return failAt(st, 'must be a finite number', i);
           }
           st.upperBoundBytes += 26;
           out[i] = v === 0 ? 0 : (v as number);
-        } else if (t === 'boolean') {
+        } else if (vt === 'boolean') {
           if (++st.nodes > st.maxNodes) {
-            st.failReason = `observation exceeds maxNodes (${st.maxNodes})`;
-            return VALIDATE_FAIL;
+            return failAbsolute(st, `observation exceeds maxNodes (${st.maxNodes})`);
           }
           st.upperBoundBytes += v ? 4 : 5;
           out[i] = v as boolean;
-        } else if (t === 'string') {
+        } else if (vt === 'string') {
           if (++st.nodes > st.maxNodes) {
-            st.failReason = `observation exceeds maxNodes (${st.maxNodes})`;
-            return VALIDATE_FAIL;
+            return failAbsolute(st, `observation exceeds maxNodes (${st.maxNodes})`);
           }
           if ((v as string).length > st.maxStringLength) {
-            st.failReason = `observation string exceeds maxStringLength (${st.maxStringLength})`;
-            return VALIDATE_FAIL;
+            return failAt(st, `exceeds maxStringLength (${st.maxStringLength})`, i);
           }
           st.upperBoundBytes += 2 + (v as string).length * 6;
           out[i] = v as string;
         } else if (v === null) {
           if (++st.nodes > st.maxNodes) {
-            st.failReason = `observation exceeds maxNodes (${st.maxNodes})`;
-            return VALIDATE_FAIL;
+            return failAbsolute(st, `observation exceeds maxNodes (${st.maxNodes})`);
           }
           st.upperBoundBytes += 4;
           out[i] = null;
         } else {
           const item = cloneObservationValue(v, depth + 1, st);
-          if (item === VALIDATE_FAIL) return VALIDATE_FAIL;
+          if (item === VALIDATE_FAIL) {
+            if (st.failSegments !== null) st.failSegments.push(i);
+            return VALIDATE_FAIL;
+          }
           out[i] = item;
         }
       }
@@ -497,23 +501,18 @@ function cloneObservationValue(
       obj instanceof ArrayBuffer ||
       (HAS_SHARED_ARRAY_BUFFER && obj instanceof SharedArrayBuffer)
     ) {
-      st.failReason = 'observation must not contain raw binary or memory buffers';
-    } else {
-      st.failReason = 'observation value must be a plain object';
+      return failAt(st, 'must not contain raw binary or memory buffers');
     }
-    return VALIDATE_FAIL;
+    return failAt(st, 'must be a plain object');
   }
   if (ArrayBuffer.isView(obj)) {
-    st.failReason = 'observation must not contain raw binary or memory buffers';
-    return VALIDATE_FAIL;
+    return failAt(st, 'must not contain raw binary or memory buffers');
   }
   if (depth >= st.maxDepth) {
-    st.failReason = `observation exceeds maxDepth (${st.maxDepth})`;
-    return VALIDATE_FAIL;
+    return failAt(st, `exceeds maxDepth (${st.maxDepth})`);
   }
   if (obj === st.rawFields || (st.ancestors !== null && st.ancestors.includes(obj))) {
-    st.failReason = 'observation contains a circular reference';
-    return VALIDATE_FAIL;
+    return failAt(st, 'contains a circular reference');
   }
 
   return clonePlainObject(obj, depth, st);
@@ -562,7 +561,7 @@ export function validateObservation(
   const keys = Object.keys(rawFields);
   const len = keys.length;
   if (len > maxKeysPerObject) {
-    return { ok: false, reason: `observation object exceeds maxKeysPerObject (${maxKeysPerObject})` };
+    return { ok: false, reason: `fields exceeds maxKeysPerObject (${maxKeysPerObject})` };
   }
 
   let upperBoundBytes = 35 + schema.length + view.length; // 33 + 2 for fields `{}`
@@ -571,16 +570,16 @@ export function validateObservation(
 
   for (let i = 0; i < len; i++) {
     const key = keys[i]!;
-    if (isForbiddenKey(key)) return { ok: false, reason: `observation key ${key} is forbidden` };
-    if (key.length > maxStringLength) return { ok: false, reason: 'observation key exceeds maxStringLength' };
+    if (isForbiddenKey(key)) return { ok: false, reason: `fields.${key} is forbidden` };
+    if (key.length > maxStringLength) return { ok: false, reason: 'fields key exceeds maxStringLength' };
     const desc = Object.getOwnPropertyDescriptor(rawFields, key);
-    if (!desc || !('value' in desc)) return { ok: false, reason: `observation.${key} must be a data property` };
+    if (!desc || !('value' in desc)) return { ok: false, reason: `fields.${key} must be a data property` };
     upperBoundBytes += 4 + key.length * 6; // "key":,
     const v = desc.value;
     const t = typeof v;
     if (t === 'number') {
       if (++nodes > maxNodes) return { ok: false, reason: `observation exceeds maxNodes (${maxNodes})` };
-      if (!Number.isFinite(v as number)) return { ok: false, reason: 'observation contains a non-finite number' };
+      if (!Number.isFinite(v as number)) return { ok: false, reason: `fields.${key} must be a finite number` };
       upperBoundBytes += 26;
       out[key] = v === 0 ? 0 : (v as number);
     } else if (t === 'boolean') {
@@ -590,7 +589,7 @@ export function validateObservation(
     } else if (t === 'string') {
       if (++nodes > maxNodes) return { ok: false, reason: `observation exceeds maxNodes (${maxNodes})` };
       if ((v as string).length > maxStringLength) {
-        return { ok: false, reason: `observation string exceeds maxStringLength (${maxStringLength})` };
+        return { ok: false, reason: `fields.${key} exceeds maxStringLength (${maxStringLength})` };
       }
       upperBoundBytes += 2 + (v as string).length * 6;
       out[key] = v as string;
@@ -603,7 +602,9 @@ export function validateObservation(
         st = {
           nodes,
           upperBoundBytes,
-          failReason: '',
+          failMessage: '',
+          failAbsolute: false,
+          failSegments: null,
           ancestors: null,
           rawFields,
           maxDepth,
@@ -617,7 +618,7 @@ export function validateObservation(
         st.upperBoundBytes = upperBoundBytes;
       }
       const entry = cloneObservationValue(v, 1, st);
-      if (entry === VALIDATE_FAIL) return { ok: false, reason: st.failReason };
+      if (entry === VALIDATE_FAIL) return { ok: false, reason: formatWalkFailure(st, key) };
       nodes = st.nodes;
       upperBoundBytes = st.upperBoundBytes;
       out[key] = entry;

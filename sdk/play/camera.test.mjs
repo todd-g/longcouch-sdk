@@ -417,3 +417,95 @@ test('adaptive media policy ignores deadband RTT oscillation and responds to cli
   assert.equal(link.target, 0);
   link.close();
 });
+
+test('in-flight setParameters/applyConstraints after close, SSRC counter resets, duplicate/null reports stay consistent', async () => {
+  const { sampleCallReport } = await import('./camera.mjs');
+  const deferred = () => {
+    let resolve, reject;
+    const promise = new Promise((res, rej) => {
+      resolve = res;
+      reject = rej;
+    });
+    return { promise, resolve, reject };
+  };
+
+  const pendingParams = [];
+  const pendingApply = [];
+  const track = {
+    readyState: 'live',
+    getSettings: () => ({ height: 180 }),
+    getConstraints: () => ({ width: 240, height: 180 }),
+    applyConstraints() {
+      const d = deferred();
+      pendingApply.push(d);
+      return d.promise;
+    },
+  };
+  const makeSlowSender = () => ({
+    params: { encodings: [{}] },
+    getParameters() {
+      return structuredClone(this.params);
+    },
+    setParameters(p) {
+      this.params = structuredClone(p);
+      const d = deferred();
+      pendingParams.push(d);
+      return d.promise;
+    },
+  });
+
+  const cam = cameraControl(track, true);
+  const linkA = cam.attach(makeSlowSender(), () => {});
+  const linkB = cam.attach(makeSlowSender(), () => {});
+
+  // Trigger clip pressure while initial setParameters are still in flight.
+  for (let i = 1; i <= 3; i++) {
+    cam.observe({ phase: 'play', hidden: false, steps: 60, p50: 10, p95: 12, overBudget: 0, backlog: 0, gap: 40, clipActive: true, clipDropped: i }, 1000);
+  }
+  // Close linkA before its in-flight setParameters rejects -> must NOT mark basic or retry setParameters.
+  linkA.close();
+  pendingParams[0].reject(new Error('scale unsupported'));
+  pendingParams[1].reject(new Error('scale unsupported'));
+  pendingApply[0]?.reject(new Error('max frameRate unsupported'));
+  await tick();
+  for (const d of pendingParams.slice(2)) d.resolve();
+  for (const d of pendingApply.slice(1)) d.resolve();
+  await tick();
+  assert.equal(!!linkA.basic, false);
+  assert.equal(!!linkB.basic, true);
+  assert.equal(cam.stats().callTier, 1);
+
+  // SSRC/counter reset, duplicate outbound-rtp, and null report clearing stale TX stats.
+  sampleCallReport(
+    new Map([
+      ['t', { type: 'transport', selectedCandidatePairId: 'p' }],
+      ['p', { type: 'candidate-pair', id: 'p', state: 'succeeded', nominated: true, currentRoundTripTime: 0.03, localCandidateId: 'l', remoteCandidateId: 'r' }],
+      ['l', { candidateType: 'host' }],
+      ['r', { candidateType: 'srflx' }],
+      ['o', { type: 'outbound-rtp', kind: 'video', timestamp: 1000, framesEncoded: 100, bytesSent: 50000, frameHeight: 180 }],
+    ]),
+    linkB,
+    () => {},
+    () => {},
+  );
+  sampleCallReport(
+    new Map([
+      ['t', { type: 'transport', selectedCandidatePairId: 'p' }],
+      ['p', { type: 'candidate-pair', id: 'p', state: 'succeeded', nominated: true, currentRoundTripTime: 0.03, localCandidateId: 'l', remoteCandidateId: 'r' }],
+      ['l', { candidateType: 'host' }],
+      ['r', { candidateType: 'srflx' }],
+      ['o', { type: 'outbound-rtp', kind: 'video', timestamp: 2000, framesEncoded: 10, bytesSent: 4000, frameHeight: 144 }],
+    ]),
+    linkB,
+    () => {},
+    () => {},
+  );
+  assert.equal(cam.stats().callTxHeight, 144);
+  assert.equal(cam.stats().callTxFps, undefined, 'negative fps on counter reset must not report negative fps');
+
+  // Null/missing-values report must clear stale TX telemetry rather than retaining previous height/fps.
+  assert.equal(sampleCallReport(null, linkB, () => {}, () => {}), 'unknown');
+  assert.equal(cam.stats().callTxHeight, undefined);
+  assert.equal(cam.stats().callTxKbps, undefined);
+  linkB.close();
+});

@@ -406,3 +406,88 @@ test('single-pass Map RTCStatsReport sampling tracks direct/relay routes and inb
   assert.deepEqual(seenRoutes, ['relay', 'direct', 'direct']);
   assert.equal(drops, 12);
 });
+
+test('delayed or rejected getStats after detach/rejoin on same seat never pollutes replacement peer, healthy peers, or mute', async (t) => {
+  const deferred = () => {
+    let resolve, reject;
+    const promise = new Promise((res, rej) => {
+      resolve = res;
+      reject = rej;
+    });
+    return { promise, resolve, reject };
+  };
+  const { people, peers, devices } = room(t);
+  const [a, b, c] = people;
+  a.call.setPeers([2, 3]);
+  b.call.setPeers([1, 3]);
+  c.call.setPeers([1, 2]);
+
+  // Intercept RTCPeerConnection.prototype.getStats using per-PC queues controlled by promises.
+  const pcQueues = new WeakMap();
+  const origProto = globalThis.RTCPeerConnection.prototype;
+  const origGetStats = origProto.getStats;
+  origProto.getStats = function () {
+    const d = deferred();
+    if (!pcQueues.has(this)) pcQueues.set(this, []);
+    pcQueues.get(this).push(d);
+    return d.promise;
+  };
+  t.after(() => {
+    origProto.getStats = origGetStats;
+  });
+
+  await Promise.all([a.call.join(), b.call.join(), c.call.join()]);
+  await tick();
+
+  // Identify seat 1's outgoing PCs to seat 2 and seat 3 (in peer creation order on seat 1).
+  const seat1Pcs = peers.filter((pc) => pc.local === a.localVideo.srcObject);
+  assert.equal(seat1Pcs.length, 2);
+  const [pcTo2Old, pcTo3] = seat1Pcs;
+  assert.equal(pcQueues.get(pcTo2Old).length, 1);
+  assert.equal(pcQueues.get(pcTo3).length, 1);
+
+  // Resolve healthy peer 3 cleanly with direct stats + raw candidate IP that must never leak.
+  pcQueues.get(pcTo3)[0].resolve(
+    new Map([
+      ['t', { type: 'transport', selectedCandidatePairId: 'p' }],
+      ['p', { type: 'candidate-pair', id: 'p', state: 'succeeded', nominated: true, localCandidateId: 'l', remoteCandidateId: 'r', currentRoundTripTime: 0.02 }],
+      ['l', { candidateType: 'host', address: '10.9.9.9-secret' }],
+      ['r', { candidateType: 'srflx', address: '10.8.8.8-secret' }],
+      ['inv', { type: 'inbound-rtp', kind: 'video', framesDecoded: 120, framesDropped: 1, freezeCount: 0 }],
+    ]),
+  );
+  await tick();
+  a.call.mute(true);
+
+  // Seat 2 leaves and rejoins the SAME seat while pcTo2Old's getStats is still pending!
+  b.call.leave();
+  await tick();
+  await b.call.join();
+  await tick();
+  const pcTo2New = peers.filter((pc) => pc.local === a.localVideo.srcObject && pc !== pcTo2Old && pc !== pcTo3)[0];
+  assert.ok(pcTo2New);
+
+  // Now settle the STALE pcTo2Old getStats with TURN relay + bogus counters: must be ignored completely!
+  pcQueues.get(pcTo2Old)[0].resolve(
+    new Map([
+      ['t', { type: 'transport', selectedCandidatePairId: 'p' }],
+      ['p', { type: 'candidate-pair', id: 'p', state: 'succeeded', nominated: true, localCandidateId: 'l', remoteCandidateId: 'r', currentRoundTripTime: 0.9 }],
+      ['l', { candidateType: 'relay', address: '10.7.7.7-secret' }],
+      ['r', { candidateType: 'srflx' }],
+      ['inv', { type: 'inbound-rtp', kind: 'video', framesDecoded: 99999, framesDropped: 888, freezeCount: 77 }],
+    ]),
+  );
+  // Reject pcTo2New's first getStats: must not break seat 1 or affect healthy seat 3!
+  pcQueues.get(pcTo2New)[0].reject(new Error('transient stats error'));
+  await tick();
+
+  const st = a.call.stats();
+  assert.equal(st.callVideoFrames, 120, 'stale detached peer stats must not pollute counters');
+  assert.equal(st.callRelay, 0, 'stale detached relay route must not pollute replacement peer');
+  assert.equal(st.callMuted, 1, 'local mute state must survive peer leave/rejoin');
+  assert.ok(!JSON.stringify(st).includes('secret'), 'raw candidate addresses must never leak into stats');
+
+  for (const p of [a, b, c]) p.call.close();
+  await tick();
+  assert.ok(devices.every(stopped), 'all captured media tracks must stop on close');
+});

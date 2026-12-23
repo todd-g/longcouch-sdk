@@ -869,6 +869,41 @@ test('replay controller handles sequential, rollback, out-of-range, and jumping 
   void provider.close();
 });
 
+test('validateObservation preserves exact nested diagnostic field paths on rejection without invoking getters', () => {
+  let getterHits = 0;
+  const cyc: Record<string, unknown> = { a: 1 };
+  cyc.self = cyc;
+  const arrCyc: unknown[] = [1];
+  arrCyc.push(arrCyc);
+
+  const expected: Array<[unknown, string]> = [
+    [{ schema: 'a.v1', view: 'public', fields: { a: [1, , 3] } }, 'fields.a[1] must not be sparse'],
+    [
+      {
+        schema: 'a.v1',
+        view: 'player',
+        fields: {
+          arr: [Object.defineProperty({}, 'a', { get() { getterHits++; return 1; }, enumerable: true })],
+        },
+      },
+      'fields.arr[0].a must be a data property',
+    ],
+    [{ schema: 'a.v1', view: 'player', fields: { buf: new Uint8Array(4) } }, 'fields.buf must not contain raw binary or memory buffers'],
+    [{ schema: 'a.v1', view: 'player', fields: { bad: NaN } }, 'fields.bad must be a finite number'],
+    [{ schema: 'a.v1', view: 'player', fields: { constructor: 1 } }, 'fields.constructor is forbidden'],
+    [{ schema: 'a.v1', view: 'player', fields: { deep: [[[[[1]]]]] } }, 'fields.deep[0][0][0] exceeds maxDepth (4)'],
+    [{ schema: 'a.v1', view: 'player', fields: { cyc } }, 'fields.cyc.self contains a circular reference'],
+    [{ schema: 'a.v1', view: 'player', fields: { arrCyc } }, 'fields.arrCyc[1] contains a circular reference'],
+  ];
+
+  for (const [payload, reason] of expected) {
+    const res = validateObservation(payload);
+    assert.equal(res.ok, false);
+    if (!res.ok) assert.equal(res.reason, reason);
+  }
+  assert.equal(getterHits, 0);
+});
+
 test('parseTape rejects extra pad keys, __proto__, non-neutral fallbacks, and out-of-range axes', () => {
   const baseEntry = {
     seat: 0,

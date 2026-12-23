@@ -421,7 +421,10 @@ function classifyPairRoute(report, pair) {
 // Single-pass RTCStatsReport inspector for call.mjs and group-call.mjs:
 // computes selected route, feeds outbound videoLink congestion tracking, and dispatches inbound-rtp rows in one scan.
 export function sampleCallReport(report, videoLink, onInboundVideo, onInboundAudio) {
-  if (!report?.values) return 'unknown';
+  if (!report?.values) {
+    videoLink?.observeParsed(undefined, null, null);
+    return 'unknown';
+  }
   const hasGet = typeof report.get === 'function';
   let transportFound = false;
   let transportDirect = true;
