@@ -14,16 +14,28 @@ import type { BotEndpoint, BotMessageListener, HostToBotMessage } from './protoc
 
 function listeners<T>() {
   const handlers = new Set<(value: T) => void>();
+  let single: ((value: T) => void) | null = null;
   let closed = false;
   return {
     subscribe(handler: (value: T) => void) {
       if (closed) return () => {};
       handlers.add(handler);
+      single = handlers.size === 1 ? handler : null;
       return () => {
-        handlers.delete(handler);
+        if (!handlers.delete(handler)) return;
+        single = handlers.size === 1 ? (handlers.values().next().value ?? null) : null;
       };
     },
     emit(value: T) {
+      const size = handlers.size;
+      if (size === 0) return;
+      if (size === 1 && single !== null) {
+        // Snapshot semantics for a single listener: only the listener present
+        // at delivery start runs, with zero array allocation.
+        const fn = single;
+        fn(value);
+        return;
+      }
       // A handler can unsubscribe itself or add a listener. Only listeners
       // present at the start of this delivery should see the current message.
       // A throwing handler must not starve the others; rethrow the first fault
@@ -31,9 +43,9 @@ function listeners<T>() {
       const snapshot = Array.from(handlers);
       let failed = false;
       let fault: unknown;
-      for (const handler of snapshot) {
+      for (let i = 0; i < snapshot.length; i++) {
         try {
-          handler(value);
+          snapshot[i]!(value);
         } catch (error) {
           if (!failed) {
             failed = true;
@@ -45,6 +57,7 @@ function listeners<T>() {
     },
     close() {
       closed = true;
+      single = null;
       handlers.clear();
     },
     get size() {

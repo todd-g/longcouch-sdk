@@ -774,3 +774,97 @@ test('a listener removed during delivery receives only the message already in pr
   assert.deepEqual(seen, ['first', 'second', 'first']);
   assert.equal(memory.listenerCount(), 0);
 });
+
+test('single-listener delivery honors snapshot semantics when subscribing or unsubscribing mid-emit', () => {
+  const memory = createMemoryEndpoint();
+  const seen: string[] = [];
+  let unsubSecond: (() => void) | null = null;
+  const unsubFirst = memory.endpoint.onMessage((msg) => {
+    seen.push(`first:${String(msg)}`);
+    if (msg === 'a') {
+      unsubSecond = memory.endpoint.onMessage((m) => seen.push(`second:${String(m)}`));
+    }
+  });
+  memory.emitMessage('a');
+  memory.emitMessage('b');
+  unsubFirst();
+  memory.emitMessage('c');
+  unsubSecond?.();
+  memory.emitMessage('d');
+  assert.deepEqual(seen, ['first:a', 'first:b', 'second:b', 'second:c']);
+  assert.equal(memory.listenerCount(), 0);
+});
+
+test('observation maxBytes matches exact UTF-8 JSON length for ASCII, escapes, Unicode, emoji, and lone surrogates', () => {
+  const encoder = new TextEncoder();
+  const cases = [
+    { text: 'plain-ascii', n: 0, neg: -2147483648, flt: 0.125, flag: true, nil: null, arr: [] as number[] },
+    { text: 'quote"slash\\tab\tline\nctrl\u0007', arr: [1, 2, 3] },
+    { text: 'café 日本語 🏁', pair: '\ud83d\ude00', loneHi: '\ud83d', loneLo: '\ude00', rev: '\ude00\ud83d' },
+    { nested: { a: [false, null, 'x'], b: { c: 42 } } },
+  ];
+  for (const fields of cases) {
+    const obs: BotObservation = { schema: LANE_PILOT_SCHEMA, view: 'player', fields };
+    const exactBytes = encoder.encode(JSON.stringify(obs)).byteLength;
+    const atLimit = validateObservation(obs, {
+      maxDepth: 4,
+      maxKeysPerObject: 32,
+      maxArrayLength: 64,
+      maxStringLength: 128,
+      maxNodes: 256,
+      maxBytes: exactBytes,
+    });
+    assert.equal(atLimit.ok, true, `expected pass at exact byte limit ${exactBytes}`);
+    const underLimit = validateObservation(obs, {
+      maxDepth: 4,
+      maxKeysPerObject: 32,
+      maxArrayLength: 64,
+      maxStringLength: 128,
+      maxNodes: 256,
+      maxBytes: exactBytes - 1,
+    });
+    assert.equal(underLimit.ok, false, `expected fail at ${exactBytes - 1} < ${exactBytes}`);
+    if (!underLimit.ok) {
+      assert.match(underLimit.reason, new RegExp(`\\(${exactBytes} > ${exactBytes - 1}\\)`));
+    }
+  }
+});
+
+test('replay controller handles sequential, rollback, out-of-range, and jumping frame queries identically', () => {
+  const provider = createBotControllerProvider({ clock: () => 0 });
+  const ep = createMemoryEndpoint((msg, ctx) => {
+    if (msg.kind === 'bot.step') {
+      const k = Math.floor(msg.targetFrame / 4);
+      ctx.reply({
+        version: PROTOCOL_VERSION,
+        kind: 'bot.input',
+        seat: msg.seat,
+        generation: msg.generation,
+        targetFrame: msg.targetFrame,
+        pad: validPad({ buttons: k & 3, lx: (k * 7) % 60 }),
+      });
+    }
+  });
+  provider.assignSeat(0, { endpoint: ep.endpoint, observationSchema: LANE_PILOT_SCHEMA });
+  for (let f = 5; f <= 40; f++) {
+    provider.dispatch(0, { sourceFrame: f, targetFrame: f, observation: trackObs() });
+    provider.collect(0, f);
+  }
+  const replay = createReplayController(provider.exportTape());
+  // Out-of-bounds before firstFrame and after lastFrame
+  assert.equal(replay.padFor(0, 4), null);
+  assert.deepEqual(replay.padAt(0, 4), NEUTRAL_PAD);
+  assert.equal(replay.padFor(0, 41), null);
+  assert.deepEqual(replay.padAt(0, 41), NEUTRAL_PAD);
+  // Sequential forward, then rollback window, then random jumps
+  const queryOrder = [5, 6, 7, 8, 9, 10, 6, 7, 8, 39, 40, 12, 13, 25, 5, 40];
+  for (const f of queryOrder) {
+    const k = Math.floor(f / 4);
+    const expected = validPad({ buttons: k & 3, lx: (k * 7) % 60 });
+    assert.deepEqual(replay.padAt(0, f), expected);
+    assert.deepEqual(replay.padsForFrame(f)[0], expected);
+    assert.equal(replay.padFor(0, f)?.frame, f);
+    assert.deepEqual(replay.padFor(0, f)?.pad, expected);
+  }
+  void provider.close();
+});

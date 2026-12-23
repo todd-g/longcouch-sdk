@@ -74,11 +74,19 @@ export interface ReplayController {
   padsForFrame(frame: number): Partial<Record<Slot, Readonly<PadInput>>>;
 }
 
+interface IndexedTrack {
+  readonly firstFrame: number;
+  readonly lastFrame: number;
+  readonly changes: readonly RecordedInput[];
+  hint: number;
+}
+
 interface MutableSeatTrack {
   readonly seat: Slot;
   firstFrame: number;
   lastFrame: number;
   readonly changes: RecordedInput[];
+  hint: number;
 }
 
 const TAPE_LIMITS: ControlLimits = Object.freeze({
@@ -89,19 +97,29 @@ const TAPE_LIMITS: ControlLimits = Object.freeze({
   cStickMax: 32767,
 });
 
-function lookupTrack(
-  track: { firstFrame: number; lastFrame: number; changes: readonly RecordedInput[] },
-  frame: number,
-): RecordedInput | null {
-  if (!isFrameIndex(frame) || frame < track.firstFrame || frame > track.lastFrame || track.changes.length === 0) {
+function lookupChange(track: IndexedTrack, frame: number): RecordedInput | null {
+  const changes = track.changes;
+  const len = changes.length;
+  if (!isFrameIndex(frame) || frame < track.firstFrame || frame > track.lastFrame || len === 0) {
     return null;
   }
+  // O(1) fast path for sequential forward replay and adjacent rollback ticks.
+  let idx = track.hint;
+  if (idx >= len) idx = len - 1;
+  const cur = changes[idx]!;
+  if (cur.frame <= frame) {
+    if (idx + 1 >= len || changes[idx + 1]!.frame > frame) return cur;
+    if (idx + 2 >= len || changes[idx + 2]!.frame > frame) {
+      track.hint = idx + 1;
+      return changes[idx + 1]!;
+    }
+  }
   let lo = 0;
-  let hi = track.changes.length - 1;
+  let hi = len - 1;
   let best = 0;
   while (lo <= hi) {
     const mid = (lo + hi) >>> 1;
-    const entry = track.changes[mid]!;
+    const entry = changes[mid]!;
     if (entry.frame <= frame) {
       best = mid;
       lo = mid + 1;
@@ -109,7 +127,13 @@ function lookupTrack(
       hi = mid - 1;
     }
   }
-  const base = track.changes[best]!;
+  track.hint = best;
+  return changes[best]!;
+}
+
+function lookupTrack(track: IndexedTrack, frame: number): RecordedInput | null {
+  const base = lookupChange(track, frame);
+  if (base === null) return null;
   if (base.frame === frame) return base;
   return Object.freeze({
     seat: base.seat,
@@ -120,18 +144,23 @@ function lookupTrack(
   });
 }
 
-function freezeEntry(entry: RecordedInput): RecordedInput {
+function freezePad(pad: Readonly<PadInput>): Readonly<PadInput> {
+  if (pad === NEUTRAL_PAD) return NEUTRAL_PAD;
+  return Object.freeze({
+    buttons: pad.buttons,
+    lx: pad.lx,
+    ly: pad.ly,
+    cx: pad.cx,
+    cy: pad.cy,
+  });
+}
+
+function freezeEntry(entry: RecordedInput, reusedPad?: Readonly<PadInput>): RecordedInput {
   return Object.freeze({
     seat: entry.seat,
     frame: entry.frame,
     generation: entry.generation,
-    pad: Object.freeze({
-      buttons: entry.pad.buttons,
-      lx: entry.pad.lx,
-      ly: entry.pad.ly,
-      cx: entry.pad.cx,
-      cy: entry.pad.cy,
-    }),
+    pad: reusedPad ?? freezePad(entry.pad),
     source: entry.source,
   });
 }
@@ -151,59 +180,66 @@ export function createInputRecorder(): BotInputRecorder {
       if (entry.source !== 'bot' && !padEquals(entry.pad, NEUTRAL_PAD)) {
         throw new RangeError('Fallback input must be neutral');
       }
-      const clean = freezeEntry(entry);
-      const existingTrack = tracks.get(clean.seat);
+      const existingTrack = tracks.get(entry.seat);
       if (!existingTrack) {
+        const clean = freezeEntry(entry);
         tracks.set(clean.seat, {
           seat: clean.seat,
           firstFrame: clean.frame,
           lastFrame: clean.frame,
           changes: [clean],
+          hint: 0,
         });
         return clean;
       }
 
-      if (clean.frame <= existingTrack.lastFrame) {
-        const committed = lookupTrack(existingTrack, clean.frame);
+      if (entry.frame <= existingTrack.lastFrame) {
+        const committed = lookupTrack(existingTrack, entry.frame);
         if (!committed) {
-          throw new RangeError(`Cannot record frame ${clean.frame} before track start ${existingTrack.firstFrame}`);
+          throw new RangeError(`Cannot record frame ${entry.frame} before track start ${existingTrack.firstFrame}`);
         }
         if (
-          !padEquals(committed.pad, clean.pad) ||
-          committed.source !== clean.source ||
-          committed.generation !== clean.generation
+          !padEquals(committed.pad, entry.pad) ||
+          committed.source !== entry.source ||
+          committed.generation !== entry.generation
         ) {
-          throw new Error(`Committed input mismatch at seat ${clean.seat} frame ${clean.frame}`);
+          throw new Error(`Committed input mismatch at seat ${entry.seat} frame ${entry.frame}`);
         }
         return committed;
       }
 
-      if (clean.frame > existingTrack.lastFrame + 1) {
+      if (entry.frame > existingTrack.lastFrame + 1) {
         // A delta means "held" only across ticks that were actually sampled.
         // Encode a gap as one neutral run, regardless of how many ticks elapsed.
         const prior = existingTrack.changes[existingTrack.changes.length - 1]!;
         if (prior.source !== 'neutral-missing') {
           existingTrack.changes.push(
-            freezeEntry({
-              seat: clean.seat,
-              frame: existingTrack.lastFrame + 1,
-              generation: prior.generation,
-              source: 'neutral-missing',
-              pad: NEUTRAL_PAD,
-            }),
+            freezeEntry(
+              {
+                seat: entry.seat,
+                frame: existingTrack.lastFrame + 1,
+                generation: prior.generation,
+                source: 'neutral-missing',
+                pad: NEUTRAL_PAD,
+              },
+              NEUTRAL_PAD,
+            ),
           );
         }
       }
       const lastChange = existingTrack.changes[existingTrack.changes.length - 1]!;
-      existingTrack.lastFrame = clean.frame;
+      existingTrack.lastFrame = entry.frame;
       if (
-        !padEquals(lastChange.pad, clean.pad) ||
-        lastChange.source !== clean.source ||
-        lastChange.generation !== clean.generation
+        !padEquals(lastChange.pad, entry.pad) ||
+        lastChange.source !== entry.source ||
+        lastChange.generation !== entry.generation
       ) {
+        const clean = freezeEntry(entry);
         existingTrack.changes.push(clean);
+        existingTrack.hint = existingTrack.changes.length - 1;
+        return clean;
       }
-      return clean;
+      return freezeEntry(entry, lastChange.pad);
     },
 
     has(seat: Slot, frame: number): boolean {
@@ -336,10 +372,18 @@ export function parseTape(json: string, controls: ControlLimits = TAPE_LIMITS): 
 }
 
 export function createReplayController(tape: BotInputTape): ReplayController {
-  const bySeat = new Map<Slot, SeatInputTrack>();
+  const bySeat = new Map<Slot, IndexedTrack>();
+  const indexedTracks: { readonly seat: Slot; readonly track: IndexedTrack }[] = [];
   const seats: Slot[] = [];
   for (const track of tape.tracks) {
-    bySeat.set(track.seat, track);
+    const indexed: IndexedTrack = {
+      firstFrame: track.firstFrame,
+      lastFrame: track.lastFrame,
+      changes: track.changes,
+      hint: 0,
+    };
+    bySeat.set(track.seat, indexed);
+    indexedTracks.push({ seat: track.seat, track: indexed });
     seats.push(track.seat);
   }
   const frozenSeats = Object.freeze(seats);
@@ -353,13 +397,14 @@ export function createReplayController(tape: BotInputTape): ReplayController {
     },
     padAt(seat: Slot, frame: number): Readonly<PadInput> {
       const track = bySeat.get(seat);
-      return track ? (lookupTrack(track, frame)?.pad ?? NEUTRAL_PAD) : NEUTRAL_PAD;
+      return track ? (lookupChange(track, frame)?.pad ?? NEUTRAL_PAD) : NEUTRAL_PAD;
     },
     padsForFrame(frame: number): Partial<Record<Slot, Readonly<PadInput>>> {
       const pads: Partial<Record<Slot, Readonly<PadInput>>> = {};
-      for (const seat of frozenSeats) {
-        const entry = lookupTrack(bySeat.get(seat)!, frame);
-        if (entry) pads[seat] = entry.pad;
+      for (let i = 0; i < indexedTracks.length; i++) {
+        const item = indexedTracks[i]!;
+        const entry = lookupChange(item.track, frame);
+        if (entry) pads[item.seat] = entry.pad;
       }
       return pads;
     },

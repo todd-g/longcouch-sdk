@@ -795,24 +795,45 @@ export function createBotControllerProvider(options: BotProviderOptions = {}): B
     },
 
     collectFrame(targetFrame: number, targetSeats?: readonly Slot[]): CollectedFrame {
-      const list =
-        targetSeats ?? ALL_SEATS.filter((s) => seats[s].status !== 'unassigned' || recorder.has(s, targetFrame));
       const pads: Partial<Record<Slot, Readonly<PadInput>>> = {};
       const decisions: FrameDecision[] = [];
-      for (const seat of list) {
-        const decision = this.collect(seat, targetFrame);
-        pads[seat] = decision.pad;
-        decisions.push(decision);
+      if (targetSeats) {
+        for (let i = 0; i < targetSeats.length; i++) {
+          const seat = targetSeats[i]!;
+          const decision = this.collect(seat, targetFrame);
+          pads[seat] = decision.pad;
+          decisions.push(decision);
+        }
+      } else {
+        for (let i = 0; i < ALL_SEATS.length; i++) {
+          const seat = ALL_SEATS[i]!;
+          if (seats[seat].status === 'unassigned' && !recorder.has(seat, targetFrame)) continue;
+          const decision = this.collect(seat, targetFrame);
+          pads[seat] = decision.pad;
+          decisions.push(decision);
+        }
       }
       return Object.freeze({ frame: targetFrame, pads, decisions: Object.freeze(decisions) });
     },
 
     waitForFrame(targetFrame: number, targetSeats?: readonly Slot[]): Promise<void> {
       const list = targetSeats ?? ALL_SEATS;
-      const tracked = list
-        .map((seat) => requireSeat(seat))
-        .filter((state) => state.pending !== null && state.pending.targetFrame === targetFrame);
+      let tracked: MutableSeatState[] | null = null;
+      let maxDeadline = -Infinity;
+      for (let i = 0; i < list.length; i++) {
+        const state = requireSeat(list[i]!);
+        const p = state.pending;
+        if (p !== null && p.targetFrame === targetFrame) {
+          if (!closed && state.status === 'active' && p.accepted === null && p.rejectedReason === null && !p.late) {
+            if (p.deadlineAt > maxDeadline) maxDeadline = p.deadlineAt;
+            if (tracked === null) tracked = [state];
+            else tracked.push(state);
+          }
+        }
+      }
+      if (tracked === null || maxDeadline <= clock()) return Promise.resolve();
 
+      const pendingStates = tracked;
       const isSettled = (state: MutableSeatState): boolean => {
         if (closed || state.status !== 'active') return true;
         const p = state.pending;
@@ -821,17 +842,16 @@ export function createBotControllerProvider(options: BotProviderOptions = {}): B
       };
 
       const remainingWaitMs = (): number => {
-        let maxDeadline = -Infinity;
-        for (const state of tracked) {
+        let latest = -Infinity;
+        for (let i = 0; i < pendingStates.length; i++) {
+          const state = pendingStates[i]!;
           if (!isSettled(state) && state.pending) {
-            if (state.pending.deadlineAt > maxDeadline) maxDeadline = state.pending.deadlineAt;
+            if (state.pending.deadlineAt > latest) latest = state.pending.deadlineAt;
           }
         }
-        if (maxDeadline === -Infinity) return 0;
-        return Math.max(0, maxDeadline - clock());
+        if (latest === -Infinity) return 0;
+        return Math.max(0, latest - clock());
       };
-
-      if (tracked.every(isSettled) || remainingWaitMs() === 0) return Promise.resolve();
 
       return new Promise<void>((resolve) => {
         let timer: ReturnType<typeof setTimeout> | null = null;
@@ -845,15 +865,15 @@ export function createBotControllerProvider(options: BotProviderOptions = {}): B
             activeTimers.delete(timer);
             timer = null;
           }
-          for (const state of tracked) state.waiters.delete(check);
+          for (let i = 0; i < pendingStates.length; i++) pendingStates[i]!.waiters.delete(check);
           resolve();
         };
 
         const check = () => {
-          if (tracked.every(isSettled) || remainingWaitMs() === 0) finish();
+          if (pendingStates.every(isSettled) || remainingWaitMs() === 0) finish();
         };
 
-        for (const state of tracked) state.waiters.add(check);
+        for (let i = 0; i < pendingStates.length; i++) pendingStates[i]!.waiters.add(check);
         const waitMs = Math.ceil(remainingWaitMs());
         timer = setTimeout(finish, waitMs);
         activeTimers.add(timer);
