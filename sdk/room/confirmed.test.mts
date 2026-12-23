@@ -188,3 +188,102 @@ test('a clip saved now is told the last confirmed look, never a speculative one'
   journal.confirm(16);
   assert.deepEqual(journal.now(0), { kind: 'race', place: 2, of: 2 });
 });
+
+test('speculative restart rolled back preserves prior round timeline without duplicating earlier moments', () => {
+  const events: ConfirmedEvent[] = [];
+  const restartReader: GameReader = {
+    game: 'race',
+    signature: [],
+    observe: () => ({ phase: 'play' }),
+    watch(mem, seen, emit) {
+      const round = mem.u32(4);
+      const prevRound = seen.get('round');
+      if (prevRound !== undefined && round !== prevRound) return 'restart';
+      seen.set('round', round);
+      const leader = mem.u32(0);
+      if (seen.get('leader') !== leader) {
+        seen.set('leader', leader);
+        emit({ kind: 'lead', by: leader, on: null, n: round });
+      }
+    },
+  };
+  const journal = confirmedReader(restartReader, (e) => events.push(e));
+  const stepRange = (from: number, to: number, leader: number, round: number) => {
+    for (let f = from; f <= to; f++) journal.step(f, (a) => (a === 0 ? leader : round));
+  };
+
+  stepRange(1, 8, 0, 1);
+  journal.confirm(8);
+  stepRange(9, 16, 1, 1);
+  journal.confirm(16);
+  assert.equal(events.length, 2);
+
+  // Speculatively trigger a restart at frame 24 and a moment in the speculative round.
+  stepRange(17, 24, 2, 2);
+  stepRange(25, 32, 3, 2);
+  // Roll back to frame 20 (undoing the speculative restart at 24 and poll at 32).
+  stepRange(20, 24, 2, 1);
+  journal.confirm(24);
+  assert.deepEqual(
+    events.map(({ seq, frame, roundStart, event }) => [seq, frame, roundStart, 'by' in event ? event.by : null]),
+    [
+      [1, 8, 8, 0],
+      [2, 16, 8, 1],
+      [3, 24, 8, 2],
+    ],
+  );
+  // Now confirm a real restart at frame 32 and verify checkpoint/resume matches.
+  stepRange(25, 32, 0, 2);
+  journal.confirm(32);
+  assert.deepEqual(events.at(-1), {
+    seq: 4,
+    frame: 32,
+    roundStart: 32,
+    event: { kind: 'lead', by: 0, on: null, n: 2 },
+  });
+  const cp = journal.checkpoint();
+  assert.equal(cp.state.timeline.length, 1);
+  assert.equal(cp.state.startFrame, 32);
+});
+
+test('memory cache deduplicates reads across both inline slots and overflow map (>8 words)', () => {
+  const reads = new Map<number, number>();
+  const wideReader: GameReader = {
+    game: 'wide',
+    signature: [
+      [0x80000000, 1],
+      [0x80000004, 2],
+    ],
+    observe(mem) {
+      let sum = 0;
+      for (let i = 0; i < 16; i++) {
+        const addr = 0x80000000 + i * 4;
+        sum += mem.u32(addr) + mem.u16(addr) + mem.u8(addr + 3);
+      }
+      // Second pass over all 16 words must hit cache.
+      for (let i = 0; i < 16; i++) sum += mem.u32(0x80000000 + i * 4);
+      return sum > 0 ? { phase: 'play' } : { phase: 'idle' };
+    },
+    watch(mem, seen, emit) {
+      const marker = mem.u32(0x8000003c);
+      if (seen.get('m') !== marker) {
+        seen.set('m', marker);
+        emit({ kind: 'lap', by: 0, on: null, n: marker });
+      }
+    },
+  };
+  const events: ConfirmedEvent[] = [];
+  const journal = confirmedReader(wideReader, (e) => events.push(e));
+  for (let f = 1; f <= 8; f++) {
+    journal.step(f, (addr) => {
+      reads.set(addr, (reads.get(addr) ?? 0) + 1);
+      return ((addr - 0x80000000) >>> 2) + 1;
+    });
+  }
+  journal.confirm(8);
+  assert.equal(events.length, 1);
+  assert.equal(reads.size, 16);
+  for (const [addr, count] of reads) {
+    assert.equal(count, 1, `expected cached single read for 0x${addr.toString(16)}, got ${count}`);
+  }
+});

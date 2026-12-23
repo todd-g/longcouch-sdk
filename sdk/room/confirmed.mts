@@ -1,7 +1,12 @@
 export const RESULTS_EVERY_FRAMES = 8;
 import type { NoteState } from '../results/note.ts';
 import type { Read32 } from '../results/memory.ts';
-import { createResultsObserver, type ObserverState } from '../results/observer.ts';
+import {
+  createInternalResultsObserver,
+  createResultsObserver,
+  type LightObserverSnapshot,
+  type ObserverState,
+} from '../results/observer.ts';
 import type { GameReader, MomentDraft, ResultEvent } from '../results/types.ts';
 
 export type ConfirmedEvent = {
@@ -15,6 +20,19 @@ export type ConfirmedEvent = {
 
 export type ReaderCheckpoint = { game: string; through: number; seq: number; state: ObserverState };
 
+const EMPTY_RESULTS: readonly ResultEvent[] = Object.freeze([]);
+
+function validateResume(reader: GameReader, resume: ReaderCheckpoint): void {
+  if (
+    resume.game !== reader.game ||
+    !Number.isSafeInteger(resume.through) ||
+    resume.through < 0 ||
+    !Number.isSafeInteger(resume.seq) ||
+    resume.seq < 0
+  )
+    throw Error('Invalid reader checkpoint');
+}
+
 // The muted lab has one publisher per match. Frame is the boundary *after*
 // a tick. A step can repeat during rollback, but publication is irreversible.
 export function confirmedReader(
@@ -23,17 +41,131 @@ export function confirmedReader(
   resume?: ReaderCheckpoint,
   makeObserver = createResultsObserver,
 ) {
+  if (makeObserver === createResultsObserver) {
+    // Fast O(1) snapshot/rollback path: avoids O(timeline) object cloning on every 8-frame poll.
+    let results: ResultEvent[] | readonly ResultEvent[] = EMPTY_RESULTS;
+    const observer = createInternalResultsObserver(reader, (event) => {
+      if (results === EMPTY_RESULTS) results = [event];
+      else (results as ResultEvent[]).push(event);
+    });
+    if (resume) {
+      validateResume(reader, resume);
+      observer.restore(resume.state);
+    }
+    let committed = observer.snapshotLight();
+    let lastSnap = committed;
+    let through = resume?.through ?? 0;
+    let seq = resume?.seq ?? 0;
+    let head = through;
+    let correctedPolls = 0;
+    const pending = new Map<number, { state: LightObserverSnapshot; results: readonly ResultEvent[] }>();
+    return {
+      step(frame: number, read: Read32) {
+        if (!Number.isSafeInteger(frame) || frame > head + 1 || frame <= through)
+          throw Error('Discontinuous reader step ' + frame);
+        if (frame <= head) {
+          // Between two polls the observer has no new state to undo.
+          let lastState = committed;
+          let removed = false;
+          for (const [f, entry] of pending) {
+            if (f >= frame) {
+              pending.delete(f);
+              correctedPolls++;
+              removed = true;
+            } else {
+              lastState = entry.state;
+            }
+          }
+          if (removed) {
+            observer.restoreLight(lastState);
+            lastSnap = lastState;
+          }
+        }
+        head = frame;
+        if (frame % RESULTS_EVERY_FRAMES !== 0) return;
+        if (pending.size >= 4) throw Error('Observation history exhausted');
+        results = EMPTY_RESULTS;
+        observer.observe(frame, read);
+        const state = observer.snapshotLight(lastSnap);
+        lastSnap = state;
+        pending.set(frame, { state, results });
+      },
+      confirm(frame: number) {
+        if (!Number.isSafeInteger(frame) || frame < through || frame > head)
+          throw Error('Invalid confirmation ' + frame);
+        through = frame;
+        for (const [f, { state, results: pollResults }] of pending) {
+          if (f > through) break;
+          const first = state.startFrame === committed.startFrame ? committed.timelineLen : 0;
+          committed = state;
+          pending.delete(f);
+          const hasMoments = first < state.timelineLen;
+          const hasResults = pollResults.length > 0;
+          if (!hasMoments && !hasResults) continue;
+          // From the confirmed look itself, so every page hears the same number with the same moment.
+          const count = reader.views?.(state.seen) ?? null;
+          const hasViews = Number.isSafeInteger(count) && count! > 0;
+          const timeline = state.timelineRef;
+          for (let i = first; i < state.timelineLen; i++) {
+            const { f: offset, ...event } = timeline[i]!;
+            if (hasViews) {
+              publish({
+                seq: ++seq,
+                frame: state.startFrame + offset,
+                roundStart: state.startFrame,
+                event,
+                views: count!,
+              });
+            } else {
+              publish({
+                seq: ++seq,
+                frame: state.startFrame + offset,
+                roundStart: state.startFrame,
+                event,
+              });
+            }
+          }
+          for (let i = 0; i < pollResults.length; i++) {
+            const final = pollResults[i]!;
+            if (hasViews) {
+              publish({
+                seq: ++seq,
+                frame: final.frame,
+                roundStart: state.startFrame,
+                event: { kind: 'match.completed', result: final.result },
+                views: count!,
+              });
+            } else {
+              publish({
+                seq: ++seq,
+                frame: final.frame,
+                roundStart: state.startFrame,
+                event: { kind: 'match.completed', result: final.result },
+              });
+            }
+          }
+        }
+      },
+      checkpoint(): ReaderCheckpoint {
+        if (head !== through || pending.size) throw Error('Cannot transfer speculative observations');
+        return { game: reader.game, through, seq, state: observer.snapshot() };
+      },
+      now(port: number | null): NoteState | null {
+        if (!committed.armed || !reader.now) return null;
+        try {
+          return reader.now(committed.seen, port);
+        } catch {
+          return null;
+        }
+      },
+      status: () => ({ through, correctedPolls, armed: committed.armed, pending: pending.size }),
+    };
+  }
+
   let results: ResultEvent[] = [];
   const observer = makeObserver(reader, (event) => results.push(event));
   if (resume) {
-    if (
-      resume.game !== reader.game ||
-      !Number.isSafeInteger(resume.through) ||
-      resume.through < 0 ||
-      !Number.isSafeInteger(resume.seq) ||
-      resume.seq < 0
-    )
-      throw Error('Invalid reader checkpoint');
+    validateResume(reader, resume);
     observer.restore(resume.state);
   }
   let committed = observer.snapshot();
@@ -48,13 +180,18 @@ export function confirmedReader(
         throw Error('Discontinuous reader step ' + frame);
       if (frame <= head) {
         // Between two polls the observer has no new state to undo.
-        const before = pending.size;
-        for (const f of pending.keys())
+        let lastState = committed;
+        let removed = false;
+        for (const [f, entry] of pending) {
           if (f >= frame) {
             pending.delete(f);
             correctedPolls++;
+            removed = true;
+          } else {
+            lastState = entry.state;
           }
-        if (pending.size < before) observer.restore([...pending.values()].at(-1)?.state ?? committed);
+        }
+        if (removed) observer.restore(lastState);
       }
       head = frame;
       if (frame % RESULTS_EVERY_FRAMES !== 0) return;
