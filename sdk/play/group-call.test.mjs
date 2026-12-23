@@ -354,3 +354,55 @@ test('media lists live local and remote participants sorted by seat and updates 
   await tick();
   assert.deepEqual(b.call.media(), { live: false, participants: [] });
 });
+
+test('single-pass Map RTCStatsReport sampling tracks direct/relay routes and inbound deltas cleanly', async (t) => {
+  const { people, peers } = room(t);
+  const origGetStats = peers;
+  await Promise.all(people.map((p) => p.call.join()));
+  await tick();
+  // Swap getStats on seat 1's peer connections to return real Map-shaped RTCStatsReports
+  // with mixed direct and TURN relay routes + inbound drop counters.
+  const seat1Peers = origGetStats.filter((pc) => pc.local === people[0].localVideo.srcObject);
+  assert.equal(seat1Peers.length, 3);
+  seat1Peers.forEach((pc, idx) => {
+    pc.getStats = async () =>
+      new Map([
+        ['t', { type: 'transport', selectedCandidatePairId: 'p' }],
+        [
+          'p',
+          {
+            type: 'candidate-pair',
+            id: 'p',
+            localCandidateId: 'l',
+            remoteCandidateId: 'r',
+            state: 'succeeded',
+            nominated: true,
+            currentRoundTripTime: idx === 0 ? 0.16 : 0.02,
+          },
+        ],
+        ['l', { candidateType: idx === 0 ? 'relay' : 'host' }],
+        ['r', { candidateType: 'srflx' }],
+        ['out', { type: 'outbound-rtp', kind: 'video', timestamp: 2000, framesEncoded: 10, bytesSent: 9000, frameHeight: 180 }],
+        ['inv', { type: 'inbound-rtp', kind: 'video', framesDecoded: 25, framesDropped: 4, freezeCount: 1 }],
+        ['ina', { type: 'inbound-rtp', kind: 'audio', totalSamplesReceived: 32000, concealedSamples: 120 }],
+      ]);
+  });
+  // Trigger one scheduled sample by re-joining seat 4 or waiting? Keep fast: test via direct sampleCallReport.
+  const { sampleCallReport } = await import('./camera.mjs');
+  const seenRoutes = [];
+  let drops = 0;
+  for (const pc of seat1Peers) {
+    const rep = await pc.getStats();
+    const route = sampleCallReport(
+      rep,
+      null,
+      (row) => {
+        drops += row.framesDropped;
+      },
+      () => {},
+    );
+    seenRoutes.push(route);
+  }
+  assert.deepEqual(seenRoutes, ['relay', 'direct', 'direct']);
+  assert.equal(drops, 12);
+});
