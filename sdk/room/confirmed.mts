@@ -63,7 +63,7 @@ export function confirmedReader(
       step(frame: number, read: Read32) {
         if (!Number.isSafeInteger(frame) || frame > head + 1 || frame <= through)
           throw Error('Discontinuous reader step ' + frame);
-        if (frame <= head) {
+        if (frame <= head && pending.size > 0) {
           // Between two polls the observer has no new state to undo.
           let lastState = committed;
           let removed = false;
@@ -94,6 +94,7 @@ export function confirmedReader(
         if (!Number.isSafeInteger(frame) || frame < through || frame > head)
           throw Error('Invalid confirmation ' + frame);
         through = frame;
+        if (pending.size === 0) return;
         for (const [f, { state, results: pollResults }] of pending) {
           if (f > through) break;
           const first = state.startFrame === committed.startFrame ? committed.timelineLen : 0;
@@ -150,6 +151,12 @@ export function confirmedReader(
         if (head !== through || pending.size) throw Error('Cannot transfer speculative observations');
         return { game: reader.game, through, seq, state: observer.snapshot() };
       },
+      /**
+       * Where the match stands for the player at `port`, for a clip saved now
+       * (web/src/clip-notes): what the reader kept at the last confirmed look,
+       * never a speculative one. Null when no match is being watched or the
+       * reader can't say. Never throws.
+       */
       now(port: number | null): NoteState | null {
         if (!committed.armed || !reader.now) return null;
         try {

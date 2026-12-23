@@ -10,6 +10,7 @@ export const NOW = 'now:';
 
 /** Remove every key kept for `now` that starts with `prefix` (all of them by default). */
 export const forgetNow = (seen: Map<string, number>, prefix = NOW): void => {
+  if (seen.size === 0) return;
   // Deleting the key being visited is safe in a Map iteration.
   for (const key of seen.keys()) if (key.startsWith(prefix)) seen.delete(key);
 };

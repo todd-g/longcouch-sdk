@@ -204,10 +204,75 @@ export function distribution(values) {
 }
 export function comparisons() {
   const pending = new Map();
+  // 64-slot direct-mapped fast ring covers all live netplay leads (0..24+ frames)
+  // with zero per-frame object allocation and exact spillover to pending Map past 64 frames.
+  let slotFrame = null;
+  let slotSide = null;
+  let slotHash = null;
+  let slotCount = 0;
   const counts = { compared: 0, mismatches: 0, fullChecks: 0, fullMismatch: 0 };
+
+  function evictIfNeeded() {
+    if (pending.size + slotCount > 2048 && pending.size > 0) {
+      pending.delete(pending.keys().next().value);
+    }
+  }
+
   return {
     counts,
     record(side, frame, hash, full = false) {
+      if (!full && typeof frame === 'number' && Number.isSafeInteger(frame) && frame >= 0 && frame <= MAX_NUMERIC_COMPARE_FRAME) {
+        if (slotFrame === null) {
+          slotFrame = new Float64Array(64).fill(-1);
+          slotSide = new Array(64);
+          slotHash = new Array(64);
+        }
+        const idx = frame & 63;
+        const sf = slotFrame[idx];
+        if (sf === frame) {
+          if (slotSide[idx] === side) return;
+          slotFrame[idx] = -1;
+          const prevHash = slotHash[idx];
+          slotSide[idx] = undefined;
+          slotHash[idx] = undefined;
+          slotCount--;
+          counts.compared++;
+          if (prevHash !== hash) {
+            counts.mismatches++;
+            counts.firstMismatch = Math.min(counts.firstMismatch ?? frame, frame);
+          }
+          return;
+        }
+        const key = frame * 2;
+        if (pending.size > 0) {
+          const other = pending.get(key);
+          if (other) {
+            if (other.side === side) return;
+            pending.delete(key);
+            counts.compared++;
+            if (other.hash !== hash) {
+              counts.mismatches++;
+              counts.firstMismatch = Math.min(counts.firstMismatch ?? frame, frame);
+            }
+            return;
+          }
+        }
+        if (sf === -1) {
+          slotFrame[idx] = frame;
+          slotSide[idx] = side;
+          slotHash[idx] = hash;
+          slotCount++;
+          evictIfNeeded();
+          return;
+        }
+        pending.set(sf * 2, { side: slotSide[idx], hash: slotHash[idx] });
+        slotFrame[idx] = frame;
+        slotSide[idx] = side;
+        slotHash[idx] = hash;
+        evictIfNeeded();
+        return;
+      }
+
       const key =
         typeof frame === 'number' && Number.isSafeInteger(frame) && frame >= 0 && frame <= MAX_NUMERIC_COMPARE_FRAME
           ? frame * 2 + (full ? 1 : 0)
@@ -215,7 +280,7 @@ export function comparisons() {
       const other = pending.get(key);
       if (!other) {
         pending.set(key, { side, hash });
-        if (pending.size > 2048) pending.delete(pending.keys().next().value);
+        evictIfNeeded();
         return;
       }
       if (other.side === side) return;

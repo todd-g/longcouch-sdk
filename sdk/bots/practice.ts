@@ -39,14 +39,17 @@ export const noise = (seed: number, port: number, k: number): number => {
   return (h >>> 0) / 0x100000000;
 };
 
+const MASH_BUTTONS = [A, B, Z] as const;
+
 /** Steering that drifts smoothly between random targets, about every 1.5 s. */
 const wander = (seed: number, port: number, frame: number, amplitude: number): number => {
   const period = 90;
   const k = Math.floor(frame / period);
   const t = (frame % period) / period;
-  const at = (i: number) => (noise(seed, port, i) * 2 - 1) * amplitude;
+  const a0 = (noise(seed, port, k) * 2 - 1) * amplitude;
+  const a1 = (noise(seed, port, k + 1) * 2 - 1) * amplitude;
   const ease = (1 - Math.cos(Math.PI * t)) / 2;
-  return Math.round(at(k) + (at(k + 1) - at(k)) * ease);
+  return Math.round(a0 + (a1 - a0) * ease);
 };
 
 /** What `kind` presses on `port` at `frame`. 'none' and 'idle' press nothing. */
@@ -66,31 +69,32 @@ export const botInput = (kind: BotKind, port: number, frame: number, seed = 0): 
     case 'tap-a': {
       // A for 4 frames each 3/4 s, staggered by port so presses don't line up.
       const phase = (f + port * 11) % 45;
-      return phase < 4 ? { ...ZERO, buttons: A } : ZERO;
+      return phase < 4 ? { buttons: A, lx: 0, ly: 0, cx: 0, cy: 0 } : ZERO;
     }
     case 'mash': {
       // Press one of A, B, Z for 4 frames, let go for 4.
       const k = Math.floor(f / 8);
       if (f % 8 >= 4) return ZERO;
-      const pick = [A, B, Z][Math.floor(noise(seed, port, k) * 3)] ?? A;
-      return { ...ZERO, buttons: pick };
+      const pick = MASH_BUTTONS[Math.floor(noise(seed, port, k) * 3)] ?? A;
+      return { buttons: pick, lx: 0, ly: 0, cx: 0, cy: 0 };
     }
     case 'random': {
       // Buttons change every 9 frames and the stick every 14, so the hand
       // shifts at an uneven, human-ish cadence. Never Start (it pauses).
-      const b = (i: number) => noise(seed, port, Math.floor(f / 9) * 8 + i);
-      const s = (i: number) => noise(seed ^ 0x51ed, port, Math.floor(f / 14) * 4 + i);
+      const bBase = Math.floor(f / 9) * 8;
+      const sBase = Math.floor(f / 14) * 4;
+      const sSeed = seed ^ 0x51ed;
       let buttons = 0;
-      if (b(0) < 0.5) buttons |= A;
-      if (b(1) < 0.3) buttons |= B;
-      if (b(2) < 0.2) buttons |= Z;
-      if (b(3) < 0.1) buttons |= R;
-      if (b(4) < 0.05) buttons |= L;
-      const stick = s(0) < 0.7;
+      if (noise(seed, port, bBase) < 0.5) buttons |= A;
+      if (noise(seed, port, bBase + 1) < 0.3) buttons |= B;
+      if (noise(seed, port, bBase + 2) < 0.2) buttons |= Z;
+      if (noise(seed, port, bBase + 3) < 0.1) buttons |= R;
+      if (noise(seed, port, bBase + 4) < 0.05) buttons |= L;
+      const stick = noise(sSeed, port, sBase) < 0.7;
       return {
         buttons,
-        lx: stick ? Math.round((s(1) * 2 - 1) * N64_MAX) : 0,
-        ly: stick ? Math.round((s(2) * 2 - 1) * N64_MAX) : 0,
+        lx: stick ? Math.round((noise(sSeed, port, sBase + 1) * 2 - 1) * N64_MAX) : 0,
+        ly: stick ? Math.round((noise(sSeed, port, sBase + 2) * 2 - 1) * N64_MAX) : 0,
         cx: 0,
         cy: 0,
       };

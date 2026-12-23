@@ -235,3 +235,23 @@ test('comparisons numeric keying keeps tick/ram separate, evicts FIFO past 2048,
   assert.equal(d.worst, 20);
   assert.equal(d.overBudget, 2);
 });
+
+test('comparisons ring64 + spillover matches accurately across 0, 8, 24, and 100-frame leads', async () => {
+  const { comparisons } = await import('./metrics.mjs');
+  for (const lead of [0, 8, 24, 100]) {
+    const cmp = comparisons();
+    for (let f = 0; f < 300; f++) {
+      cmp.record(0, f, f === 150 ? 'bad-a' : 'h' + f, false);
+      if (f >= lead) {
+        const gf = f - lead;
+        cmp.record(1, gf, gf === 150 ? 'bad-b' : 'h' + gf, false);
+      }
+    }
+    for (let gf = 300 - lead; gf < 300; gf++) {
+      cmp.record(1, gf, gf === 150 ? 'bad-b' : 'h' + gf, false);
+    }
+    assert.equal(cmp.counts.compared, 300, `lead=${lead}`);
+    assert.equal(cmp.counts.mismatches, 1, `lead=${lead}`);
+    assert.equal(cmp.counts.firstMismatch, 150, `lead=${lead}`);
+  }
+});

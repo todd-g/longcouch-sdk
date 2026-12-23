@@ -206,7 +206,7 @@ interface MutableSeatState {
   disabledReason: string | null;
   readonly timedOutFrames: Set<number>;
   readonly stats: MutableStats;
-  readonly waiters: Set<() => void>;
+  waiters: Set<() => void> | null;
 }
 
 const ALL_SEATS: readonly Slot[] = [0, 1, 2, 3];
@@ -307,7 +307,7 @@ export function createBotControllerProvider(options: BotProviderOptions = {}): B
       disabledReason: null,
       timedOutFrames: new Set(),
       stats: createEmptyStats(),
-      waiters: new Set(),
+      waiters: null,
     };
   }
 
@@ -317,8 +317,9 @@ export function createBotControllerProvider(options: BotProviderOptions = {}): B
   }
 
   function notifyWaiters(state: MutableSeatState) {
-    if (state.waiters.size === 0) return;
-    for (const wake of state.waiters) wake();
+    const waiters = state.waiters;
+    if (waiters === null) return;
+    for (const wake of waiters) wake();
   }
 
   function commitDecision(
@@ -905,7 +906,14 @@ export function createBotControllerProvider(options: BotProviderOptions = {}): B
             activeTimers.delete(timer);
             timer = null;
           }
-          for (let i = 0; i < pendingStates.length; i++) pendingStates[i]!.waiters.delete(check);
+          for (let i = 0; i < pendingStates.length; i++) {
+            const st = pendingStates[i]!;
+            const w = st.waiters;
+            if (w !== null) {
+              w.delete(check);
+              if (w.size === 0) st.waiters = null;
+            }
+          }
           resolve();
         };
 
@@ -913,7 +921,11 @@ export function createBotControllerProvider(options: BotProviderOptions = {}): B
           if (pendingStates.every(isSettled) || remainingWaitMs() === 0) finish();
         };
 
-        for (let i = 0; i < pendingStates.length; i++) pendingStates[i]!.waiters.add(check);
+        for (let i = 0; i < pendingStates.length; i++) {
+          const st = pendingStates[i]!;
+          if (st.waiters === null) st.waiters = new Set();
+          st.waiters.add(check);
+        }
         const waitMs = Math.ceil(remainingWaitMs());
         timer = setTimeout(finish, waitMs);
         activeTimers.add(timer);

@@ -152,10 +152,17 @@ function cutUnits(text: string, length: number): string {
   return text.length > length && last >= 0xd800 && last <= 0xdbff ? cut.slice(0, -1) : cut;
 }
 
-const graphemes =
-  typeof Intl !== 'undefined' && typeof Intl.Segmenter === 'function'
-    ? new Intl.Segmenter(undefined, { granularity: 'grapheme' })
-    : null;
+let graphemes: Intl.Segmenter | null | undefined;
+
+function getGraphemes(): Intl.Segmenter | null {
+  if (graphemes === undefined) {
+    graphemes =
+      typeof Intl !== 'undefined' && typeof Intl.Segmenter === 'function'
+        ? new Intl.Segmenter(undefined, { granularity: 'grapheme' })
+        : null;
+  }
+  return graphemes;
+}
 
 /**
  * `text` cut to at most `length` units, never through the middle of what a person sees as one character:
@@ -163,10 +170,11 @@ const graphemes =
  */
 function cutText(text: string, length: number): string {
   if (text.length <= length) return text;
-  if (!graphemes) return cutUnits(text, length);
+  const seg = getGraphemes();
+  if (!seg) return cutUnits(text, length);
   // A little past the cut is enough to see whether a character straddles it.
   let end = 0;
-  for (const part of graphemes.segment(cutUnits(text, length + 32))) {
+  for (const part of seg.segment(cutUnits(text, length + 32))) {
     const next = part.index + part.segment.length;
     if (next > length) break;
     end = next;
