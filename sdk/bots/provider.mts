@@ -33,12 +33,12 @@ import {
   type Slot,
 } from './protocol.mts';
 import {
-  createInputRecorder,
   type BotInputRecorder,
   type BotInputTape,
   type InputSource,
   type RecordedInput,
 } from './replay.mts';
+import { createInternalInputRecorder, type InternalBotInputRecorder } from './recorder-core.mts';
 
 export type SeatStatus = 'unassigned' | 'active' | 'disabled' | 'crashed';
 
@@ -251,7 +251,13 @@ export function createBotControllerProvider(options: BotProviderOptions = {}): B
   const defaultMaxTimeouts = assertPositiveInt(options.maxConsecutiveTimeouts ?? 8, 'maxConsecutiveTimeouts');
   const defaultMaxInvalid = assertPositiveInt(options.maxConsecutiveInvalid ?? 8, 'maxConsecutiveInvalid');
   const bounds: ObservationBounds = resolveObservationBounds(options.observationBounds);
-  const recorder = options.recorder ?? createInputRecorder();
+  const internalRecorder: InternalBotInputRecorder | null = options.recorder ? null : createInternalInputRecorder();
+  const recorder: BotInputRecorder = options.recorder ?? {
+    record: internalRecorder!.record,
+    has: internalRecorder!.has,
+    padFor: internalRecorder!.padFor,
+    exportTape: internalRecorder!.exportTape,
+  };
 
   let closed = false;
   const pendingCleanups = new Set<Promise<void>>();
@@ -721,6 +727,10 @@ export function createBotControllerProvider(options: BotProviderOptions = {}): B
       }
 
       const commit = (pad: Readonly<PadInput>, source: InputSource, generation: number): FrameDecision => {
+        if (internalRecorder !== null) {
+          const savedPad = internalRecorder.recordTrusted(seat, targetFrame, generation, pad, source);
+          return Object.freeze({ seat, frame: targetFrame, generation, pad: savedPad, source, replayed: false });
+        }
         const recorded = recorder.record({ seat, frame: targetFrame, generation, pad, source });
         return Object.freeze({ ...recorded, replayed: false });
       };

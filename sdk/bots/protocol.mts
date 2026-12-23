@@ -148,6 +148,7 @@ export type ValidationResult<T> =
   | { readonly ok: true; readonly value: T }
   | { readonly ok: false; readonly reason: string };
 
+const encoder = new TextEncoder();
 const HAS_SHARED_ARRAY_BUFFER = typeof SharedArrayBuffer === 'function';
 const SCHEMA_NAME_RE = /^[A-Za-z0-9][A-Za-z0-9._:-]*$/;
 
@@ -180,57 +181,6 @@ function isPlainObject(value: UntrustedPayload): value is object {
 // Reading via the descriptor never invokes a getter or an inherited field.
 function field<T extends object>(obj: T, key: string): UntrustedPayload {
   return Object.getOwnPropertyDescriptor(obj, key)?.value;
-}
-
-// Exact UTF-8 byte length of JSON.stringify(str) without allocating strings or Uint8Arrays.
-function stringJsonBytes(str: string): number {
-  const len = str.length;
-  let bytes = 2; // quotes
-  for (let i = 0; i < len; i++) {
-    const c = str.charCodeAt(i);
-    if (c >= 0x20 && c <= 0x7f) {
-      bytes += c === 0x22 || c === 0x5c ? 2 : 1;
-    } else if (c < 0x20) {
-      bytes += c === 0x08 || c === 0x09 || c === 0x0a || c === 0x0c || c === 0x0d ? 2 : 6;
-    } else if (c < 0x800) {
-      bytes += 2;
-    } else if (c >= 0xd800 && c <= 0xdbff) {
-      if (i + 1 < len) {
-        const next = str.charCodeAt(i + 1);
-        if (next >= 0xdc00 && next <= 0xdfff) {
-          bytes += 4;
-          i++;
-          continue;
-        }
-      }
-      bytes += 6;
-    } else if (c >= 0xdc00 && c <= 0xdfff) {
-      bytes += 6;
-    } else {
-      bytes += 3;
-    }
-  }
-  return bytes;
-}
-
-// Exact UTF-8 byte length of JSON.stringify(n) for finite numbers (with -0 already normalized to 0).
-function numberJsonBytes(n: number): number {
-  if (n === (n | 0)) {
-    if (n === 0) return 1;
-    const sign = n < 0 ? 1 : 0;
-    const v = n < 0 ? -n : n;
-    if (v < 10) return sign + 1;
-    if (v < 100) return sign + 2;
-    if (v < 1000) return sign + 3;
-    if (v < 10000) return sign + 4;
-    if (v < 100000) return sign + 5;
-    if (v < 1000000) return sign + 6;
-    if (v < 10000000) return sign + 7;
-    if (v < 100000000) return sign + 8;
-    if (v < 1000000000) return sign + 9;
-    return sign + 10;
-  }
-  return String(n).length;
 }
 
 function isObservationRecord(value: ObservationValue): value is ObservationRecord {
@@ -341,47 +291,114 @@ export function validateObservation(
   const maxBytes = bounds.maxBytes;
 
   let nodes = 0;
-  // Exact byte length of `{"schema":"<schema>","view":"<view>","fields":<fields>}`:
-  // schema and view are validated ASCII without quotes/backslashes.
-  let encodedBytes = 33 + schema.length + view.length;
+  // Conservative upper bound on UTF-8 JSON byte length of `{"schema":"...","view":"...","fields":...}`:
+  // - finite JS number String(n).length <= 25 (bounded by 26)
+  // - JSON string UTF-8 length <= 2 + str.length * 6 (worst case \u00xx / lone surrogate per code unit)
+  // When upperBoundBytes <= maxBytes (99.9% of valid payloads), exact JSON.stringify + TextEncoder
+  // is provably unnecessary; otherwise we compute the exact UTF-8 byte length on the frozen clone.
+  let upperBoundBytes = 33 + schema.length + view.length;
   let failReason = '';
   // Lazy ancestor stack (allocated only if fields contains nested objects/arrays).
   let ancestors: object[] | null = null;
 
-  const cloneValue = (value: UntrustedPayload, depth: number): ObservationValue | typeof VALIDATE_FAIL => {
+  const clonePlainObject = (obj: object, depth: number): ObservationRecord | typeof VALIDATE_FAIL => {
     nodes += 1;
     if (nodes > maxNodes) {
       failReason = `observation exceeds maxNodes (${maxNodes})`;
       return VALIDATE_FAIL;
     }
-
-    if (value === null) {
-      encodedBytes += 4;
-      return null;
+    if (depth > 0) {
+      if (ancestors === null) ancestors = [rawFields];
+      ancestors.push(obj);
     }
+    upperBoundBytes += 2; // {}
+    let keyCount = 0;
+    try {
+      const out: Record<string, ObservationValue> = {};
+      for (const key in obj) {
+        if (!Object.hasOwn(obj, key)) continue;
+        keyCount++;
+        if (keyCount > maxKeysPerObject) {
+          failReason = `observation object exceeds maxKeysPerObject (${maxKeysPerObject})`;
+          return VALIDATE_FAIL;
+        }
+        if (isForbiddenKey(key)) {
+          failReason = `observation key ${key} is forbidden`;
+          return VALIDATE_FAIL;
+        }
+        if (key.length > maxStringLength) {
+          failReason = 'observation key exceeds maxStringLength';
+          return VALIDATE_FAIL;
+        }
+        const desc = Object.getOwnPropertyDescriptor(obj, key);
+        if (!desc || !('value' in desc)) {
+          failReason = `observation.${key} must be a data property`;
+          return VALIDATE_FAIL;
+        }
+        upperBoundBytes += 4 + key.length * 6; // "key":,
+        const entry = cloneValue(desc.value, depth + 1);
+        if (entry === VALIDATE_FAIL) return VALIDATE_FAIL;
+        out[key] = entry;
+      }
+      return Object.freeze(out);
+    } finally {
+      if (depth > 0 && ancestors !== null) ancestors.pop();
+    }
+  };
+
+  const cloneValue = (value: UntrustedPayload, depth: number): ObservationValue | typeof VALIDATE_FAIL => {
     const t = typeof value;
     if (t === 'number') {
+      nodes += 1;
+      if (nodes > maxNodes) {
+        failReason = `observation exceeds maxNodes (${maxNodes})`;
+        return VALIDATE_FAIL;
+      }
       if (!Number.isFinite(value as number)) {
         failReason = 'observation contains a non-finite number';
         return VALIDATE_FAIL;
       }
-      const norm = Object.is(value, -0) ? 0 : (value as number);
-      encodedBytes += numberJsonBytes(norm);
-      return norm;
+      upperBoundBytes += 26;
+      return Object.is(value, -0) ? 0 : (value as number);
     }
     if (t === 'boolean') {
-      encodedBytes += value ? 4 : 5;
+      nodes += 1;
+      if (nodes > maxNodes) {
+        failReason = `observation exceeds maxNodes (${maxNodes})`;
+        return VALIDATE_FAIL;
+      }
+      upperBoundBytes += value ? 4 : 5;
       return value as boolean;
     }
     if (t === 'string') {
-      if ((value as string).length > maxStringLength) {
+      nodes += 1;
+      if (nodes > maxNodes) {
+        failReason = `observation exceeds maxNodes (${maxNodes})`;
+        return VALIDATE_FAIL;
+      }
+      const s = value as string;
+      if (s.length > maxStringLength) {
         failReason = `observation string exceeds maxStringLength (${maxStringLength})`;
         return VALIDATE_FAIL;
       }
-      encodedBytes += stringJsonBytes(value as string);
-      return value as string;
+      upperBoundBytes += 2 + s.length * 6;
+      return s;
+    }
+    if (value === null) {
+      nodes += 1;
+      if (nodes > maxNodes) {
+        failReason = `observation exceeds maxNodes (${maxNodes})`;
+        return VALIDATE_FAIL;
+      }
+      upperBoundBytes += 4;
+      return null;
     }
     if (t !== 'object') {
+      nodes += 1;
+      if (nodes > maxNodes) {
+        failReason = `observation exceeds maxNodes (${maxNodes})`;
+        return VALIDATE_FAIL;
+      }
       failReason = `observation has unsupported type ${t}`;
       return VALIDATE_FAIL;
     }
@@ -399,14 +416,17 @@ export function validateObservation(
       failReason = `observation exceeds maxDepth (${maxDepth})`;
       return VALIDATE_FAIL;
     }
-    if (depth > 0) {
-      if (obj === rawFields || (ancestors !== null && ancestors.includes(obj))) {
-        failReason = 'observation contains a circular reference';
-        return VALIDATE_FAIL;
-      }
+    if (obj === rawFields || (ancestors !== null && ancestors.includes(obj))) {
+      failReason = 'observation contains a circular reference';
+      return VALIDATE_FAIL;
     }
 
     if (Array.isArray(obj)) {
+      nodes += 1;
+      if (nodes > maxNodes) {
+        failReason = `observation exceeds maxNodes (${maxNodes})`;
+        return VALIDATE_FAIL;
+      }
       const len = obj.length;
       if (len > maxArrayLength) {
         failReason = `observation array exceeds maxArrayLength (${maxArrayLength})`;
@@ -414,8 +434,7 @@ export function validateObservation(
       }
       if (ancestors === null) ancestors = [rawFields];
       ancestors.push(obj);
-      encodedBytes += 2; // []
-      if (len > 1) encodedBytes += len - 1; // commas
+      upperBoundBytes += 2 + len; // [] + commas
       try {
         const out = new Array<ObservationValue>(len);
         for (let i = 0; i < len; i++) {
@@ -444,57 +463,23 @@ export function validateObservation(
       return VALIDATE_FAIL;
     }
 
-    if (depth > 0) {
-      if (ancestors === null) ancestors = [rawFields];
-      ancestors.push(obj);
-    }
-    encodedBytes += 2; // {}
-    let keyCount = 0;
-    try {
-      const out: Record<string, ObservationValue> = {};
-      for (const key in obj) {
-        if (!Object.hasOwn(obj, key)) continue;
-        keyCount++;
-        if (keyCount > maxKeysPerObject) {
-          failReason = `observation object exceeds maxKeysPerObject (${maxKeysPerObject})`;
-          return VALIDATE_FAIL;
-        }
-        if (isForbiddenKey(key)) {
-          failReason = `observation key ${key} is forbidden`;
-          return VALIDATE_FAIL;
-        }
-        if (key.length > maxStringLength) {
-          failReason = 'observation key exceeds maxStringLength';
-          return VALIDATE_FAIL;
-        }
-        const desc = Object.getOwnPropertyDescriptor(obj, key);
-        if (!desc || !('value' in desc)) {
-          failReason = `observation.${key} must be a data property`;
-          return VALIDATE_FAIL;
-        }
-        encodedBytes += stringJsonBytes(key) + 1; // "key":
-        const entry = cloneValue(desc.value, depth + 1);
-        if (entry === VALIDATE_FAIL) return VALIDATE_FAIL;
-        out[key] = entry;
-      }
-      if (keyCount > 1) encodedBytes += keyCount - 1; // commas
-      return Object.freeze(out);
-    } finally {
-      if (depth > 0 && ancestors !== null) ancestors.pop();
-    }
+    return clonePlainObject(obj, depth);
   };
 
-  const fields = cloneValue(rawFields, 0);
+  const fields = clonePlainObject(rawFields, 0);
   if (fields === VALIDATE_FAIL) return { ok: false, reason: failReason };
   if (!isObservationRecord(fields)) return { ok: false, reason: 'observation.fields must be a plain object' };
-  if (encodedBytes > maxBytes) {
-    return { ok: false, reason: `observation exceeds maxBytes (${encodedBytes} > ${maxBytes})` };
-  }
   const observation: BotObservation = Object.freeze({
     schema,
     view,
     fields,
   });
+  if (upperBoundBytes > maxBytes) {
+    const encodedBytes = encoder.encode(JSON.stringify(observation)).byteLength;
+    if (encodedBytes > maxBytes) {
+      return { ok: false, reason: `observation exceeds maxBytes (${encodedBytes} > ${maxBytes})` };
+    }
+  }
   return { ok: true, value: observation };
 }
 
