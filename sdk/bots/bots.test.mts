@@ -868,3 +868,29 @@ test('replay controller handles sequential, rollback, out-of-range, and jumping 
   }
   void provider.close();
 });
+
+test('parseTape rejects extra pad keys, __proto__, non-neutral fallbacks, and out-of-range axes', () => {
+  const baseEntry = {
+    seat: 0,
+    frame: 0,
+    generation: 1,
+    source: 'bot',
+    pad: { buttons: 0, lx: 0, ly: 0, cx: 0, cy: 0 },
+  };
+  const wrap = (entry: unknown) =>
+    JSON.stringify({ version: PROTOCOL_VERSION, tracks: [{ seat: 0, firstFrame: 0, lastFrame: 0, changes: [entry] }] });
+
+  const ok = parseTape(wrap(baseEntry));
+  assert.equal(ok.tracks[0]?.changes[0]?.pad, NEUTRAL_PAD);
+
+  assert.throws(() => parseTape(wrap({ ...baseEntry, pad: { ...baseEntry.pad, extra: 1 } })));
+  assert.throws(() =>
+    parseTape(
+      '{"version":1,"tracks":[{"seat":0,"firstFrame":0,"lastFrame":0,"changes":[{"seat":0,"frame":0,"generation":1,"source":"bot","pad":{"buttons":0,"lx":0,"ly":0,"cx":0,"__proto__":0}}]}]}',
+    ),
+  );
+  assert.throws(() =>
+    parseTape(wrap({ ...baseEntry, source: 'neutral-timeout', pad: { buttons: 1, lx: 0, ly: 0, cx: 0, cy: 0 } })),
+  );
+  assert.throws(() => parseTape(wrap({ ...baseEntry, pad: { buttons: 0, lx: 99999, ly: 0, cx: 0, cy: 0 } })));
+});

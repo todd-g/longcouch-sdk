@@ -9,7 +9,6 @@ import {
   isFrameIndex,
   isSlot,
   padEquals,
-  validatePadInput,
   type ControlLimits,
   type PadInput,
   type Slot,
@@ -135,6 +134,69 @@ export function serializeTape(tape: BotInputTape): string {
 
 const MAX_TAPE_JSON_BYTES = 16 * 1024 * 1024;
 
+// Fast validator for freshly JSON.parse()'d pad objects (guaranteed plain own data properties).
+function validateParsedPad(raw: unknown, controls: ControlLimits): Readonly<PadInput> {
+  if (typeof raw !== 'object' || raw === null || Array.isArray(raw)) {
+    throw new RangeError('Invalid recorded pad: pad must be a plain object');
+  }
+  if (Object.keys(raw).length !== 5) {
+    throw new RangeError('Invalid recorded pad: pad must contain exactly buttons, lx, ly, cx, cy');
+  }
+  const rec = raw as Record<string, unknown>;
+  if (
+    !Object.hasOwn(rec, 'buttons') ||
+    !Object.hasOwn(rec, 'lx') ||
+    !Object.hasOwn(rec, 'ly') ||
+    !Object.hasOwn(rec, 'cx') ||
+    !Object.hasOwn(rec, 'cy')
+  ) {
+    throw new RangeError('Invalid recorded pad: missing pad field');
+  }
+  const buttons = rec.buttons;
+  const lx = rec.lx;
+  const ly = rec.ly;
+  const cx = rec.cx;
+  const cy = rec.cy;
+  if (
+    typeof buttons !== 'number' ||
+    typeof lx !== 'number' ||
+    typeof ly !== 'number' ||
+    typeof cx !== 'number' ||
+    typeof cy !== 'number'
+  ) {
+    throw new RangeError('Invalid recorded pad: pad fields must be numbers');
+  }
+  if (
+    !Number.isInteger(buttons) ||
+    !Number.isInteger(lx) ||
+    !Number.isInteger(ly) ||
+    !Number.isInteger(cx) ||
+    !Number.isInteger(cy)
+  ) {
+    throw new RangeError('Invalid recorded pad: pad fields must be finite integers');
+  }
+  if (buttons < 0 || buttons > 0xffffffff) {
+    throw new RangeError('Invalid recorded pad: buttons out of unsigned 32-bit range');
+  }
+  if ((buttons & controls.buttonMask) >>> 0 !== buttons >>> 0) {
+    throw new RangeError('Invalid recorded pad: buttons includes disallowed bits outside buttonMask');
+  }
+  if (lx < controls.stickMin || lx > controls.stickMax || ly < controls.stickMin || ly > controls.stickMax) {
+    throw new RangeError('Invalid recorded pad: main stick axis out of legal range');
+  }
+  if (cx < controls.cStickMin || cx > controls.cStickMax || cy < controls.cStickMin || cy > controls.cStickMax) {
+    throw new RangeError('Invalid recorded pad: c-stick axis out of legal range');
+  }
+  if (buttons === 0 && lx === 0 && ly === 0 && cx === 0 && cy === 0) return NEUTRAL_PAD;
+  return Object.freeze({
+    buttons: buttons === 0 ? 0 : buttons,
+    lx: lx === 0 ? 0 : lx,
+    ly: ly === 0 ? 0 : ly,
+    cx: cx === 0 ? 0 : cx,
+    cy: cy === 0 ? 0 : cy,
+  });
+}
+
 export function parseTape(json: string, controls: ControlLimits = TAPE_LIMITS): BotInputTape {
   if (typeof json !== 'string' || json.length === 0 || json.length > MAX_TAPE_JSON_BYTES) {
     throw new RangeError('Invalid tape JSON size');
@@ -149,13 +211,15 @@ export function parseTape(json: string, controls: ControlLimits = TAPE_LIMITS): 
   const seenSeats = new Set<Slot>();
   const tracks: SeatInputTrack[] = [];
   const rawTracks: readonly unknown[] = raw.tracks;
-  for (const t of rawTracks) {
+  for (let ti = 0; ti < rawTracks.length; ti++) {
+    const t = rawTracks[ti];
     if (typeof t !== 'object' || t === null || Array.isArray(t)) {
       throw new TypeError('Track must be an object');
     }
     if (!('seat' in t) || !isSlot(t.seat) || seenSeats.has(t.seat))
       throw new RangeError('Invalid or duplicate track seat');
-    seenSeats.add(t.seat);
+    const seat = t.seat;
+    seenSeats.add(seat);
     if (
       !('firstFrame' in t) ||
       !('lastFrame' in t) ||
@@ -165,62 +229,55 @@ export function parseTape(json: string, controls: ControlLimits = TAPE_LIMITS): 
     ) {
       throw new RangeError('Invalid track frame bounds');
     }
+    const firstFrame = t.firstFrame;
+    const lastFrame = t.lastFrame;
     if (!('changes' in t) || !Array.isArray(t.changes) || t.changes.length === 0) {
       throw new RangeError('Track changes must be a non-empty array');
     }
-    const changes: RecordedInput[] = [];
-    let prevFrame = -1;
     const rawChanges: readonly unknown[] = t.changes;
-    for (const c of rawChanges) {
+    const changes = new Array<RecordedInput>(rawChanges.length);
+    let prevFrame = -1;
+    for (let ci = 0; ci < rawChanges.length; ci++) {
+      const c = rawChanges[ci];
       if (typeof c !== 'object' || c === null || Array.isArray(c)) {
         throw new TypeError('Change entry must be an object');
       }
-      if (!('seat' in c) || c.seat !== t.seat) throw new RangeError('Change seat mismatch');
-      if (
-        !('frame' in c) ||
-        !isFrameIndex(c.frame) ||
-        c.frame <= prevFrame ||
-        c.frame < t.firstFrame ||
-        c.frame > t.lastFrame
-      ) {
+      const rec = c as Record<string, unknown>;
+      if (rec.seat !== seat) throw new RangeError('Change seat mismatch');
+      const frame = rec.frame;
+      if (!isFrameIndex(frame) || frame <= prevFrame || frame < firstFrame || frame > lastFrame) {
         throw new RangeError('Change frames must be strictly increasing within track bounds');
       }
-      if (
-        !('generation' in c) ||
-        typeof c.generation !== 'number' ||
-        !Number.isSafeInteger(c.generation) ||
-        c.generation < 0
-      ) {
+      const generation = rec.generation;
+      if (typeof generation !== 'number' || !Number.isSafeInteger(generation) || generation < 0) {
         throw new RangeError('Invalid change generation');
       }
-      if (!('source' in c) || typeof c.source !== 'string' || !isInputSource(c.source)) {
+      const source = rec.source;
+      if (typeof source !== 'string' || (source !== 'bot' && !isInputSource(source))) {
         throw new RangeError('Invalid change source');
       }
-      if (!('pad' in c)) throw new RangeError('Missing recorded pad');
-      const padResult = validatePadInput(c.pad, controls);
-      if (!padResult.ok) throw new RangeError(`Invalid recorded pad: ${padResult.reason}`);
-      if (c.source !== 'bot' && !padEquals(padResult.value, NEUTRAL_PAD)) {
+      if (!Object.hasOwn(rec, 'pad')) throw new RangeError('Missing recorded pad');
+      const pad = validateParsedPad(rec.pad, controls);
+      if (source !== 'bot' && pad !== NEUTRAL_PAD) {
         throw new RangeError('Fallback input must be neutral');
       }
-      prevFrame = c.frame;
-      changes.push(
-        Object.freeze({
-          seat: t.seat,
-          frame: c.frame,
-          generation: c.generation,
-          pad: padResult.value,
-          source: c.source,
-        }),
-      );
+      prevFrame = frame;
+      changes[ci] = Object.freeze({
+        seat,
+        frame,
+        generation,
+        pad,
+        source: source as InputSource,
+      });
     }
-    if (changes[0]!.frame !== t.firstFrame) {
+    if (changes[0]!.frame !== firstFrame) {
       throw new RangeError('First change must match track firstFrame');
     }
     tracks.push(
       Object.freeze({
-        seat: t.seat,
-        firstFrame: t.firstFrame,
-        lastFrame: t.lastFrame,
+        seat,
+        firstFrame,
+        lastFrame,
         changes: Object.freeze(changes),
       }),
     );

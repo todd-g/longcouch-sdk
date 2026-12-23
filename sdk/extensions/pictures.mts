@@ -115,9 +115,9 @@ export interface PictureSurface {
 
 /** A texture's name: FNV-1a over its RGBA8 bytes. The same on every device, for the same game. */
 export function pixelHash(data: ArrayLike<number>): string {
-  let h = 2166136261;
-  for (let i = 0; i < data.length; i++) h = Math.imul(h ^ data[i]!, 16777619) >>> 0;
-  return h.toString(16).padStart(8, '0');
+  let h = 2166136261 | 0;
+  for (let i = 0, len = data.length; i < len; i++) h = Math.imul(h ^ data[i]!, 16777619);
+  return (h >>> 0).toString(16).padStart(8, '0');
 }
 
 const MAX_ASKS = 4;

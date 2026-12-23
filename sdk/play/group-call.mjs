@@ -1,12 +1,12 @@
 // One capture per player. Only signaling travels through the room's existing
 // ordered channels. Each opted-in pair gets its own direct media connection.
-import { selectedRoute } from './routes.mjs';
 import {
   cameraControl,
   cameraConstraints,
   captureMedia,
   captureErrorMessage,
   receiveOnlyControl,
+  sampleCallReport,
   validCallSdp,
   validTier,
   watchRemoteVideo,
@@ -17,6 +17,11 @@ const liveTrack = (stream, kind) =>
   stream?.getTracks?.().find((t) => t.kind === kind && t.readyState === 'live') ?? null;
 const maxSdp = 32768;
 const validSdp = (sdp) => validCallSdp(sdp, maxSdp);
+function addDelta(counters, last, key, n) {
+  if (!Number.isFinite(n)) return;
+  counters[key] = (counters[key] ?? 0) + Math.max(0, n - (last[key] ?? 0));
+  last[key] = n;
+}
 export function createGroupCall({
   seat,
   send,
@@ -152,27 +157,23 @@ export function createGroupCall({
     try {
       const report = await link.pc.getStats();
       if (p.link !== link) return;
-      link.path = selectedRoute(report);
-      link.videoLink?.observe(report);
-      // Accumulate deltas to retain history when a player leaves or rejoins.
-      const add = (key, n) => {
-        if (!Number.isFinite(n)) return;
-        counters[key] = (counters[key] ?? 0) + Math.max(0, n - (link.last[key] ?? 0));
-        link.last[key] = n;
-      };
+      const last = link.last;
       let decodedVideoFrames;
-      for (const row of report.values()) {
-        if (row.type !== 'inbound-rtp') continue;
-        if (row.kind === 'video') {
+      // Accumulate deltas to retain history when a player leaves or rejoins.
+      link.path = sampleCallReport(
+        report,
+        link.videoLink,
+        (row) => {
           decodedVideoFrames = row.framesDecoded;
-          add('callVideoFrames', row.framesDecoded);
-          add('callVideoDrops', row.framesDropped);
-          add('callVideoFreezes', row.freezeCount);
-        } else if (row.kind === 'audio') {
-          add('callAudioSamples', row.totalSamplesReceived);
-          add('callAudioConcealed', row.concealedSamples);
-        }
-      }
+          addDelta(counters, last, 'callVideoFrames', row.framesDecoded);
+          addDelta(counters, last, 'callVideoDrops', row.framesDropped);
+          addDelta(counters, last, 'callVideoFreezes', row.freezeCount);
+        },
+        (row) => {
+          addDelta(counters, last, 'callAudioSamples', row.totalSamplesReceived);
+          addDelta(counters, last, 'callAudioConcealed', row.concealedSamples);
+        },
+      );
       if (watchRemoteVideo((link.videoWatch ??= {}), p.video, decodedVideoFrames, () => play(p), link.blocked)) {
         counters.callVideoRecoveries = (counters.callVideoRecoveries ?? 0) + 1;
       }

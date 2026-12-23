@@ -231,6 +231,16 @@ export function cameraControl(track, group = false, { floorTier = 0 } = {}) {
         remote = level;
         link.update();
       },
+      observeParsed(rttMs, outbound, extraOutbound) {
+        link.fps = link.kbps = link.height = undefined;
+        if (extraOutbound !== null) {
+          for (let i = 0; i < extraOutbound.length; i++) {
+            previous = processOutbound(link, extraOutbound[i], rttMs, target, previous);
+          }
+        } else if (outbound !== null) {
+          previous = processOutbound(link, outbound, rttMs, target, previous);
+        }
+      },
       observe(report) {
         link.fps = link.kbps = link.height = undefined;
         let selectedId;
@@ -396,4 +406,113 @@ export function watchRemoteVideo(state, video, framesDecoded, play, blocked = fa
     state.stallTicks = 0;
   }
   return false;
+}
+
+function classifyPairRoute(report, pair) {
+  const localKind = report.get(pair?.localCandidateId)?.candidateType;
+  if (localKind === 'relay') return 2;
+  const remoteKind = report.get(pair?.remoteCandidateId)?.candidateType;
+  if (remoteKind === 'relay') return 2;
+  const localDirect = localKind === 'host' || localKind === 'srflx' || localKind === 'prflx';
+  const remoteDirect = remoteKind === 'host' || remoteKind === 'srflx' || remoteKind === 'prflx';
+  return localDirect && remoteDirect ? 1 : 0;
+}
+
+// Single-pass RTCStatsReport inspector for call.mjs and group-call.mjs:
+// computes selected route, feeds outbound videoLink congestion tracking, and dispatches inbound-rtp rows in one scan.
+export function sampleCallReport(report, videoLink, onInboundVideo, onInboundAudio) {
+  if (!report?.values) return 'unknown';
+  const hasGet = typeof report.get === 'function';
+  let transportFound = false;
+  let transportDirect = true;
+  let transportRelay = false;
+  let selectedFound = false;
+  let selectedDirect = true;
+  let selectedRelay = false;
+  let nominatedPair = null;
+  let nominatedCount = 0;
+
+  let selectedId;
+  let selectedRtt;
+  let fallbackRtt;
+  let outbound = null;
+  let extraOutbound = null;
+
+  for (const row of report.values()) {
+    const type = row.type;
+    if (type === 'inbound-rtp') {
+      if (row.kind === 'video') onInboundVideo(row);
+      else if (row.kind === 'audio') onInboundAudio(row);
+    } else if (type === 'transport') {
+      const id = row.selectedCandidatePairId;
+      if (id) {
+        if (selectedId === undefined) {
+          selectedId = id;
+          if (hasGet) {
+            const pair = report.get(id);
+            if (pair && Number.isFinite(pair.currentRoundTripTime)) {
+              selectedRtt = pair.currentRoundTripTime * 1000;
+            }
+          }
+        }
+        if (hasGet) {
+          transportFound = true;
+          if (!transportRelay) {
+            const cls = classifyPairRoute(report, report.get(id));
+            if (cls === 2) transportRelay = true;
+            else if (cls === 0) transportDirect = false;
+          }
+        }
+      }
+    } else if (type === 'candidate-pair') {
+      if (hasGet && !transportFound) {
+        if (row.selected === true) {
+          selectedFound = true;
+          if (!selectedRelay) {
+            const cls = classifyPairRoute(report, row);
+            if (cls === 2) selectedRelay = true;
+            else if (cls === 0) selectedDirect = false;
+          }
+        } else if (!selectedFound && row.nominated && row.state === 'succeeded') {
+          nominatedCount++;
+          if (nominatedCount === 1) nominatedPair = row;
+        }
+      }
+      if (selectedRtt === undefined && Number.isFinite(row.currentRoundTripTime)) {
+        if (selectedId && row.id === selectedId) {
+          selectedRtt = row.currentRoundTripTime * 1000;
+        } else if (row.state === 'succeeded' && (row.nominated || row.selected)) {
+          fallbackRtt = row.currentRoundTripTime * 1000;
+        }
+      }
+    } else if (videoLink && type === 'outbound-rtp' && row.kind === 'video') {
+      if (outbound === null) outbound = row;
+      else {
+        if (extraOutbound === null) extraOutbound = [outbound];
+        extraOutbound.push(row);
+      }
+    }
+  }
+
+  if (videoLink) {
+    if (selectedId !== undefined && selectedRtt === undefined && !hasGet) {
+      for (const row of report.values()) {
+        if (row.type === 'candidate-pair' && row.id === selectedId && Number.isFinite(row.currentRoundTripTime)) {
+          selectedRtt = row.currentRoundTripTime * 1000;
+          break;
+        }
+      }
+    }
+    const rttMs = selectedRtt !== undefined ? selectedRtt : fallbackRtt;
+    videoLink.observeParsed(rttMs, outbound, extraOutbound);
+  }
+
+  if (!hasGet) return 'unknown';
+  if (transportFound) return transportRelay ? 'relay' : transportDirect ? 'direct' : 'unknown';
+  if (selectedFound) return selectedRelay ? 'relay' : selectedDirect ? 'direct' : 'unknown';
+  if (nominatedCount === 1) {
+    const cls = classifyPairRoute(report, nominatedPair);
+    return cls === 2 ? 'relay' : cls === 1 ? 'direct' : 'unknown';
+  }
+  return 'unknown';
 }

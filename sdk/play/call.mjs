@@ -1,12 +1,13 @@
 // One instance per paired game channel. Only invitations and complete descriptions
 // cross that channel. No camera, mic or RTCPeerConnection until a local Join.
-import { selectedRoute, routeCounts } from './routes.mjs';
+import { routeCounts } from './routes.mjs';
 import {
   cameraControl,
   cameraConstraints as video,
   captureMedia,
   captureErrorMessage,
   receiveOnlyControl,
+  sampleCallReport,
   validCallSdp,
   validTier,
   watchRemoteVideo,
@@ -107,25 +108,21 @@ export function createCall({
     try {
       const report = await s.pc.getStats();
       if (current !== s) return;
-      s.path = selectedRoute(report);
-      s.videoLink?.observe(report);
       let decodedVideoFrames;
-      for (const row of report.values()) {
-        if (row.type !== 'inbound-rtp') continue;
-        if (row.kind === 'video') {
+      s.path = sampleCallReport(
+        report,
+        s.videoLink,
+        (row) => {
           decodedVideoFrames = row.framesDecoded;
-          Object.assign(counters, {
-            callVideoFrames: row.framesDecoded ?? 0,
-            callVideoDrops: row.framesDropped ?? 0,
-            callVideoFreezes: row.freezeCount ?? 0,
-          });
-        }
-        if (row.kind === 'audio')
-          Object.assign(counters, {
-            callAudioSamples: row.totalSamplesReceived ?? 0,
-            callAudioConcealed: row.concealedSamples ?? 0,
-          });
-      }
+          counters.callVideoFrames = row.framesDecoded ?? 0;
+          counters.callVideoDrops = row.framesDropped ?? 0;
+          counters.callVideoFreezes = row.freezeCount ?? 0;
+        },
+        (row) => {
+          counters.callAudioSamples = row.totalSamplesReceived ?? 0;
+          counters.callAudioConcealed = row.concealedSamples ?? 0;
+        },
+      );
       if (watchRemoteVideo((s.videoWatch ??= {}), remoteVideo, decodedVideoFrames, play, s.needsPlay)) {
         counters.callVideoRecoveries = (counters.callVideoRecoveries ?? 0) + 1;
       }
