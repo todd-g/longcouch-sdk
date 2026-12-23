@@ -176,7 +176,35 @@ function cutText(text: string, length: number): string {
 
 function cleanText(value: unknown): string | null {
   if (typeof value !== 'string') return null;
-  const trimmed = cutUnits(value, MAX_TEXT_SCAN).replace(/[\r\n\t]+/g, ' ').replace(/\s+/g, ' ').trim();
+  const len = value.length;
+  if (len === 0) return null;
+  // Fast path: already-clean printable ASCII within MAX_TEXT_LEN with no leading,
+  // trailing, or repeated spaces needs no regex or grapheme segmentation.
+  if (len <= MAX_TEXT_LEN) {
+    const first = value.charCodeAt(0);
+    const last = value.charCodeAt(len - 1);
+    if (first > 0x20 && first <= 0x7e && last > 0x20 && last <= 0x7e) {
+      let clean = true;
+      let prevSpace = false;
+      for (let i = 1; i < len - 1; i++) {
+        const c = value.charCodeAt(i);
+        if (c === 0x20) {
+          if (prevSpace) {
+            clean = false;
+            break;
+          }
+          prevSpace = true;
+        } else if (c < 0x20 || c > 0x7e) {
+          clean = false;
+          break;
+        } else {
+          prevSpace = false;
+        }
+      }
+      if (clean) return value;
+    }
+  }
+  const trimmed = cutUnits(value, MAX_TEXT_SCAN).replace(/\s+/g, ' ').trim();
   if (!trimmed) return null;
   return cutText(trimmed, MAX_TEXT_LEN) || null;
 }
@@ -201,11 +229,19 @@ function frozenCopy(value: unknown, depth = 0): unknown {
   if (value === null || typeof value === 'string' || typeof value === 'boolean') return value;
   if (typeof value === 'number') return Number.isFinite(value) ? value : null;
   if (typeof value !== 'object' || depth > 12) return null;
-  if (Array.isArray(value)) return Object.freeze(value.map((item) => frozenCopy(item, depth + 1)));
+  if (Array.isArray(value)) {
+    const len = value.length;
+    const copy = new Array<unknown>(len);
+    for (let i = 0; i < len; i++) copy[i] = frozenCopy(value[i], depth + 1);
+    return Object.freeze(copy);
+  }
   const proto = Object.getPrototypeOf(value);
   if (proto !== Object.prototype && proto !== null) return null;
   const out: Record<string, unknown> = {};
-  for (const key of Object.keys(value)) out[key] = frozenCopy((value as Record<string, unknown>)[key], depth + 1);
+  const rec = value as Record<string, unknown>;
+  for (const key in rec) {
+    if (Object.hasOwn(rec, key)) out[key] = frozenCopy(rec[key], depth + 1);
+  }
   return Object.freeze(out);
 }
 
@@ -244,8 +280,8 @@ export function cleanCardAsk(
     if (!Array.isArray(rawShow)) return null;
     const length: unknown = rawShow.length;
     if (typeof length !== 'number' || !Number.isSafeInteger(length) || length < 1 || length > CARD_MAX_FACES) return null;
-    const seats = new Set<number>();
-    const show: Array<Readonly<{ seat: number; source: 'snap'; label: string | null }>> = [];
+    let seatMask = 0;
+    const show: Array<Readonly<{ seat: number; source: 'snap'; label: string | null }>> = new Array(length);
     for (let i = 0; i < length; i++) {
       const face: unknown = rawShow[i];
       if (!isRecord(face)) return null;
@@ -254,8 +290,10 @@ export function cleanCardAsk(
       const rawLabel = face.label;
       if (rawSource !== 'snap') return null;
       const seat = validPort(rawSeat);
-      if (seat === null || seats.has(seat)) return null;
-      seats.add(seat);
+      if (seat === null) return null;
+      const bit = 1 << seat;
+      if ((seatMask & bit) !== 0) return null;
+      seatMask |= bit;
       // Left out is fine; given, it has to be words.
       let label: string | null = null;
       if (rawLabel !== undefined) {
@@ -264,7 +302,7 @@ export function cleanCardAsk(
         label = cutText(clean, CARD_LABEL_LEN).trimEnd();
         if (!label) return null;
       }
-      show.push(Object.freeze({ seat, source: 'snap' as const, label }));
+      show[i] = Object.freeze({ seat, source: 'snap' as const, label });
     }
 
     let words = '';
@@ -323,12 +361,24 @@ export function createMomentPlugins(options: MomentPluginHostOptions) {
   } = options;
 
   const plugins = new Map<string, MomentPlugin>();
+  // Immutable snapshot rebuilt only when plugins are registered or retired,
+  // preserving iteration-snapshot semantics with zero per-moment array copies.
+  let pluginSnapshot: readonly (readonly [string, MomentPlugin])[] = [];
+  let snapshotDirty = false;
   let closed = false;
   let lastSeq = 0;
   let roundStart = -1;
   let faults = 0;
   let delivered = 0;
   let actions = 0;
+
+  function getPluginSnapshot(): readonly (readonly [string, MomentPlugin])[] {
+    if (snapshotDirty) {
+      pluginSnapshot = Array.from(plugins.entries());
+      snapshotDirty = false;
+    }
+    return pluginSnapshot;
+  }
 
   function resolveLabel(port: number | null, frame: number): string | null {
     if (port === null) return null;
@@ -344,6 +394,7 @@ export function createMomentPlugins(options: MomentPluginHostOptions) {
     const plugin = plugins.get(id);
     if (!plugin) return;
     plugins.delete(id);
+    snapshotDirty = true;
     safeCall(() => plugin.close?.());
     safeCall(() => onRetire?.(id));
   }
@@ -355,6 +406,7 @@ export function createMomentPlugins(options: MomentPluginHostOptions) {
     if (!plugins.has(plugin.id) && plugins.size >= maxPlugins) return null;
     if (plugins.has(plugin.id)) retire(plugin.id);
     plugins.set(plugin.id, plugin);
+    snapshotDirty = true;
     if (roundStart >= 0 && plugin.onRoundStart) {
       try {
         plugin.onRoundStart(roundStart);
@@ -406,7 +458,9 @@ export function createMomentPlugins(options: MomentPluginHostOptions) {
     const newRound = message.roundStart > roundStart;
     if (newRound) {
       roundStart = message.roundStart;
-      for (const [id, plugin] of [...plugins]) {
+      const entries = getPluginSnapshot();
+      for (let i = 0; i < entries.length; i++) {
+        const [id, plugin] = entries[i]!;
         if (!plugin.onRoundStart) continue;
         try {
           plugin.onRoundStart(roundStart);
@@ -447,7 +501,9 @@ export function createMomentPlugins(options: MomentPluginHostOptions) {
     const live = delivery === 'live';
     if (live) safeCall(() => onLive?.(envelope));
 
-    for (const [id, plugin] of [...plugins]) {
+    const entries = getPluginSnapshot();
+    for (let i = 0; i < entries.length; i++) {
+      const [id, plugin] = entries[i]!;
       let didBanner = false;
       let didMark = false;
       let didSound = false;
@@ -459,36 +515,40 @@ export function createMomentPlugins(options: MomentPluginHostOptions) {
       const current = () => open && !closed && plugins.get(id) === plugin;
 
       const ctx: MomentPluginContext = {
-        banner(text, kind = 'plugin') {
+        banner(text, kind) {
           if (!live || !current() || didBanner) return false;
           const clean = cleanText(text);
           if (!clean) return false;
           didBanner = true;
           actions++;
-          safeCall(() => onBanner?.({ pluginId: id, text: clean, kind: cleanText(kind) ?? 'plugin', frame: envelope.frame }));
+          const cleanKind = kind === undefined ? 'plugin' : (cleanText(kind) ?? 'plugin');
+          safeCall(() => onBanner?.({ pluginId: id, text: clean, kind: cleanKind, frame: envelope.frame }));
           return true;
         },
-        clipMark(label, kind = 'plugin') {
+        clipMark(label, kind) {
           if (!live || !current() || didMark) return false;
           const clean = cleanText(label);
           if (!clean) return false;
           didMark = true;
           actions++;
-          safeCall(() => onClipMark?.({ pluginId: id, text: clean, kind: cleanText(kind) ?? 'plugin', frame: envelope.frame }));
+          const cleanKind = kind === undefined ? 'plugin' : (cleanText(kind) ?? 'plugin');
+          safeCall(() => onClipMark?.({ pluginId: id, text: clean, kind: cleanKind, frame: envelope.frame }));
           return true;
         },
-        sound(cue = 'chime') {
+        sound(cue) {
           if (!live || !current() || didSound) return false;
           didSound = true;
           actions++;
-          safeCall(() => onSound?.({ pluginId: id, cue: cleanText(cue) ?? 'chime', frame: envelope.frame }));
+          const cleanCue = cue === undefined ? 'chime' : (cleanText(cue) ?? 'chime');
+          safeCall(() => onSound?.({ pluginId: id, cue: cleanCue, frame: envelope.frame }));
           return true;
         },
-        haptic(kind = 'moment') {
+        haptic(kind) {
           if (!live || !current() || didHaptic) return false;
           didHaptic = true;
           actions++;
-          safeCall(() => onHaptic?.({ pluginId: id, kind: cleanText(kind) ?? 'moment', frame: envelope.frame }));
+          const cleanKind = kind === undefined ? 'moment' : (cleanText(kind) ?? 'moment');
+          safeCall(() => onHaptic?.({ pluginId: id, kind: cleanKind, frame: envelope.frame }));
           return true;
         },
         card(ask) {
