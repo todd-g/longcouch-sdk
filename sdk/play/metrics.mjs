@@ -213,28 +213,52 @@ export function distribution(values) {
 }
 export function comparisons() {
   const pending = new Map();
-  // 64-slot direct-mapped fast ring covers all live netplay leads (0..24+ frames)
-  // with zero per-frame object allocation and exact spillover to pending Map past 64 frames.
+  // 64-slot direct-mapped fast ring active whenever `pending.size === 0`.
+  // Invariant: `slotCount === 0 || pending.size === 0` always holds. On any
+  // slot collision, full check, or non-numeric frame while ring entries exist,
+  // ring entries flush into `pending` in exact insertion order (`slotSeq`),
+  // guaranteeing 100% identical FIFO eviction past 2048 while keeping zero-alloc
+  // O(1) hot paths for all normal live netplay leads (0..63 frames).
   let slotFrame = null;
   let slotSide = null;
   let slotHash = null;
+  let slotSeq = null;
   let slotCount = 0;
+  let seq = 0;
   const counts = { compared: 0, mismatches: 0, fullChecks: 0, fullMismatch: 0 };
 
-  function evictIfNeeded() {
-    if (pending.size + slotCount > 2048 && pending.size > 0) {
-      pending.delete(pending.keys().next().value);
+  function flushRingToPending() {
+    if (slotCount === 0) return;
+    const occupied = [];
+    for (let i = 0; i < 64; i++) {
+      if (slotFrame[i] !== -1) occupied.push(i);
     }
+    occupied.sort((a, b) => slotSeq[a] - slotSeq[b]);
+    for (let i = 0; i < occupied.length; i++) {
+      const idx = occupied[i];
+      pending.set(slotFrame[idx] * 2, { side: slotSide[idx], hash: slotHash[idx] });
+      slotFrame[idx] = -1;
+      slotSide[idx] = undefined;
+      slotHash[idx] = undefined;
+    }
+    slotCount = 0;
   }
 
   return {
     counts,
     record(side, frame, hash, full = false) {
-      if (!full && Number.isSafeInteger(frame) && frame >= 0 && frame <= MAX_NUMERIC_COMPARE_FRAME) {
+      if (
+        !full &&
+        pending.size === 0 &&
+        Number.isSafeInteger(frame) &&
+        frame >= 0 &&
+        frame <= MAX_NUMERIC_COMPARE_FRAME
+      ) {
         if (slotFrame === null) {
           slotFrame = new Float64Array(64).fill(-1);
           slotSide = new Array(64);
           slotHash = new Array(64);
+          slotSeq = new Float64Array(64);
         }
         const idx = frame & 63;
         const sf = slotFrame[idx];
@@ -252,38 +276,18 @@ export function comparisons() {
           }
           return;
         }
-        if (pending.size > 0) {
-          const key = frame * 2;
-          const other = pending.get(key);
-          if (other) {
-            if (other.side === side) return;
-            pending.delete(key);
-            counts.compared++;
-            if (other.hash !== hash) {
-              counts.mismatches++;
-              counts.firstMismatch = Math.min(counts.firstMismatch ?? frame, frame);
-            }
-            return;
-          }
-        }
         if (sf === -1) {
           slotFrame[idx] = frame;
           slotSide[idx] = side;
           slotHash[idx] = hash;
+          slotSeq[idx] = ++seq;
           slotCount++;
-          if (pending.size > 0 && pending.size + slotCount > 2048) {
-            pending.delete(pending.keys().next().value);
-          }
           return;
         }
-        pending.set(sf * 2, { side: slotSide[idx], hash: slotHash[idx] });
-        slotFrame[idx] = frame;
-        slotSide[idx] = side;
-        slotHash[idx] = hash;
-        if (pending.size + slotCount > 2048) {
-          pending.delete(pending.keys().next().value);
-        }
-        return;
+        // Collision (lead >= 64): preserve exact FIFO order by flushing ring to pending Map.
+        flushRingToPending();
+      } else if (slotCount > 0) {
+        flushRingToPending();
       }
 
       const key =
@@ -293,7 +297,7 @@ export function comparisons() {
       const other = pending.get(key);
       if (!other) {
         pending.set(key, { side, hash });
-        evictIfNeeded();
+        if (pending.size > 2048) pending.delete(pending.keys().next().value);
         return;
       }
       if (other.side === side) return;

@@ -1,0 +1,1282 @@
+// Repeatable synthetic benchmark & interleaved A/B comparator for @longcouch/sdk.
+// Runs in a single Node process with original synthetic fixtures only — zero real
+// media, devices, network, rooms, or private data.
+//
+// Usage:
+//   node --expose-gc scripts/bench.mjs [distDir] [--only=name1,name2] [--json]
+//   node scripts/bench.mjs --compare <baselineDist> <candidateDist> [--pairs=5] [--only=name1,name2]
+import { execFileSync } from "node:child_process";
+import { performance, PerformanceObserver } from "node:perf_hooks";
+import { fileURLToPath, pathToFileURL } from "node:url";
+import { resolve, join } from "node:path";
+import v8 from "node:v8";
+
+if (process.argv[2] === "--compare") {
+  const selfPath = fileURLToPath(import.meta.url);
+  const baseDir = resolve(process.argv[3] ?? "./dist");
+  const candDir = resolve(process.argv[4] ?? "./dist");
+  const extra = process.argv.slice(5);
+  const pairsArg = extra.find((a) => a.startsWith("--pairs="));
+  const pairs = pairsArg ? Number(pairsArg.slice("--pairs=".length)) : 5;
+  const onlyArg = extra.find((a) => a.startsWith("--only="));
+
+  const runOne = (dir) => {
+    const cmdArgs = ["--expose-gc", selfPath, dir, "--json"];
+    if (onlyArg) cmdArgs.push(onlyArg);
+    const out = execFileSync(process.execPath, cmdArgs, { encoding: "utf8", maxBuffer: 16 * 1024 * 1024 });
+    return JSON.parse(out).results;
+  };
+  const median = (arr) => {
+    const s = [...arr].sort((a, b) => a - b);
+    const mid = s.length >> 1;
+    return s.length % 2 ? s[mid] : (s[mid - 1] + s[mid]) / 2;
+  };
+
+  const baseRuns = [];
+  const candRuns = [];
+  for (let i = 0; i < pairs; i++) {
+    if (i % 2 === 0) {
+      baseRuns.push(runOne(baseDir));
+      candRuns.push(runOne(candDir));
+    } else {
+      candRuns.push(runOne(candDir));
+      baseRuns.push(runOne(baseDir));
+    }
+  }
+
+  const names = Object.keys(baseRuns[0]);
+  let mismatch = false;
+  console.log(`Interleaved A/B Comparison (${pairs} pairs = ${pairs * 2} isolated runs)`);
+  console.log(`  Baseline:  ${baseDir}`);
+  console.log(`  Candidate: ${candDir}\n`);
+  console.log(
+    `${"Scenario".padEnd(32)} ${"Base ms".padStart(8)} ${"Cand ms".padStart(8)} ${"Delta".padStart(8)} ${"Base p95".padStart(9)} ${"Cand p95".padStart(9)} ${"p95 Δ".padStart(8)} ${"GC cnt".padStart(9)} ${"GC ms".padStart(12)} ${"Chk".padStart(5)} ${"Wins".padStart(5)}`,
+  );
+  console.log("-".repeat(126));
+
+  for (const name of names) {
+    const bMs = baseRuns.map((r) => r[name].ms);
+    const cMs = candRuns.map((r) => r[name].ms);
+    const bMed = median(bMs);
+    const cMed = median(cMs);
+    const pct = ((cMed - bMed) / bMed) * 100;
+    const p95Key = ["tickUs", "pollUs", "rollbackCycleUs", "frameUs", "msgUs", "sampleUs"].find(
+      (k) => baseRuns[0][name][k],
+    );
+    const bP95 = p95Key ? median(baseRuns.map((r) => r[name][p95Key].p95)) : null;
+    const cP95 = p95Key ? median(candRuns.map((r) => r[name][p95Key].p95)) : null;
+    const p95Pct = bP95 && cP95 ? ((cP95 - bP95) / bP95) * 100 : null;
+    const bGc = median(baseRuns.map((r) => r[name].gcCount));
+    const cGc = median(candRuns.map((r) => r[name].gcCount));
+    const bGcMs = median(baseRuns.map((r) => r[name].gcMs));
+    const cGcMs = median(candRuns.map((r) => r[name].gcMs));
+    const baseHash = baseRuns[0][name].hash;
+    const allMatch =
+      baseRuns.every((r) => r[name].hash === baseHash) && candRuns.every((r) => r[name].hash === baseHash);
+    if (!allMatch) mismatch = true;
+    let wins = 0;
+    for (let i = 0; i < pairs; i++) if (cMs[i] < bMs[i]) wins++;
+    const deltaStr = `${pct >= 0 ? "+" : ""}${pct.toFixed(1)}%`;
+    const p95DeltaStr = p95Pct !== null ? `${p95Pct >= 0 ? "+" : ""}${p95Pct.toFixed(1)}%` : "-";
+    console.log(
+      `${name.padEnd(32)} ${bMed.toFixed(2).padStart(8)} ${cMed.toFixed(2).padStart(8)} ${deltaStr.padStart(8)} ${(bP95 !== null ? bP95.toFixed(2) + "µ" : "-").padStart(9)} ${(cP95 !== null ? cP95.toFixed(2) + "µ" : "-").padStart(9)} ${p95DeltaStr.padStart(8)} ${(bGc + "→" + cGc).padStart(9)} ${(bGcMs.toFixed(1) + "→" + cGcMs.toFixed(1)).padStart(12)} ${(allMatch ? "OK" : "DIFF").padStart(5)} ${(wins + "/" + pairs).padStart(5)}`,
+    );
+  }
+  if (mismatch) {
+    console.error("\nERROR: Semantic checksum mismatch detected between baseline and candidate!");
+    process.exit(1);
+  }
+  process.exit(0);
+}
+
+
+const distDir = resolve(process.argv[2] ?? './dist');
+const args = process.argv.slice(3);
+const jsonMode = args.includes('--json');
+const onlyArg = args.find((a) => a.startsWith('--only='));
+const onlySet = onlyArg ? new Set(onlyArg.slice('--only='.length).split(',')) : null;
+
+const imp = (rel) => import(pathToFileURL(join(distDir, rel)).href);
+
+const [
+  seatsMod,
+  lobbyMod,
+  metricsMod,
+  routesMod,
+  cameraMod,
+  callsMod,
+  eventsMod,
+  pluginsMod,
+  picturesMod,
+  botsMod,
+  padMod,
+] = await Promise.all([
+  imp('play/seats.mjs'),
+  imp('play/lobby.mjs'),
+  imp('play/metrics.mjs'),
+  imp('play/routes.mjs'),
+  imp('play/camera.mjs'),
+  imp('calls.mjs'),
+  imp('events.mjs'),
+  imp('plugins.mjs'),
+  imp('extensions/pictures.mjs'),
+  imp('bots/index.mjs'),
+  imp('pad.js'),
+]);
+
+const { ZERO_INPUT } = padMod;
+
+let gcCount = 0;
+let gcMs = 0;
+const gcObs = new PerformanceObserver((list) => {
+  for (const entry of list.getEntries()) {
+    gcCount++;
+    gcMs += entry.duration;
+  }
+});
+gcObs.observe({ entryTypes: ['gc'] });
+
+function fnvInit() {
+  return 2166136261 >>> 0;
+}
+function fnvInt(h, n) {
+  h = Math.imul(h ^ (n & 0xff), 16777619) >>> 0;
+  h = Math.imul(h ^ ((n >>> 8) & 0xff), 16777619) >>> 0;
+  h = Math.imul(h ^ ((n >>> 16) & 0xff), 16777619) >>> 0;
+  h = Math.imul(h ^ ((n >>> 24) & 0xff), 16777619) >>> 0;
+  return h;
+}
+function fnvStr(h, s) {
+  for (let i = 0; i < s.length; i++) {
+    h = Math.imul(h ^ s.charCodeAt(i), 16777619) >>> 0;
+  }
+  return h;
+}
+
+function percentiles(samples) {
+  if (!samples.length) return { p50: 0, p95: 0, p99: 0, max: 0 };
+  const a = Float64Array.from(samples).sort();
+  const at = (p) => a[Math.min(a.length - 1, Math.max(0, Math.ceil(a.length * p) - 1))];
+  return {
+    p50: +at(0.5).toFixed(3),
+    p95: +at(0.95).toFixed(3),
+    p99: +at(0.99).toFixed(3),
+    max: +at(1).toFixed(3),
+  };
+}
+
+function makeFakeStatsReport(sec, rttSec, bwLimited, framesEncoded, bytesSent, framesDecoded, framesDropped, extraRows = 60) {
+  const m = new Map();
+  m.set('transport-0', { type: 'transport', id: 'transport-0', selectedCandidatePairId: 'pair-active' });
+  for (let i = 0; i < 6; i++) {
+    m.set(`local-${i}`, { type: 'local-candidate', id: `local-${i}`, candidateType: i === 0 ? 'host' : 'srflx' });
+    m.set(`remote-${i}`, { type: 'remote-candidate', id: `remote-${i}`, candidateType: i === 0 ? 'srflx' : 'relay' });
+    m.set(`pair-${i}`, {
+      type: 'candidate-pair',
+      id: `pair-${i}`,
+      localCandidateId: `local-${i}`,
+      remoteCandidateId: `remote-${i}`,
+      state: 'succeeded',
+      nominated: false,
+      selected: false,
+      currentRoundTripTime: 0.05,
+    });
+  }
+  m.set('pair-active', {
+    type: 'candidate-pair',
+    id: 'pair-active',
+    localCandidateId: 'local-0',
+    remoteCandidateId: 'remote-0',
+    state: 'succeeded',
+    nominated: true,
+    selected: true,
+    currentRoundTripTime: rttSec,
+  });
+  m.set('out-video', {
+    type: 'outbound-rtp',
+    kind: 'video',
+    timestamp: sec * 1000,
+    framesEncoded,
+    bytesSent,
+    frameHeight: 180,
+    qualityLimitationReason: bwLimited ? 'bandwidth' : 'none',
+  });
+  m.set('out-audio', {
+    type: 'outbound-rtp',
+    kind: 'audio',
+    timestamp: sec * 1000,
+    bytesSent: sec * 4000,
+  });
+  m.set('in-video', {
+    type: 'inbound-rtp',
+    kind: 'video',
+    timestamp: sec * 1000,
+    framesDecoded,
+    framesDropped,
+    freezeCount: Math.floor(framesDropped / 10),
+  });
+  m.set('in-audio', {
+    type: 'inbound-rtp',
+    kind: 'audio',
+    timestamp: sec * 1000,
+    totalSamplesReceived: sec * 48000,
+    concealedSamples: sec * 12,
+  });
+  for (let i = 0; i < extraRows; i++) {
+    m.set(`codec-${i}`, { type: i % 2 === 0 ? 'codec' : 'media-source', id: `codec-${i}`, timestamp: sec * 1000 });
+  }
+  return m;
+}
+
+const scenarios = {
+  // 1. Steady-state 10-minute 60Hz inputHistory
+  'netplay.inputHistory.steady'(scale = 1) {
+    const host = seatsMod.inputHistory();
+    const guest = seatsMod.inputHistory();
+    const peers = [4, 2, 3].map((n) => ({
+      ...seatsMod.seatState(n),
+      connected: n !== 4,
+      channel: { queued: 0, send: () => true },
+    }));
+    const [, , slow] = peers;
+    let h = fnvInit();
+    let guestSent = 0;
+    slow.channel.send = ({ from, rows }) => {
+      if (guestSent % 8 !== 7) {
+        guestSent++;
+        return false;
+      }
+      guestSent++;
+      if (from !== guest.length) throw new Error('cursor mismatch');
+      guest.push(...rows);
+      return true;
+    };
+    const frames = Math.round(36000 * scale);
+    for (let f = 0; f < frames; f++) {
+      host.push([f, f & 0xff, (f * 3) & 63]);
+      for (let i = 0; i < peers.length; i++) seatsMod.deliverFrames(peers[i], host);
+      host.release(f + 1, peers);
+      if (f >= 16 && guest.length > f - 16) {
+        const row = guest.at(f - 16);
+        if (row) h = fnvInt(h, row[0]);
+        guest.release(f - 15);
+      }
+    }
+    h = fnvInt(h, host.retained);
+    h = fnvInt(h, guest.length);
+    return { hash: h.toString(16), extra: { hostRetained: host.retained, guestLen: guest.length } };
+  },
+
+  // 2. Pathological reconnect / slow-peer catch-up (30,000-frame backlog drain)
+  'netplay.inputHistory.catchup'(scale = 1) {
+    const host = seatsMod.inputHistory();
+    const fastPeer = { ...seatsMod.seatState(2), connected: true, channel: { queued: 0, send: () => true } };
+    const slowPeer = { ...seatsMod.seatState(3), connected: true, channel: { queued: 0, send: () => false } };
+    const peers = [fastPeer, slowPeer];
+    let h = fnvInit();
+    const backlog = Math.round(30000 * scale);
+    // Phase 1: slowPeer stalled while host runs
+    for (let f = 0; f < backlog; f++) {
+      host.push([f, f & 15, (f % 80) - 40]);
+      seatsMod.deliverFrames(fastPeer, host);
+      seatsMod.deliverFrames(slowPeer, host);
+      host.release(f + 1, peers);
+    }
+    // Phase 2: slowPeer drains 100 frames per tick while host keeps pushing
+    const drainTicks = Math.ceil(backlog / 100) + 10;
+    const tickUs = [];
+    for (let f = backlog; f < backlog + drainTicks; f++) {
+      const t0 = performance.now();
+      host.push([f, f & 15, (f % 80) - 40]);
+      seatsMod.deliverFrames(fastPeer, host);
+      let allowed = 1;
+      slowPeer.channel.send = ({ from, rows }) => {
+        if (allowed <= 0) return false;
+        allowed--;
+        h = fnvInt(h, from);
+        h = fnvInt(h, rows[0][0]);
+        return true;
+      };
+      seatsMod.deliverFrames(slowPeer, host);
+      host.release(f + 1, peers);
+      tickUs.push((performance.now() - t0) * 1000);
+    }
+    h = fnvInt(h, host.retained);
+    h = fnvInt(h, slowPeer.reader);
+    return {
+      hash: h.toString(16),
+      tickUs: percentiles(tickUs),
+      extra: { retainedEnd: host.retained, slowReader: slowPeer.reader },
+    };
+  },
+
+  // 3. 4-seat 60Hz grid input processing, pacing, comparisons, stats & sanitize
+  'netplay.gridAndMetrics.60hz'(scale = 1) {
+    const peers = [4, 2, 3].map((n) => ({
+      ...seatsMod.seatState(n),
+      connected: true,
+      live: true,
+      lastPad: 0,
+      pad: { buttons: 1, lx: n * 10, ly: -5, cx: 0, cy: 0 },
+      channel: { queued: 2 },
+      rttMs: 18 + n * 5,
+      lead: 2,
+    }));
+    const local = { buttons: 1, lx: 12, ly: -4, cx: 0, cy: 0 };
+    let h = fnvInit();
+    const tickDurations = new Array(60);
+    const frames = Math.round(18000 * scale);
+    for (let f = 1; f <= frames; f++) {
+      const now = f * 16.6667;
+      for (let i = 0; i < peers.length; i++) {
+        const p = peers[i];
+        const raw = seatsMod.pack({
+          buttons: (f + i) & 3,
+          lx: ((f + i * 7) % 160) - 80,
+          ly: ((f * 3 + i) % 160) - 80,
+          cx: f % 10 === 0 ? 40 : 0,
+          cy: 0,
+        });
+        if (seatsMod.valid(raw)) {
+          p.pad = seatsMod.unpack(raw);
+          p.lastPad = now;
+          if (f % 17 === 0) p.latchedButtons |= 4;
+        }
+        p.ackFrame = f - (i === 1 ? 4 : 2);
+        const hash = (f * 2654435761) >>> 0;
+        p.compare.record(0, f, hash, false);
+        p.compare.record(1, f, hash, false);
+        if (f % 600 === 0) {
+          p.compare.record(0, f, hash ^ 0x55aa, true);
+          p.compare.record(1, f, hash ^ 0x55aa, true);
+        }
+      }
+      const grid = seatsMod.readGrid(local, peers, f, now, true);
+      h = fnvInt(h, grid[0].buttons + grid[1].lx + grid[2].ly + grid[3].cx);
+      const blocker = lobbyMod.blockingSeat(peers, f, true);
+      if (blocker) h = fnvInt(h, blocker);
+      tickDurations[(f - 1) % 60] = 4.5 + ((f * 13) % 15);
+      if (f % 60 === 0) {
+        for (const p of peers) {
+          lobbyMod.observePeerRtt(p, 20 + ((f / 60) % 5 === 0 ? 90 : 5));
+          if (f % 180 === 0) lobbyMod.observePeerWait(p, 35, now);
+          lobbyMod.relaxPeerPace(p, f, now, true);
+        }
+        const dist = metricsMod.distribution(tickDurations);
+        const gs = seatsMod.gridStats(peers, now, f, true);
+        const san = metricsMod.sanitize({ phase: 'play', browser: 'chromium', frame: f, ...dist, ...gs });
+        h = fnvInt(h, san.compared + san.overBudget + san.connectedSeats);
+      }
+    }
+    return { hash: h.toString(16) };
+  },
+
+  // 4. Confirmed event reader over a 10-minute match with 220 regular + 100 passing moments
+  'events.confirmed.longMatch'(scale = 1) {
+    let h = fnvInit();
+    let published = 0;
+    const passing = new Set(['respawn']);
+    const reader = {
+      game: 'arena',
+      signature: [
+        [0x80000000, 0x12345678],
+        [0x80000004, 0x9abcdef0],
+      ],
+      passing,
+      observe(mem) {
+        const phaseWord = mem.u32(0x80000100);
+        if (phaseWord === 0) return { phase: 'idle' };
+        if (phaseWord === 1) return { phase: 'play' };
+        return {
+          phase: 'final',
+          result: {
+            game: 'arena',
+            mode: 'vs',
+            verified: true,
+            players: [
+              { port: 0, place: 1, team: null, stats: { score: mem.u32(0x80000110) } },
+              { port: 1, place: 2, team: null, stats: { score: mem.u32(0x80000114) } },
+            ],
+            winners: [0],
+            summary: 'ok',
+          },
+        };
+      },
+      watch(mem, seen, emit) {
+        const kills = mem.u32(0x80000110);
+        const prevKills = seen.get('kills') ?? 0;
+        if (kills > prevKills) {
+          seen.set('kills', kills);
+          emit({ kind: 'kill', by: kills & 3, on: (kills + 1) & 3, n: kills });
+        }
+        const respawns = mem.u32(0x80000118);
+        const prevRespawns = seen.get('respawns') ?? 0;
+        if (respawns > prevRespawns) {
+          seen.set('respawns', respawns);
+          emit({ kind: 'respawn', by: respawns & 3, on: null, n: null });
+        }
+        seen.set('views', 4);
+      },
+      keep(mem, seen) {
+        seen.set('now:leader', mem.u32(0x80000110) & 3);
+      },
+      views: (seen) => seen.get('views') ?? null,
+      now: (seen, port) => {
+        const l = seen.get('now:leader');
+        return l === undefined || port === null ? null : { kind: 'race', place: l === port ? 1 : 2, of: 4 };
+      },
+    };
+
+    const journal = eventsMod.confirmedReader(reader, (ev) => {
+      published++;
+      h = fnvInt(h, ev.seq);
+      h = fnvInt(h, ev.frame);
+      h = fnvStr(h, ev.event.kind);
+      if (ev.views) h = fnvInt(h, ev.views);
+    });
+
+    let phaseWord = 1;
+    let kills = 0;
+    let respawns = 0;
+    const read32 = (addr) => {
+      if (addr === 0x80000000) return 0x12345678;
+      if (addr === 0x80000004) return 0x9abcdef0;
+      if (addr === 0x80000100) return phaseWord;
+      if (addr === 0x80000110) return kills;
+      if (addr === 0x80000114) return kills >> 1;
+      if (addr === 0x80000118) return respawns;
+      return 0;
+    };
+
+    const earlyPollUs = [];
+    const latePollUs = [];
+    const allPollUs = [];
+    const totalFrames = Math.round(36000 * scale);
+    const finalStart = totalFrames - 200;
+
+    for (let f = 1; f <= totalFrames; f++) {
+      if (f <= Math.min(22000, finalStart) && f % 100 === 0) kills++;
+      if (f <= Math.min(30000, finalStart) && f % 300 === 0) respawns++;
+      if (f > finalStart) phaseWord = 2;
+      if (f % 8 === 0) {
+        const t0 = performance.now();
+        journal.step(f, read32);
+        journal.confirm(f);
+        const us = (performance.now() - t0) * 1000;
+        allPollUs.push(us);
+        if (f <= totalFrames * 0.12) earlyPollUs.push(us);
+        else if (f >= totalFrames * 0.78) latePollUs.push(us);
+      } else {
+        journal.step(f, read32);
+      }
+      if (f % 600 === 0) {
+        const n = journal.now(0);
+        if (n) h = fnvInt(h, n.place);
+      }
+    }
+    const st = journal.status();
+    h = fnvInt(h, published);
+    h = fnvInt(h, st.through);
+    return {
+      hash: h.toString(16),
+      pollUs: percentiles(allPollUs),
+      earlyPollUs: percentiles(earlyPollUs),
+      latePollUs: percentiles(latePollUs),
+      extra: { published, through: st.through },
+    };
+  },
+
+  // 5. Confirmed reader rollback storms with deep timeline already accumulated
+  'events.confirmed.rollbackStorm'(scale = 1) {
+    let h = fnvInit();
+    let published = 0;
+    const reader = {
+      game: 'race',
+      signature: [[0x80000000, 0x11223344]],
+      observe: () => ({ phase: 'play' }),
+      watch(mem, seen, emit) {
+        const k = mem.u32(0x80000010);
+        const prev = seen.get('k') ?? 0;
+        if (k !== prev) {
+          seen.set('k', k);
+          emit({ kind: 'lead', by: k & 3, on: prev & 3, n: k });
+        }
+      },
+    };
+    const journal = eventsMod.confirmedReader(reader, (ev) => {
+      published++;
+      h = fnvInt(h, ev.seq);
+      h = fnvInt(h, ev.frame);
+      if ('by' in ev.event && ev.event.by !== null) h = fnvInt(h, ev.event.by);
+    });
+    let val = 0;
+    const read32 = (addr) => (addr === 0x80000000 ? 0x11223344 : addr === 0x80000010 ? val : 0);
+
+    const preload = Math.round(180 * scale);
+    for (let i = 1; i <= preload; i++) {
+      val = i;
+      for (let f = (i - 1) * 8 + 1; f <= i * 8; f++) journal.step(f, read32);
+      journal.confirm(i * 8);
+    }
+    let cur = preload * 8;
+    const rbUs = [];
+    const cycles = Math.round(300 * scale);
+    for (let c = 0; c < cycles; c++) {
+      const t0 = performance.now();
+      val = 200 + c * 2 + 1;
+      for (let f = cur + 1; f <= cur + 24; f++) journal.step(f, read32);
+      journal.confirm(cur + 8);
+      val = 200 + c * 2;
+      for (let f = cur + 9; f <= cur + 24; f++) journal.step(f, read32);
+      journal.confirm(cur + 24);
+      rbUs.push((performance.now() - t0) * 1000);
+      cur += 24;
+    }
+    const st = journal.status();
+    h = fnvInt(h, published);
+    h = fnvInt(h, st.correctedPolls);
+    return {
+      hash: h.toString(16),
+      rollbackCycleUs: percentiles(rbUs),
+      extra: { published, correctedPolls: st.correctedPolls },
+    };
+  },
+
+  // 6. 4-seat 60Hz bot pipeline (dispatch + validate + reply + collect)
+  async 'bots.pipeline.4seat60hz'(scale = 1) {
+    let now = 0;
+    const provider = botsMod.createBotControllerProvider({
+      clock: () => now,
+      defaultDeadlineMs: 12,
+      maxConsecutiveTimeouts: 16,
+      maxConsecutiveInvalid: 16,
+    });
+    const seats = [0, 1, 2, 3];
+    for (const s of seats) {
+      let handler;
+      const handle = botsMod.createMemoryEndpoint(
+        (msg) => {
+          handler(msg);
+        },
+        { clone: false },
+      );
+      handler = botsMod.createLanePilotHandler(
+        (reply) => handle.emitMessage(reply),
+        () => {},
+      );
+      provider.assignSeat(s, {
+        endpoint: handle.endpoint,
+        observationSchema: botsMod.LANE_PILOT_SCHEMA,
+        view: 'player',
+      });
+    }
+
+    let h = fnvInit();
+    const frames = Math.round(6000 * scale);
+    const frameUs = [];
+    for (let f = 0; f < frames; f++) {
+      now = f * 16.6667;
+      const t0 = performance.now();
+      for (let s = 0; s < 4; s++) {
+        const obs = {
+          schema: botsMod.LANE_PILOT_SCHEMA,
+          view: 'player',
+          fields: {
+            lateralOffset: Math.sin((f + s * 17) * 0.05) * 0.8,
+            headingError: Math.cos((f + s * 11) * 0.03) * 0.3,
+            upcomingCurve: Math.sin((f + s * 5) * 0.02) * 0.7,
+            speedRatio: 0.55 + ((f + s) % 40) * 0.01,
+            obstacleSide: f % 30 === s ? 1 : 0,
+            offTrack: f % 97 === s,
+          },
+        };
+        const res = provider.dispatch(s, { sourceFrame: f, targetFrame: f, observation: obs });
+        if (!res.ok) throw new Error('dispatch failed: ' + res.reason);
+      }
+      const collected = provider.collectFrame(f);
+      frameUs.push((performance.now() - t0) * 1000);
+      for (let s = 0; s < 4; s++) {
+        const p = collected.pads[s];
+        h = fnvInt(h, p.buttons ^ (p.lx << 8));
+      }
+    }
+    await provider.close();
+    return {
+      hash: h.toString(16),
+      frameUs: percentiles(frameUs),
+      extra: { frames },
+    };
+  },
+
+  // 7. Bot tape recording + sequential & rollback replay (4 seats, 18,000 frames)
+  'bots.replay.4seat'(scale = 1) {
+    const recorder = botsMod.createInputRecorder();
+    const frames = Math.round(18000 * scale);
+    for (let f = 0; f < frames; f++) {
+      for (let s = 0; s < 4; s++) {
+        const changed = (f + s * 3) % 7 === 0;
+        const k = Math.floor((f + s * 3) / 7);
+        const pad = {
+          buttons: (k + s) & 3,
+          lx: ((k * 11 + s * 17) % 160) - 80,
+          ly: 0,
+          cx: 0,
+          cy: 0,
+        };
+        recorder.record({ seat: s, frame: f, generation: 1, pad, source: 'bot' });
+      }
+    }
+    const tape = recorder.exportTape();
+    const replay = botsMod.createReplayController(tape);
+    let h = fnvInit();
+    // Sequential full replay
+    for (let f = 0; f < frames; f++) {
+      const pads = replay.padsForFrame(f);
+      for (let s = 0; s < 4; s++) h = fnvInt(h, pads[s].buttons ^ (pads[s].lx << 8));
+    }
+    // 1,000 8-frame rollback replays
+    const rbCount = Math.round(1000 * scale);
+    for (let r = 0; r < rbCount; r++) {
+      const start = (r * 13) % Math.max(1, frames - 16);
+      for (let f = start; f < start + 8; f++) {
+        for (let s = 0; s < 4; s++) {
+          const p = replay.padAt(s, f);
+          h = fnvInt(h, p.buttons ^ p.lx);
+        }
+      }
+    }
+    return { hash: h.toString(16) };
+  },
+
+  // 8. Nested/wide observation validation stress
+  'bots.validateObservation.nested'(scale = 1) {
+    let h = fnvInit();
+    const obs = {
+      schema: 'kart.player-view.v2',
+      view: 'player',
+      fields: {
+        lateralOffset: 0.345,
+        headingError: -0.123,
+        upcomingCurve: 0.678,
+        speedRatio: 0.88,
+        offTrack: false,
+        item: 'shell-green',
+        lap: 2,
+        place: 3,
+        opponents: [
+          { dist: 12.5, side: -0.4, speed: 0.91, tag: 'p1' },
+          { dist: -4.2, side: 0.25, speed: 0.85, tag: 'p2' },
+          { dist: 28.0, side: 0.0, speed: 0.95, tag: 'p4' },
+        ],
+        waypoints: [0.1, 0.2, 0.35, 0.5, 0.4, 0.2, 0.0, -0.15],
+        note: 'turn ahead — watch out! 🏁',
+      },
+    };
+    const iters = Math.round(20000 * scale);
+    for (let i = 0; i < iters; i++) {
+      obs.fields.lateralOffset = ((i % 200) - 100) / 100;
+      const res = botsMod.validateObservation(obs);
+      if (!res.ok) throw new Error(res.reason);
+      h = fnvInt(h, res.value.fields.lap + res.value.fields.opponents.length);
+    }
+    return { hash: h.toString(16) };
+  },
+
+  // 9. Moment plugin bus with 8 plugins, streak-announcer, cards, history + live + round resets
+  'plugins.moments.8plugins'(scale = 1) {
+    let h = fnvInit();
+    let bannerCount = 0;
+    let cardCount = 0;
+    const bus = pluginsMod.createMomentPlugins({
+      matchId: 'bench-match',
+      game: 'arena',
+      actorLabel: (p) => ['Jo', 'Sam', 'Alex', 'Casey'][p] ?? null,
+      onBanner: (r) => {
+        bannerCount++;
+        h = fnvStr(h, r.text);
+      },
+      onClipMark: (r) => {
+        h = fnvStr(h, r.kind);
+      },
+      onSound: (r) => {
+        h = fnvStr(h, r.cue);
+      },
+      onHaptic: (r) => {
+        h = fnvStr(h, r.kind);
+      },
+      onCard: (r) => {
+        cardCount++;
+        h = fnvInt(h, r.longestMs + r.show.length);
+      },
+    });
+    bus.register(pluginsMod.createStreakAnnouncerPlugin());
+    for (let p = 1; p < 8; p++) {
+      const idx = p;
+      bus.register({
+        id: `plugin-${idx}`,
+        onMoment(moment, ctx) {
+          if (moment.seq % (idx * 7 + 3) === 0) {
+            ctx.banner(`Plugin ${idx} saw ${moment.kind} by ${moment.byLabel ?? 'none'}`, 'info');
+            ctx.sound('chime');
+          }
+          if (idx === 2 && moment.kind === 'kill' && moment.by !== null && moment.on !== null && moment.by !== moment.on) {
+            ctx.card({
+              over: { view: moment.on },
+              show: [
+                { seat: moment.by, source: 'snap', label: `By: ${moment.byLabel}` },
+                { seat: moment.on, source: 'snap', label: `On: ${moment.onLabel}` },
+              ],
+              words: `  ${moment.byLabel}   tagged\t${moment.onLabel}!  `,
+              until: { kind: 'respawn', on: moment.on },
+              longest: 8,
+            });
+          }
+        },
+      });
+    }
+    const kinds = ['kill', 'lead', 'lap', 'ko', 'respawn'];
+    const msgUs = [];
+    let roundStart = 10;
+    const total = Math.round(12000 * scale);
+    const histLimit = Math.round(500 * scale);
+    for (let seq = 1; seq <= total; seq++) {
+      if (seq % 1000 === 0) roundStart = seq * 8;
+      const kind = kinds[seq % kinds.length];
+      const msg = {
+        seq,
+        frame: roundStart + (seq % 1000) * 8,
+        roundStart,
+        event: {
+          kind,
+          by: seq & 3,
+          on: (seq + 1) & 3,
+          n: kind === 'lap' ? 36000 - (seq % 5000) : seq,
+        },
+      };
+      const t0 = performance.now();
+      bus.receive(msg, seq <= histLimit ? 'history' : 'live');
+      msgUs.push((performance.now() - t0) * 1000);
+    }
+    const st = bus.stats();
+    bus.close();
+    h = fnvInt(h, bannerCount);
+    h = fnvInt(h, cardCount);
+    h = fnvInt(h, st.actions);
+    return {
+      hash: h.toString(16),
+      msgUs: percentiles(msgUs),
+      extra: { delivered: st.delivered, actions: st.actions, bannerCount, cardCount },
+    };
+  },
+
+  // 10. Per-peer adaptive media policy & WebRTC stats parsing
+  'media.adaptivePolicy.4seat'(scale = 1) {
+    let h = fnvInit();
+    let capWrites = 0;
+    const fakeTrack = {
+      readyState: 'live',
+      getSettings: () => ({ height: 180 }),
+      getConstraints: () => ({ width: { ideal: 240 }, height: { ideal: 180 } }),
+      async applyConstraints() {
+        capWrites++;
+      },
+    };
+    const makeSender = () => ({
+      getParameters: () => ({ encodings: [{}] }),
+      async setParameters(p) {
+        h = fnvInt(h, p.encodings[0].maxBitrate + p.encodings[0].maxFramerate);
+      },
+    });
+    const camera = cameraMod.cameraControl(fakeTrack, true, { floorTier: 0 });
+    const links = [0, 1, 2].map(() =>
+      camera.attach(makeSender(), (tier) => {
+        h = fnvInt(h, tier + 17);
+      }),
+    );
+    const rxOnly = cameraMod.receiveOnlyControl((tier) => {
+      h = fnvInt(h, tier + 31);
+    });
+    const videoWatchStates = [{}, {}, {}];
+    const fakeVideos = [0, 1, 2].map(() => ({
+      paused: false,
+      srcObject: { getVideoTracks: () => [{ kind: 'video', readyState: 'live', muted: false }] },
+    }));
+
+    // Reuse a mutable report per link to avoid measuring fixture-construction noise
+    const reports = [0, 1, 2].map(() => makeFakeStatsReport(0, 0.025, false, 0, 0, 0, 0, 60));
+    const sampleUs = [];
+    const cycles = Math.max(1, Math.round(10 * scale));
+    for (let cycle = 0; cycle < cycles; cycle++) {
+      let clipDropped = 0;
+      for (let sec = 1; sec <= 300; sec++) {
+        const totalSec = cycle * 300 + sec;
+        const peer0Congested = sec >= 61 && sec <= 100;
+        const localPressure = sec >= 101 && sec <= 130;
+        if (localPressure && sec % 2 === 0) clipDropped += 2;
+        for (let i = 0; i < 3; i++) {
+          const rttSec = i === 0 && peer0Congested ? (sec > 80 ? 0.23 : 0.16) : 0.025;
+          const bwLim = i === 0 && peer0Congested;
+          const rep = reports[i];
+          rep.get('pair-active').currentRoundTripTime = rttSec;
+          const outV = rep.get('out-video');
+          outV.timestamp = totalSec * 1000;
+          outV.framesEncoded = totalSec * 8;
+          outV.bytesSent = totalSec * 12000;
+          outV.qualityLimitationReason = bwLim ? 'bandwidth' : 'none';
+          const inV = rep.get('in-video');
+          inV.timestamp = totalSec * 1000;
+          inV.framesDecoded = totalSec * 8;
+          inV.framesDropped = i === 0 && peer0Congested ? totalSec : 0;
+        }
+        const t0 = performance.now();
+        for (let i = 0; i < 3; i++) {
+          const report = reports[i];
+          const route = routesMod.selectedRoute(report);
+          h = fnvStr(h, route);
+          links[i].observe(report);
+          const kicked = cameraMod.watchRemoteVideo(
+            videoWatchStates[i],
+            fakeVideos[i],
+            totalSec * 8,
+            () => {},
+            false,
+          );
+          if (kicked) h = fnvInt(h, 99);
+        }
+        const localSample = localPressure
+          ? { phase: 'play', steps: 55, tickHz: 55, p95: 18.2, p50: 14.1, overBudget: 4, gap: 42, backlog: 4, clipActive: 1, clipDropped }
+          : { phase: 'play', steps: 60, tickHz: 60, p95: 7.2, p50: 4.8, overBudget: 0, gap: 18, backlog: 0, clipActive: 1, clipDropped };
+        camera.observe(localSample, 1000);
+        rxOnly.observe(localSample, 1000);
+        const st = camera.stats();
+        h = fnvInt(h, st.callTier + st.callSendTier * 4 + st.callNetTier * 16 + st.callChanges);
+        sampleUs.push((performance.now() - t0) * 1000);
+      }
+    }
+    for (const l of links) l.close();
+    return { hash: h.toString(16), sampleUs: percentiles(sampleUs), extra: { capWrites } };
+  },
+
+  // 11. End-to-End Integrated 4-seat 60Hz 5-minute (18,000-frame) Match Simulation
+  async 'e2e.match4seat60hz'(scale = 1) {
+    let h = fnvInit();
+    const hostHist = seatsMod.inputHistory();
+    const peers = [4, 2, 3].map((n) => ({
+      ...seatsMod.seatState(n),
+      connected: true,
+      live: true,
+      lastPad: 0,
+      pad: ZERO_INPUT,
+      channel: { queued: 1, send: () => true },
+      rttMs: 22,
+      lead: 2,
+    }));
+    let now = 0;
+    const botProvider = botsMod.createBotControllerProvider({ clock: () => now, defaultDeadlineMs: 12 });
+    let botHandler;
+    const botMem = botsMod.createMemoryEndpoint((m) => botHandler(m), { clone: false });
+    botHandler = botsMod.createLanePilotHandler((reply) => botMem.emitMessage(reply), () => {});
+    botProvider.assignSeat(3, { endpoint: botMem.endpoint, observationSchema: botsMod.LANE_PILOT_SCHEMA, view: 'player' });
+
+    const bus = pluginsMod.createMomentPlugins({
+      matchId: 'e2e-match',
+      game: 'arena',
+      actorLabel: (p) => ['P1', 'P2', 'P3', 'Bot4'][p] ?? null,
+      onBanner: (r) => {
+        h = fnvStr(h, r.text);
+      },
+      onClipMark: (r) => {
+        h = fnvStr(h, r.kind);
+      },
+      onSound: (r) => {
+        h = fnvStr(h, r.cue);
+      },
+    });
+    bus.register(pluginsMod.createStreakAnnouncerPlugin());
+    for (let i = 1; i <= 3; i++) {
+      bus.register({
+        id: `e2e-p${i}`,
+        onMoment(m, ctx) {
+          if (m.seq % (i * 11) === 0) ctx.banner(`${m.kind} #${m.seq}`, 'live');
+        },
+      });
+    }
+
+    let kills = 0;
+    let leader = 0;
+    const reader = {
+      game: 'arena',
+      signature: [[0x80000000, 0xabcdef01]],
+      observe: () => ({ phase: 'play' }),
+      watch(mem, seen, emit) {
+        const k = mem.u32(0x80000010);
+        if (k !== (seen.get('k') ?? 0)) {
+          seen.set('k', k);
+          emit({ kind: 'kill', by: k & 3, on: (k + 1) & 3, n: k });
+        }
+        const l = mem.u32(0x80000014);
+        const pl = seen.get('l');
+        if (pl !== undefined && pl !== l) emit({ kind: 'lead', by: l, on: pl, n: null });
+        seen.set('l', l);
+      },
+    };
+    const journal = eventsMod.confirmedReader(reader, (ev) => bus.receive(ev));
+    const read32 = (addr) => {
+      if (addr === 0x80000000) return 0xabcdef01;
+      if (addr === 0x80000010) return kills;
+      if (addr === 0x80000014) return leader;
+      return 0;
+    };
+
+    const camTrack = {
+      readyState: 'live',
+      getSettings: () => ({ height: 180 }),
+      getConstraints: () => ({}),
+      async applyConstraints() {},
+    };
+    const camera = cameraMod.cameraControl(camTrack, true);
+    const camLinks = [0, 1, 2].map(() =>
+      camera.attach({ getParameters: () => ({ encodings: [{}] }), async setParameters() {} }, () => {}),
+    );
+
+    const frames = Math.round(18000 * scale);
+    const tickUs = new Array(frames);
+    const tickWindow = new Array(60);
+    const earlyUs = [];
+    const lateUs = [];
+    let confirmedFrame = 0;
+
+    for (let f = 1; f <= frames; f++) {
+      now = f * 16.6667;
+      const t0 = performance.now();
+
+      const dRes = botProvider.dispatch(3, {
+        sourceFrame: f,
+        targetFrame: f,
+        observation: {
+          schema: botsMod.LANE_PILOT_SCHEMA,
+          view: 'player',
+          fields: {
+            lateralOffset: Math.sin(f * 0.04) * 0.7,
+            headingError: Math.cos(f * 0.03) * 0.2,
+            upcomingCurve: Math.sin(f * 0.015) * 0.6,
+            speedRatio: 0.75,
+            obstacleSide: 0,
+            offTrack: false,
+          },
+        },
+      });
+      const botPad = dRes.ok ? botProvider.collect(3, f).pad : ZERO_INPUT;
+
+      for (let i = 0; i < peers.length; i++) {
+        const p = peers[i];
+        if (p.number === 4) {
+          p.pad = botPad;
+          p.lastPad = now;
+        } else {
+          const packed = seatsMod.pack({ buttons: f & 3, lx: ((f + i * 13) % 160) - 80, ly: 0, cx: 0, cy: 0 });
+          if (seatsMod.valid(packed)) {
+            p.pad = seatsMod.unpack(packed);
+            p.lastPad = now;
+          }
+        }
+        p.ackFrame = f - 2;
+        const cHash = (f * 2654435761) >>> 0;
+        p.compare.record(0, f, cHash, false);
+        p.compare.record(1, f, cHash, false);
+      }
+
+      const local = { buttons: 1, lx: (f % 80) - 40, ly: 0, cx: 0, cy: 0 };
+      const pads = seatsMod.readGrid(local, peers, f, now, true);
+      hostHist.push(pads.map(seatsMod.pack));
+      for (let i = 0; i < peers.length; i++) seatsMod.deliverFrames(peers[i], hostHist);
+      hostHist.release(f, peers);
+      const blk = lobbyMod.blockingSeat(peers, f, true);
+      if (blk) h = fnvInt(h, blk);
+
+      if (f % 80 === 0) kills++;
+      if (f % 110 === 0) leader = (leader + 1) & 3;
+      journal.step(f, read32);
+      if (f % 240 === 0 && f > confirmedFrame + 8) {
+        for (let rf = f - 7; rf <= f; rf++) journal.step(rf, read32);
+      }
+      if (f % 8 === 0) {
+        journal.confirm(f);
+        confirmedFrame = f;
+      }
+
+      const elapsedTickUs = (performance.now() - t0) * 1000;
+      tickWindow[(f - 1) % 60] = elapsedTickUs / 1000;
+      if (f % 60 === 0) {
+        const sec = f / 60;
+        const dist = metricsMod.distribution(tickWindow);
+        const gs = seatsMod.gridStats(peers, now, f, true);
+        for (let i = 0; i < 3; i++) {
+          const rep = makeFakeStatsReport(sec, i === 0 && sec % 40 > 25 ? 0.15 : 0.02, false, sec * 8, sec * 9000, sec * 8, 0, 40);
+          const route = routesMod.selectedRoute(rep);
+          h = fnvStr(h, route);
+          camLinks[i].observe(rep);
+        }
+        camera.observe({ phase: 'play', steps: 60, tickHz: 60, p95: 7.5, p50: 5.0, overBudget: 0, gap: 17 }, 1000);
+        const san = metricsMod.sanitize({ phase: 'play', frame: f, ...dist, ...gs, ...camera.stats() });
+        h = fnvInt(h, san.compared + san.callTier + san.connectedSeats);
+      }
+
+      const fullUs = (performance.now() - t0) * 1000;
+      tickUs[f - 1] = fullUs;
+      if (f <= frames * 0.17) earlyUs.push(fullUs);
+      else if (f > frames * 0.83) lateUs.push(fullUs);
+    }
+
+    for (const l of camLinks) l.close();
+    bus.close();
+    await botProvider.close();
+
+    return {
+      hash: h.toString(16),
+      tickUs: percentiles(tickUs),
+      earlyUs: percentiles(earlyUs),
+      lateUs: percentiles(lateUs),
+      extra: {
+        busStats: bus.stats(),
+        readerStatus: journal.status(),
+      },
+    };
+  },
+
+  // 12. 4-player group-call full stats polling (selectedRoute + cameraControl + inbound-rtp deltas + watchRemoteVideo)
+  async 'calls.groupCall.sample'(scale = 1) {
+    let h = fnvInit();
+    const sdp = 'v=0\r\nm=audio 9 UDP/TLS/RTP/SAVPF 97\r\nm=video 9 UDP/TLS/RTP/SAVPF 96\r\n';
+    class FakeStream {
+      constructor(tracks = []) {
+        this.tracks = tracks;
+      }
+      addTrack(t) {
+        this.tracks.push(t);
+      }
+      getTracks() {
+        return this.tracks;
+      }
+      getAudioTracks() {
+        return this.tracks.filter((t) => t.kind === 'audio');
+      }
+      getVideoTracks() {
+        return this.tracks.filter((t) => t.kind === 'video');
+      }
+    }
+    const freshStream = () =>
+      new FakeStream([
+        { kind: 'audio', enabled: true, readyState: 'live', stop() { this.readyState = 'ended'; } },
+        { kind: 'video', enabled: true, readyState: 'live', getSettings: () => ({ height: 180 }), getConstraints: () => ({}), async applyConstraints() {}, stop() { this.readyState = 'ended'; } },
+      ]);
+    const fakeVideo = () => ({ srcObject: null, paused: false, parentElement: { hidden: false }, async play() {} });
+
+    const peerReports = [0, 1, 2].map(() => makeFakeStatsReport(0, 0.025, false, 0, 0, 0, 0, 70));
+    let reportIdx = 0;
+    const origSetInterval = globalThis.setInterval;
+    const origClearInterval = globalThis.clearInterval;
+    const pollCbs = [];
+    globalThis.setInterval = (fn) => {
+      pollCbs.push(fn);
+      return pollCbs.length;
+    };
+    globalThis.clearInterval = () => {};
+
+    class FakePeer {
+      iceGatheringState = 'complete';
+      constructor() {
+        this.repIdx = reportIdx++ % 3;
+      }
+      addTrack() {
+        return { getParameters: () => ({ encodings: [{}] }), async setParameters() {} };
+      }
+      async setLocalDescription() {
+        this.localDescription = { sdp };
+        if (this.remote) this.state('connected');
+      }
+      async setRemoteDescription(desc) {
+        this.remote = desc;
+        for (const t of freshStream().getTracks()) this.ontrack({ track: t });
+        if (desc.type === 'answer') this.state('connected');
+      }
+      async getStats() {
+        return peerReports[this.repIdx];
+      }
+      state(name) {
+        this.connectionState = name;
+        this.onconnectionstatechange?.();
+      }
+      close() {
+        this.state('closed');
+      }
+    }
+
+    const prevRTC = globalThis.RTCPeerConnection;
+    const prevMS = globalThis.MediaStream;
+    const prevMD = navigator.mediaDevices;
+    globalThis.RTCPeerConnection = FakePeer;
+    globalThis.MediaStream = FakeStream;
+    Object.defineProperty(navigator, 'mediaDevices', {
+      configurable: true,
+      writable: true,
+      value: { async getUserMedia() { return freshStream(); } },
+    });
+
+    const people = [];
+    try {
+      for (const seat of [1, 2, 3, 4]) {
+        const others = [1, 2, 3, 4].filter((n) => n !== seat);
+        const p = { seat, localVideo: fakeVideo(), remoteVideos: new Map(others.map((n) => [n, fakeVideo()])) };
+        p.call = callsMod.createGroupCall({
+          ...p,
+          onState() {},
+          send(target, payload) {
+            queueMicrotask(() => people[target - 1].call.receive(seat, payload));
+            return true;
+          },
+        });
+        p.call.setPeers(others);
+        people.push(p);
+      }
+      await Promise.all(people.map((p) => p.call.join()));
+      await new Promise((r) => setImmediate(r));
+      await new Promise((r) => setImmediate(r));
+
+      // Seat 1's poll callback polls 3 live peer links per simulated second
+      const seat1Poll = pollCbs[0];
+      const ticks = Math.round(1500 * scale);
+      const sampleUs = [];
+      for (let sec = 1; sec <= ticks; sec++) {
+        const congested = sec % 120 >= 40 && sec % 120 <= 80;
+        for (let i = 0; i < 3; i++) {
+          const rep = peerReports[i];
+          rep.get('pair-active').currentRoundTripTime = i === 0 && congested ? 0.18 : 0.025;
+          const outV = rep.get('out-video');
+          outV.timestamp = sec * 1000;
+          outV.framesEncoded = sec * 8;
+          outV.bytesSent = sec * 10000;
+          outV.qualityLimitationReason = i === 0 && congested ? 'bandwidth' : 'none';
+          const inV = rep.get('in-video');
+          inV.framesDecoded = sec * 8;
+          inV.framesDropped = i === 0 && congested ? sec : 0;
+        }
+        const t0 = performance.now();
+        seat1Poll();
+        await Promise.resolve();
+        await Promise.resolve();
+        const st = people[0].call.stats();
+        sampleUs.push((performance.now() - t0) * 1000);
+        h = fnvInt(h, (st.callVideoFrames || 0) + (st.callNetTier || 0) * 17 + (st.callDirect || 0));
+      }
+      return { hash: h.toString(16), sampleUs: percentiles(sampleUs) };
+    } finally {
+      for (const p of people) p.call.close();
+      globalThis.setInterval = origSetInterval;
+      globalThis.clearInterval = origClearInterval;
+      globalThis.RTCPeerConnection = prevRTC;
+      globalThis.MediaStream = prevMS;
+      Object.defineProperty(navigator, 'mediaDevices', { configurable: true, writable: true, value: prevMD });
+    }
+  },
+
+  // 13. Bot tape serialize + parseTape stress (4 seats, 10-minute tape)
+  'bots.tape.parseSerialize'(scale = 1) {
+    const recorder = botsMod.createInputRecorder();
+    const frames = Math.round(18000 * scale);
+    for (let f = 0; f < frames; f++) {
+      for (let s = 0; s < 4; s++) {
+        const k = Math.floor((f + s * 3) / 6);
+        recorder.record({
+          seat: s,
+          frame: f,
+          generation: 1,
+          pad: { buttons: (k + s) & 7, lx: ((k * 13 + s * 17) % 160) - 80, ly: 0, cx: 0, cy: 0 },
+          source: 'bot',
+        });
+      }
+    }
+    const tape = recorder.exportTape();
+    const json = botsMod.serializeTape(tape);
+    const parsed = botsMod.parseTape(json);
+    let h = fnvInit();
+    for (const tr of parsed.tracks) {
+      h = fnvInt(h, tr.changes.length);
+      h = fnvInt(h, tr.changes[tr.changes.length - 1].pad.lx);
+    }
+    return { hash: h.toString(16), extra: { jsonKiB: +(json.length / 1024).toFixed(1) } };
+  },
+
+  // 14. Picture surface RGBA8 pixelHash (64x64 textures = 16 KiB each)
+  'plugins.pictures.pixelHash'(scale = 1) {
+    const tex = new Uint8Array(64 * 64 * 4);
+    for (let i = 0; i < tex.length; i++) tex[i] = (i * 37 + 13) & 0xff;
+    let h = fnvInit();
+    const iters = Math.round(1500 * scale);
+    for (let i = 0; i < iters; i++) {
+      tex[i & 16383] = i & 0xff;
+      const digest = picturesMod.pixelHash(tex);
+      h = fnvStr(h, digest);
+    }
+    return { hash: h.toString(16) };
+  },
+};
+
+const results = {};
+const names = Object.keys(scenarios).filter((n) => !onlySet || onlySet.has(n));
+
+const flushGc = () => new Promise((r) => setImmediate(r));
+
+// Warm up V8 JIT briefly so measurements reflect steady-state execution rather than cold parsing/tier-up.
+for (const name of names) {
+  await scenarios[name](0.1);
+}
+if (globalThis.gc) globalThis.gc();
+await flushGc();
+
+for (const name of names) {
+  if (globalThis.gc) globalThis.gc();
+  await flushGc();
+  const gcCount0 = gcCount;
+  const gcMs0 = gcMs;
+  const heapBefore = v8.getHeapStatistics().used_heap_size;
+  const t0 = performance.now();
+  const out = await scenarios[name](1);
+  const ms = performance.now() - t0;
+  const heapAfterBeforeGc = v8.getHeapStatistics().used_heap_size;
+  await flushGc();
+  const runGcCount = gcCount - gcCount0;
+  const runGcMs = gcMs - gcMs0;
+  if (globalThis.gc) globalThis.gc();
+  await flushGc();
+  const heapAfterGc = v8.getHeapStatistics().used_heap_size;
+  results[name] = {
+    ms: +ms.toFixed(3),
+    gcCount: runGcCount,
+    gcMs: +runGcMs.toFixed(3),
+    heapPeakDeltaKiB: +((heapAfterBeforeGc - heapBefore) / 1024).toFixed(1),
+    heapRetainedDeltaKiB: +((heapAfterGc - heapBefore) / 1024).toFixed(1),
+    ...out,
+  };
+}
+
+gcObs.disconnect();
+
+if (jsonMode) {
+  console.log(JSON.stringify({ distDir, node: process.version, results }));
+} else {
+  console.log(`Benchmark (${distDir}) Node ${process.version}`);
+  for (const [name, r] of Object.entries(results)) {
+    const extras = [];
+    if (r.tickUs) extras.push(`tick p50=${r.tickUs.p50}µs p95=${r.tickUs.p95}µs p99=${r.tickUs.p99}µs`);
+    if (r.pollUs) extras.push(`poll p50=${r.pollUs.p50}µs p95=${r.pollUs.p95}µs earlyP95=${r.earlyPollUs.p95}µs lateP95=${r.latePollUs.p95}µs`);
+    if (r.earlyUs && r.lateUs) extras.push(`earlyP95=${r.earlyUs.p95}µs lateP95=${r.lateUs.p95}µs`);
+    if (r.rollbackCycleUs) extras.push(`rb p95=${r.rollbackCycleUs.p95}µs`);
+    if (r.frameUs) extras.push(`frame p50=${r.frameUs.p50}µs p95=${r.frameUs.p95}µs`);
+    if (r.msgUs) extras.push(`msg p95=${r.msgUs.p95}µs`);
+    if (r.sampleUs) extras.push(`sample p95=${r.sampleUs.p95}µs`);
+    console.log(
+      `  ${name.padEnd(34)} ${String(r.ms).padStart(8)} ms | GC ${String(r.gcCount).padStart(2)} (${String(r.gcMs).padStart(5)}ms) | hash=${r.hash} ${extras.join(' | ')}`,
+    );
+  }
+}

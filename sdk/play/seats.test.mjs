@@ -300,3 +300,119 @@ test('gridStats static seat keys match seats 2-4 and dynamic fallback for other 
   assert.equal(g.rttMs, 50);
   assert.equal(g.sendKiB, 2 + 4 + 5);
 });
+
+test('seeded differential oracle: inputHistory ring buffer and comparisons ring64 match naive references', async () => {
+  const { comparisons } = await import('./metrics.mjs');
+  const makeRng = (seed) => {
+    let s = seed >>> 0;
+    return () => {
+      s = (s + 0x6d2b79f5) >>> 0;
+      let t = Math.imul(s ^ (s >>> 15), 1 | s);
+      t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+      return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+    };
+  };
+
+  // Naive reference inputHistory
+  const refInputHistory = () => {
+    let first = 0;
+    let rows = [];
+    return {
+      get first() { return first; },
+      get length() { return first + rows.length; },
+      get retained() { return rows.length; },
+      push(...batch) { rows.push(...batch); },
+      at(frame) { return frame >= first ? rows[frame - first] : undefined; },
+      slice(from, end) {
+        if (from < first) throw Error('Input cursor behind retained history');
+        return rows.slice(from - first, end - first);
+      },
+      release(consumed, peers) {
+        for (const peer of peers ? (Array.isArray(peers) ? peers : peers.values()) : []) {
+          if (peer.connected) consumed = Math.min(consumed, peer.reader);
+        }
+        const drop = consumed - first;
+        if (drop < 60) return;
+        rows = rows.slice(drop);
+        first = consumed;
+      },
+    };
+  };
+
+  for (let seed = 1; seed <= 15; seed++) {
+    const rng = makeRng(seed + 1000);
+    const ref = refInputHistory();
+    const sut = inputHistory();
+    const peers = [
+      { connected: true, reader: 0 },
+      { connected: true, reader: 0 },
+      { connected: false, reader: 0 },
+    ];
+    for (let op = 0; op < 800; op++) {
+      const r = rng();
+      if (r < 0.55) {
+        const n = rng() < 0.75 ? 1 : 1 + Math.floor(rng() * 5);
+        const batch = Array.from({ length: n }, (_, k) => [op, k]);
+        ref.push(...batch);
+        sut.push(...batch);
+      } else if (r < 0.8) {
+        const from = ref.first + Math.floor(rng() * Math.max(1, ref.retained + 4));
+        const end = from + Math.floor(rng() * 110);
+        assert.deepEqual(sut.slice(from, end), ref.slice(from, end), `slice seed=${seed} op=${op}`);
+        const q = ref.first - 2 + Math.floor(rng() * (ref.retained + 5));
+        assert.deepEqual(sut.at(q), ref.at(q), `at seed=${seed} op=${op}`);
+      } else {
+        for (const p of peers) {
+          if (rng() < 0.2) p.connected = !p.connected;
+          if (p.connected) p.reader = Math.min(ref.length, Math.max(ref.first, p.reader + Math.floor(rng() * 80)));
+        }
+        const consumed = ref.first + Math.floor(rng() * (ref.retained + 10));
+        ref.release(consumed, peers);
+        sut.release(consumed, peers);
+      }
+      assert.equal(sut.first, ref.first);
+      assert.equal(sut.length, ref.length);
+      assert.equal(sut.retained, ref.retained);
+    }
+  }
+
+  // Naive reference comparisons
+  const refComparisons = () => {
+    const pending = new Map();
+    const counts = { compared: 0, mismatches: 0, fullChecks: 0, fullMismatch: 0 };
+    return {
+      counts,
+      record(side, frame, hash, full = false) {
+        const key = (full ? 'ram' : 'tick') + frame;
+        const other = pending.get(key);
+        if (!other) {
+          pending.set(key, { side, hash });
+          if (pending.size > 2048) pending.delete(pending.keys().next().value);
+          return;
+        }
+        if (other.side === side) return;
+        pending.delete(key);
+        counts[full ? 'fullChecks' : 'compared']++;
+        if (other.hash !== hash) {
+          counts[full ? 'fullMismatch' : 'mismatches']++;
+          counts.firstMismatch = Math.min(counts.firstMismatch ?? frame, frame);
+        }
+      },
+    };
+  };
+
+  for (let seed = 1; seed <= 15; seed++) {
+    const rng = makeRng(seed + 2000);
+    const ref = refComparisons();
+    const sut = comparisons();
+    for (let i = 0; i < 3200; i++) {
+      const side = rng() < 0.5 ? 0 : 1;
+      const full = rng() < 0.1;
+      const frame = rng() < 0.05 ? `s-${Math.floor(rng() * 40)}` : Math.floor(rng() * 3500);
+      const hash = rng() < 0.9 ? `h-${frame}` : `bad-${i}`;
+      ref.record(side, frame, hash, full);
+      sut.record(side, frame, hash, full);
+    }
+    assert.deepEqual(sut.counts, ref.counts, `comparisons seed=${seed}`);
+  }
+});
