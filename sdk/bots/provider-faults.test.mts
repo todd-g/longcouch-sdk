@@ -330,3 +330,38 @@ test('collectFrame handles mixed replayed/live seats and preserves invalid-frame
   assert.deepEqual(frame0.pads[1], pad);
   await provider.close();
 });
+
+test('fast bot.input path preserves exact error classification for throwing envelope vs throwing pad proxy', async () => {
+  const provider = createBotControllerProvider({ clock: () => 0 });
+  const h0 = createMemoryEndpoint(undefined, { clone: false });
+  const h1 = createMemoryEndpoint(undefined, { clone: false });
+  const a0 = provider.assignSeat(0, { endpoint: h0.endpoint, observationSchema: LANE_PILOT_SCHEMA });
+  const a1 = provider.assignSeat(1, { endpoint: h1.endpoint, observationSchema: LANE_PILOT_SCHEMA });
+  const obs = { schema: LANE_PILOT_SCHEMA, view: 'player' as const, fields: { lateralOffset: 0 } };
+
+  // Seat 0: throwing proxy as envelope -> malformedMessages (seat remains active)
+  provider.dispatch(0, { sourceFrame: 0, targetFrame: 0, observation: obs });
+  const badEnvelope = new Proxy({}, { getPrototypeOf() { throw new Error('boom-env'); } });
+  h0.emitMessage(badEnvelope);
+  assert.equal(provider.seatInfo(0).status, 'active');
+  assert.equal(provider.seatInfo(0).stats.malformedMessages, 1);
+  const d0 = provider.collect(0, 0);
+  assert.equal(d0.source, 'neutral-invalid');
+
+  // Seat 1: valid matching bot.input envelope with throwing proxy pad -> host-handler-error crash on seat 1 only
+  provider.dispatch(1, { sourceFrame: 0, targetFrame: 0, observation: obs });
+  const badPad = new Proxy({}, { getPrototypeOf() { throw new Error('boom-pad'); } });
+  h1.emitMessage({
+    version: PROTOCOL_VERSION,
+    kind: 'bot.input',
+    seat: 1,
+    generation: a1.generation,
+    targetFrame: 0,
+    pad: badPad,
+  });
+  assert.equal(provider.seatInfo(1).status, 'crashed');
+  assert.equal(provider.seatInfo(1).stats.crashes, 1);
+  assert.equal(provider.seatInfo(0).status, 'active', 'seat 1 crash must stay isolated from seat 0');
+  assert.equal(a0.generation, 1);
+  await provider.close();
+});

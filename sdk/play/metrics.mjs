@@ -230,7 +230,7 @@ export function comparisons() {
   return {
     counts,
     record(side, frame, hash, full = false) {
-      if (!full && typeof frame === 'number' && Number.isSafeInteger(frame) && frame >= 0 && frame <= MAX_NUMERIC_COMPARE_FRAME) {
+      if (!full && Number.isSafeInteger(frame) && frame >= 0 && frame <= MAX_NUMERIC_COMPARE_FRAME) {
         if (slotFrame === null) {
           slotFrame = new Float64Array(64).fill(-1);
           slotSide = new Array(64);
@@ -252,8 +252,8 @@ export function comparisons() {
           }
           return;
         }
-        const key = frame * 2;
         if (pending.size > 0) {
+          const key = frame * 2;
           const other = pending.get(key);
           if (other) {
             if (other.side === side) return;
@@ -271,19 +271,23 @@ export function comparisons() {
           slotSide[idx] = side;
           slotHash[idx] = hash;
           slotCount++;
-          evictIfNeeded();
+          if (pending.size > 0 && pending.size + slotCount > 2048) {
+            pending.delete(pending.keys().next().value);
+          }
           return;
         }
         pending.set(sf * 2, { side: slotSide[idx], hash: slotHash[idx] });
         slotFrame[idx] = frame;
         slotSide[idx] = side;
         slotHash[idx] = hash;
-        evictIfNeeded();
+        if (pending.size + slotCount > 2048) {
+          pending.delete(pending.keys().next().value);
+        }
         return;
       }
 
       const key =
-        typeof frame === 'number' && Number.isSafeInteger(frame) && frame >= 0 && frame <= MAX_NUMERIC_COMPARE_FRAME
+        Number.isSafeInteger(frame) && frame >= 0 && frame <= MAX_NUMERIC_COMPARE_FRAME
           ? frame * 2 + (full ? 1 : 0)
           : (full ? 'ram' : 'tick') + frame;
       const other = pending.get(key);

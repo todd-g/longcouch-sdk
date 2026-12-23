@@ -103,3 +103,46 @@ test('cleanCardAsk rejects duplicate seats across ports 0..15, invalid fields, a
     null,
   );
 });
+
+test('LiveMomentContext supports destructuring, freezes prototype, and rejects stashed ctx during later moments', () => {
+  const banners: string[] = [];
+  const bus = createMomentPlugins({
+    matchId: 'm-ctx',
+    game: 'g',
+    onBanner: (r) => banners.push(r.text),
+  });
+  let stashedBanner: ((text: string) => boolean) | null = null;
+  let stashedCtx: Parameters<Parameters<typeof bus.register>[0]['onMoment']>[1] | null = null;
+  let protoFrozen = false;
+  let ownKeyCount = -1;
+  let staleResultDuringNextMoment: boolean | null = null;
+
+  bus.register({
+    id: 'p1',
+    onMoment(m, ctx) {
+      if (m.seq === 1) {
+        protoFrozen = Object.isFrozen(Object.getPrototypeOf(ctx));
+        ownKeyCount = Reflect.ownKeys(ctx).length;
+        const { banner } = ctx;
+        stashedBanner = banner;
+        stashedCtx = ctx;
+        assert.equal(banner('First'), true);
+        assert.equal(banner('Duplicate'), false);
+      } else if (m.seq === 2) {
+        // Stashed ctx and destructured method from seq 1 must remain expired even during seq 2.
+        staleResultDuringNextMoment = stashedBanner!('Stale1') || stashedCtx!.banner('Stale2');
+        assert.equal(ctx.banner('Second'), true);
+      }
+    },
+  });
+
+  bus.receive({ seq: 1, frame: 10, roundStart: 0, event: { kind: 'kill', by: 0, on: 1 } });
+  assert.equal(stashedBanner!('AfterReturn'), false);
+  bus.receive({ seq: 2, frame: 20, roundStart: 0, event: { kind: 'kill', by: 0, on: 1 } });
+
+  assert.equal(protoFrozen, true, 'LiveMomentContext prototype must be frozen against cross-plugin tampering');
+  assert.equal(ownKeyCount, 0, 'LiveMomentContext must not expose private state as own keys');
+  assert.equal(staleResultDuringNextMoment, false);
+  assert.deepEqual(banners, ['First', 'Second']);
+  bus.close();
+});

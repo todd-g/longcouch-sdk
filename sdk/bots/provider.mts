@@ -38,6 +38,11 @@ import {
   type InputSource,
   type RecordedInput,
 } from './replay.mts';
+import {
+  UNMATCHED_BOT_INPUT,
+  extractMatchingBotInputRawPad,
+  validatePadDirect,
+} from './protocol-internal.mts';
 import { createInternalInputRecorder, type InternalBotInputRecorder } from './recorder-core.mts';
 
 export type SeatStatus = 'unassigned' | 'active' | 'disabled' | 'crashed';
@@ -695,6 +700,47 @@ export function createBotControllerProvider(options: BotProviderOptions = {}): B
               ) {
                 state.stats.staleGenerations += 1;
                 return;
+              }
+              const pending = state.pending;
+              if (pending !== null && pending.accepted === null && pending.rejectedReason === null && !pending.late) {
+                let rawPad: unknown = UNMATCHED_BOT_INPUT;
+                let readFailed = false;
+                try {
+                  rawPad = extractMatchingBotInputRawPad(message, state.seat, boundGeneration, pending.targetFrame);
+                } catch {
+                  readFailed = true;
+                }
+                if (readFailed) {
+                  handleBotMessage(state, boundGeneration, boundEndpoint, {
+                    ok: false,
+                    reason: 'message could not be read',
+                  });
+                  return;
+                }
+                if (rawPad !== UNMATCHED_BOT_INPUT) {
+                  if (clock() > pending.deadlineAt) {
+                    state.stats.lateReplies += 1;
+                    pending.late = true;
+                    notifyWaiters(state);
+                    return;
+                  }
+                  const fastPad = validatePadDirect(rawPad, state.controls);
+                  if (fastPad !== null) {
+                    pending.accepted = fastPad;
+                    notifyWaiters(state);
+                    return;
+                  }
+                  const padValidation = validatePadInput(rawPad, state.controls);
+                  if (!padValidation.ok) {
+                    state.stats.invalidPads += 1;
+                    pending.rejectedReason = padValidation.reason;
+                    notifyWaiters(state);
+                    return;
+                  }
+                  pending.accepted = padValidation.value;
+                  notifyWaiters(state);
+                  return;
+                }
               }
               let parsed: ParsedBotEnvelope;
               try {
