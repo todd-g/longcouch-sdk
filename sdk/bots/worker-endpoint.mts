@@ -15,14 +15,22 @@ import type { BotEndpoint, BotMessageListener, HostToBotMessage } from './protoc
 function listeners<T>() {
   const handlers = new Set<(value: T) => void>();
   let single: ((value: T) => void) | null = null;
+  // Cached immutable snapshot for multi-listener delivery; invalidated on mutation
+  // without mutating any array currently being iterated.
+  let snapshot: ((value: T) => void)[] | null = null;
   let closed = false;
   return {
     subscribe(handler: (value: T) => void) {
       if (closed) return () => {};
+      const prevSize = handlers.size;
       handlers.add(handler);
-      single = handlers.size === 1 ? handler : null;
+      if (handlers.size !== prevSize) {
+        snapshot = null;
+        single = handlers.size === 1 ? handler : null;
+      }
       return () => {
         if (!handlers.delete(handler)) return;
+        snapshot = null;
         single = handlers.size === 1 ? (handlers.values().next().value ?? null) : null;
       };
     },
@@ -40,12 +48,17 @@ function listeners<T>() {
       // present at the start of this delivery should see the current message.
       // A throwing handler must not starve the others; rethrow the first fault
       // only after everyone has seen the message.
-      const snapshot = Array.from(handlers);
+      let list = snapshot;
+      if (list === null) {
+        list = Array.from(handlers);
+        snapshot = list;
+      }
       let failed = false;
       let fault: unknown;
-      for (let i = 0; i < snapshot.length; i++) {
+      for (let i = 0; i < list.length; i++) {
         try {
-          snapshot[i]!(value);
+          const fn = list[i]!;
+          fn(value);
         } catch (error) {
           if (!failed) {
             failed = true;
@@ -58,6 +71,7 @@ function listeners<T>() {
     close() {
       closed = true;
       single = null;
+      snapshot = null;
       handlers.clear();
     },
     get size() {
@@ -116,7 +130,8 @@ export function createWebWorkerEndpoint(target: WebWorkerLike): BotEndpoint {
   const errors = listeners<unknown>();
   let terminated = false;
   const receive: EventListener = (event) => {
-    messages.emit('data' in event ? event.data : event);
+    const data = (event as { data?: unknown }).data;
+    messages.emit(data !== undefined || 'data' in event ? data : event);
   };
   const onError: EventListener = (event) => {
     // The controller can detach itself synchronously on a crash. Only

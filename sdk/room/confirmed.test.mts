@@ -1,6 +1,8 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { createResultsObserver } from '../results/observer.ts';
+import { createInternalResultsObserver, createResultsObserver } from '../results/observer.ts';
+import { keepRace, raceNow } from '../results/kept.ts';
+import type { Mem } from '../results/memory.ts';
 import type { GameReader } from '../results/types.ts';
 import { confirmedReader, type ConfirmedEvent, type ReaderCheckpoint } from './confirmed.mts';
 
@@ -644,4 +646,182 @@ test('replaying an equal-valued map restores iteration order for reader tie brea
   journal.confirm(16);
   assert.deepEqual(events.map(({ event }) => 'by' in event && event.by), [1]);
   assert.deepEqual(journal.checkpoint().state.seen, [['a', 1], ['b', 2]]);
+});
+
+test('tracked seen/memo snapshots stay isolated across rollback re-mutations, 4-slot ring wraparound, and reentrant status()', () => {
+  const seenSnapshots: Array<[number, number]> = [];
+  let pendingDuringPublish: number[] = [];
+  let journal!: ReturnType<typeof confirmedReader>;
+  const r: GameReader = {
+    game: 'track',
+    signature: [],
+    observe: () => ({ phase: 'play' }),
+    watch(mem, seen, emit) {
+      const val = mem.u32(0);
+      // Repeated identical writes must not alter snapshot or order; rollback + new write must get distinct version.
+      seen.set('fixed', 42);
+      if (seen.get('v') !== val) {
+        seen.set('v', val);
+        emit({ kind: 'lead', by: val, on: null, n: val });
+      }
+    },
+    views: (seen) => {
+      // Mutating the defensive copy passed to views() must never poison committed or pending snapshots.
+      const v = seen.get('v') ?? -1;
+      seen.set('v', 999);
+      seen.delete('fixed');
+      seenSnapshots.push([v, seen.size]);
+      return 4;
+    },
+  };
+  const published: ConfirmedEvent[] = [];
+  journal = confirmedReader(r, (ev) => {
+    pendingDuringPublish.push(journal.status().pending);
+    published.push(ev);
+  });
+
+  // Exercise 4-slot ring wraparound across 12 sequential speculative/rollback/confirm cycles.
+  let f = 1;
+  for (let cycle = 0; cycle < 12; cycle++) {
+    const start = f;
+    // Push 3 speculative polls with value A.
+    for (let k = 0; k < 24; k++) journal.step(f++, () => cycle * 10 + 1);
+    assert.equal(journal.status().pending, 3);
+    // Rewind 2 polls and write a distinct value B (must not collide with discarded speculative version).
+    const rewindTo = start + 8;
+    for (let rf = rewindTo; rf < start + 24; rf++) journal.step(rf, () => cycle * 10 + 2);
+    assert.equal(journal.status().pending, 3);
+    // Confirm 2 polls at once, verifying status().pending decrements before each publish.
+    journal.confirm(start + 15);
+    assert.equal(journal.status().pending, 1);
+    journal.confirm(start + 23);
+    assert.equal(journal.status().pending, 0);
+  }
+  // Every cycle emits at poll 1 (cycle*10+1) and poll 2 (cycle*10+2), poll 3 has no change.
+  assert.equal(published.length, 24);
+  assert.equal(seenSnapshots.length, 24);
+  // During the first publish of each 2-poll confirm, 2 pending entries remain (1 confirmed + 1 unconfirmed).
+  for (let i = 0; i < 12; i++) {
+    assert.equal(pendingDuringPublish[i * 2], 2);
+    assert.equal(pendingDuringPublish[i * 2 + 1], 1);
+    assert.equal(seenSnapshots[i * 2]![0], i * 10 + 1);
+    assert.equal(seenSnapshots[i * 2 + 1]![0], i * 10 + 2);
+  }
+  const cp = journal.checkpoint();
+  assert.deepEqual(cp.state.seen, [
+    ['fixed', 42],
+    ['v', 112],
+  ]);
+});
+
+test('TrackedMap getOrInsert/getOrInsertComputed mutations roll back cleanly and unchanged keepRace polls reuse snapshot map', () => {
+  type UpsertMap = Map<string, number> & {
+    getOrInsert(key: string, defaultValue: number): number;
+    getOrInsertComputed(key: string, callback: (key: string) => number): number;
+  };
+  let mode: 'speculative' | 'clean' = 'speculative';
+  const r: GameReader = {
+    game: 'upsert',
+    signature: [],
+    observe: () => ({ phase: 'play' }),
+    watch(mem, seen, emit) {
+      const m = seen as UpsertMap;
+      if (mem.u32(0) === 1) {
+        const a = m.getOrInsert('specA', 10);
+        const b = m.getOrInsertComputed('specB', () => 20);
+        emit({ kind: 'lead', by: a + b, on: null, n: null });
+      }
+    },
+    keep(_mem, seen) {
+      keepRace(seen, 4, 3, [
+        { port: 0, place: 1, lap: 2 },
+        { port: 1, place: 2, lap: 2 },
+      ]);
+    },
+    now: raceNow,
+  };
+
+  // 1. Rollback must discard speculative getOrInsert / getOrInsertComputed keys.
+  const published: ConfirmedEvent[] = [];
+  const journal = confirmedReader(r, (ev) => published.push(ev));
+  for (let f = 1; f <= 8; f++) journal.step(f, () => 0);
+  journal.confirm(8);
+  // Speculative poll at frame 16 inserts specA and specB via getOrInsert*.
+  for (let f = 9; f <= 16; f++) journal.step(f, () => (mode === 'speculative' ? 1 : 0));
+  // Roll back to frame 12 and re-run without inserting specA/specB.
+  mode = 'clean';
+  for (let f = 12; f <= 16; f++) journal.step(f, () => 0);
+  journal.confirm(16);
+  assert.equal(published.length, 0);
+  const seenKeys = new Map(journal.checkpoint().state.seen);
+  assert.equal(seenKeys.has('specA'), false, 'speculative getOrInsert key must be removed on rollback');
+  assert.equal(seenKeys.has('specB'), false, 'speculative getOrInsertComputed key must be removed on rollback');
+  assert.deepEqual(journal.now(0), { kind: 'race', place: 1, of: 4, lap: 2, laps: 3 });
+
+  // 2. Unchanged keepRace polls delete + re-insert identical keys and must reuse the previous snapshot Map.
+  const obs = createInternalResultsObserver(r, () => {});
+  obs.observe(8, () => 0);
+  const snap1 = obs.snapshotLight();
+  obs.observe(16, () => 0);
+  const snap2 = obs.snapshotLight(snap1);
+  assert.equal(snap2.seen, snap1.seen, 'unchanged keepRace poll must reuse prior seen Map snapshot');
+  assert.equal(snap2, snap1, 'unchanged keepRace poll must reuse prior LightObserverSnapshot');
+});
+
+test('each observer poll receives a distinct Mem identity safe for WeakMap caches and post-poll reads', () => {
+  const seenMems = new WeakMap<Mem, number>();
+  const captured: Mem[] = [];
+  let pollNum = 0;
+  const r: GameReader = {
+    game: 'weakmap',
+    signature: [],
+    observe(mem) {
+      pollNum++;
+      assert.equal(seenMems.has(mem), false, 'every poll must receive a distinct Mem object');
+      seenMems.set(mem, pollNum);
+      captured.push(mem);
+      assert.equal(mem.u32(0), pollNum * 100);
+      return { phase: 'play' };
+    },
+    watch(mem) {
+      assert.equal(seenMems.get(mem), pollNum, 'watch and observe in the same poll share the same Mem');
+      assert.equal(mem.u32(0), pollNum * 100);
+    },
+  };
+  const journal = confirmedReader(r, () => {});
+  let val = 100;
+  for (let f = 1; f <= 8; f++) journal.step(f, () => val);
+  journal.confirm(8);
+  val = 200;
+  for (let f = 9; f <= 16; f++) journal.step(f, () => val);
+  journal.confirm(16);
+
+  assert.equal(captured.length, 2);
+  assert.notEqual(captured[0], captured[1]);
+  // Reading a cached word from an earlier poll's Mem still returns that poll's value without throwing.
+  assert.equal(captured[0]!.u32(0), 100);
+  assert.equal(captured[1]!.u32(0), 200);
+});
+
+test('Mem accessors support destructured detached calls', () => {
+  let observed = 0;
+  const r: GameReader = {
+    game: 'detached-mem',
+    signature: [],
+    observe({ u8, s8, u16, s16, u32, s32, ptr }) {
+      assert.equal(u32(0), 0x80001234);
+      assert.equal(s32(0), 0x80001234 | 0);
+      assert.equal(u16(0), 0x8000);
+      assert.equal(s16(0), -0x8000);
+      assert.equal(u8(0), 0x80);
+      assert.equal(s8(0), -128);
+      assert.equal(ptr(0), 0x80001234);
+      observed++;
+      return { phase: 'play' };
+    },
+  };
+  const journal = confirmedReader(r, () => {});
+  for (let f = 1; f <= 8; f++) journal.step(f, () => 0x80001234);
+  journal.confirm(8);
+  assert.equal(observed, 1);
 });

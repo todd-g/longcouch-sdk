@@ -272,12 +272,12 @@ export function createBotControllerProvider(options: BotProviderOptions = {}): B
   // terminate the other's bot.
   const boundEndpoints = new Map<BotEndpoint, Slot>();
 
-  const seats: Record<Slot, MutableSeatState> = {
-    0: makeSeat(0),
-    1: makeSeat(1),
-    2: makeSeat(2),
-    3: makeSeat(3),
-  };
+  const seats: [MutableSeatState, MutableSeatState, MutableSeatState, MutableSeatState] = [
+    makeSeat(0),
+    makeSeat(1),
+    makeSeat(2),
+    makeSeat(3),
+  ];
 
   function makeSeat(seat: Slot): MutableSeatState {
     return {
@@ -333,13 +333,13 @@ export function createBotControllerProvider(options: BotProviderOptions = {}): B
   }
 
   function collectSeatUnrecorded(seat: Slot, state: MutableSeatState, targetFrame: number): FrameDecision {
-    if (state.status === 'unassigned') {
-      return commitDecision(seat, targetFrame, NEUTRAL_PAD, 'neutral-unassigned', state.generation);
-    }
-    if (state.status === 'disabled') {
-      return commitDecision(seat, targetFrame, NEUTRAL_PAD, 'neutral-disabled', state.generation);
-    }
-    if (state.status === 'crashed') {
+    if (state.status !== 'active') {
+      if (state.status === 'unassigned') {
+        return commitDecision(seat, targetFrame, NEUTRAL_PAD, 'neutral-unassigned', state.generation);
+      }
+      if (state.status === 'disabled') {
+        return commitDecision(seat, targetFrame, NEUTRAL_PAD, 'neutral-disabled', state.generation);
+      }
       return commitDecision(seat, targetFrame, NEUTRAL_PAD, 'neutral-crashed', state.generation);
     }
 
@@ -807,9 +807,9 @@ export function createBotControllerProvider(options: BotProviderOptions = {}): B
     dispatch(seat: Slot, request: DispatchRequest): DispatchResult {
       const state = requireSeat(seat);
       if (closed) return { ok: false, seat, reason: 'closed' };
-      if (state.status === 'unassigned') return { ok: false, seat, reason: 'unassigned' };
-      if (state.status === 'disabled') return { ok: false, seat, reason: 'disabled' };
-      if (state.status === 'crashed') return { ok: false, seat, reason: 'crashed' };
+      if (state.status !== 'active') {
+        return { ok: false, seat, reason: state.status };
+      }
       if (
         !isFrameIndex(request.sourceFrame) ||
         !isFrameIndex(request.targetFrame) ||

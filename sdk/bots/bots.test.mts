@@ -1089,3 +1089,385 @@ test('4-seat mixed sparse/dense recorder, partial export immutability, trusted v
   const pub = await runProvider(true);
   assert.deepEqual(trusted, pub, 'trusted internal recorder must produce byte-identical serialized tape and replay decisions');
 });
+
+test('validateObservation fast array & walk-state paths reject getters, setters, proxies, prototype getters, and reentrant proxies safely', () => {
+  let getterHits = 0;
+
+  // Array element with getter -> rejected without invoking getter.
+  const arrWithGetter: unknown[] = [1, 2];
+  Object.defineProperty(arrWithGetter, 1, {
+    enumerable: true,
+    get() {
+      getterHits++;
+      return 2;
+    },
+  });
+  const r1 = validateObservation({ schema: 'a.v1', view: 'player', fields: { arr: arrWithGetter } });
+  assert.equal(r1.ok, false);
+  if (!r1.ok) assert.equal(r1.reason, 'fields.arr[1] must be a data property');
+
+  // Array element with setter-only accessor -> rejected as data property.
+  const arrWithSetter: unknown[] = [1, 2];
+  Object.defineProperty(arrWithSetter, 1, {
+    enumerable: true,
+    set() {},
+  });
+  const r2 = validateObservation({ schema: 'a.v1', view: 'player', fields: { arr: arrWithSetter } });
+  assert.equal(r2.ok, false);
+  if (!r2.ok) assert.equal(r2.reason, 'fields.arr[1] must be a data property');
+
+  // Array element with explicit undefined data value -> unsupported type undefined (not data-property error).
+  const r3 = validateObservation({ schema: 'a.v1', view: 'player', fields: { arr: [1, undefined] } });
+  assert.equal(r3.ok, false);
+  if (!r3.ok) assert.equal(r3.reason, 'fields.arr[1] has unsupported type undefined');
+
+  // Sparse array when Array.prototype has an accessor at the hole index -> sparse error, prototype getter untouched.
+  Object.defineProperty(Array.prototype, 1, {
+    configurable: true,
+    get() {
+      getterHits++;
+      return 99;
+    },
+  });
+  try {
+    // eslint-disable-next-line no-sparse-arrays
+    const sparse = [1, , 3];
+    const r4 = validateObservation({ schema: 'a.v1', view: 'player', fields: { arr: sparse } });
+    assert.equal(r4.ok, false);
+    if (!r4.ok) assert.equal(r4.reason, 'fields.arr[1] must not be sparse');
+  } finally {
+    delete (Array.prototype as Record<number, unknown>)[1];
+  }
+
+  // Proxy wrapping an array -> must never invoke proxy get trap for elements.
+  const arrProxy = new Proxy([1, 2], {
+    get(target, prop, receiver) {
+      if (prop === 'length') return Reflect.get(target, prop, receiver);
+      getterHits++;
+      return 999;
+    },
+  });
+  const r5 = validateObservation({ schema: 'a.v1', view: 'player', fields: { arr: arrProxy } });
+  assert.equal(r5.ok, true);
+  if (r5.ok) assert.deepEqual(r5.value.fields.arr, [1, 2]);
+
+  // Reentrant Proxy calling validateObservation during nested walk -> shared walk state stays isolated.
+  let innerOk = false;
+  const reentrant = new Proxy(
+    { x: 1 },
+    {
+      getOwnPropertyDescriptor(target, prop) {
+        if (prop === 'x') {
+          const inner = validateObservation({ schema: 'inner.v1', view: 'public', fields: { nested: [10, 20] } });
+          innerOk = inner.ok && Array.isArray(inner.value.fields.nested) && inner.value.fields.nested[1] === 20;
+        }
+        return Reflect.getOwnPropertyDescriptor(target, prop);
+      },
+    },
+  );
+  const r6 = validateObservation({ schema: 'outer.v1', view: 'player', fields: { a: [reentrant], b: { c: 7 } } });
+  assert.equal(innerOk, true);
+  assert.equal(r6.ok, true);
+  if (r6.ok) {
+    assert.deepEqual(r6.value.fields.a, [{ x: 1 }]);
+    assert.deepEqual(r6.value.fields.b, { c: 7 });
+  }
+
+  // Null-prototype nested object and -0 normalization inside arrays.
+  const nullObj = Object.create(null) as Record<string, unknown>;
+  nullObj.z = -0;
+  const r7 = validateObservation({ schema: 'a.v1', view: 'player', fields: { nullObj, nums: [-0, 1] } });
+  assert.equal(r7.ok, true);
+  if (r7.ok) {
+    const outNull = r7.value.fields.nullObj as Record<string, unknown>;
+    const outNums = r7.value.fields.nums as readonly number[];
+    assert.equal(Object.is(outNull.z, 0), true);
+    assert.equal(Object.is(outNums[0], 0), true);
+    assert.equal(Object.isFrozen(outNull), true);
+    assert.equal(Object.isFrozen(outNums), true);
+  }
+
+  assert.equal(getterHits, 0);
+});
+
+test('fast bot.input envelope and pad validation reject setter-only accessors, non-enumerable fields, and normalize -0 through pad cache', async () => {
+  let getterHits = 0;
+  const provider = createBotControllerProvider({ clock: () => 0 });
+  const ep = createMemoryEndpoint(undefined, { clone: false });
+  const { generation } = provider.assignSeat(0, { endpoint: ep.endpoint, observationSchema: LANE_PILOT_SCHEMA });
+
+  // Frame 0: setter-only pad property on envelope -> rejected via fallback without invoking anything.
+  provider.dispatch(0, { sourceFrame: 0, targetFrame: 0, observation: trackObs() });
+  const setterEnv = { version: PROTOCOL_VERSION, kind: 'bot.input', seat: 0, generation, targetFrame: 0 };
+  Object.defineProperty(setterEnv, 'pad', { enumerable: true, set() {} });
+  ep.emitMessage(setterEnv);
+  assert.equal(provider.collect(0, 0).source, 'neutral-invalid');
+  assert.equal(provider.seatInfo(0).stats.malformedMessages, 1);
+
+  // Frame 1: setter-only field inside pad -> rejected as invalid pad.
+  provider.dispatch(0, { sourceFrame: 1, targetFrame: 1, observation: trackObs() });
+  const setterPad = { lx: 0, ly: 0, cx: 0, cy: 0 };
+  Object.defineProperty(setterPad, 'buttons', { enumerable: true, set() {} });
+  ep.emitMessage({ version: PROTOCOL_VERSION, kind: 'bot.input', seat: 0, generation, targetFrame: 1, pad: setterPad });
+  assert.equal(provider.collect(0, 1).source, 'neutral-invalid');
+  assert.equal(provider.seatInfo(0).stats.invalidPads, 1);
+
+  // Frame 2: non-enumerable getter replacing expected pad field with an extra enumerable key -> rejected, getter untouched.
+  provider.dispatch(0, { sourceFrame: 2, targetFrame: 2, observation: trackObs() });
+  const hiddenGetterPad = { lx: 0, ly: 0, cx: 0, cy: 0, extra: 1 };
+  Object.defineProperty(hiddenGetterPad, 'buttons', {
+    enumerable: false,
+    get() {
+      getterHits++;
+      return 1;
+    },
+  });
+  ep.emitMessage({ version: PROTOCOL_VERSION, kind: 'bot.input', seat: 0, generation, targetFrame: 2, pad: hiddenGetterPad });
+  assert.equal(provider.collect(0, 2).source, 'neutral-invalid');
+
+  // Frame 3 & 4: valid pad with -0 normalizes to +0 and remains frozen across cache hits.
+  provider.dispatch(0, { sourceFrame: 3, targetFrame: 3, observation: trackObs() });
+  ep.emitMessage({
+    version: PROTOCOL_VERSION,
+    kind: 'bot.input',
+    seat: 0,
+    generation,
+    targetFrame: 3,
+    pad: { buttons: 1, lx: -0, ly: -0, cx: -0, cy: -0 },
+  });
+  const d3 = provider.collect(0, 3);
+  assert.equal(d3.source, 'bot');
+  assert.equal(Object.isFrozen(d3.pad), true);
+  assert.equal(Object.is(d3.pad.lx, 0), true);
+  assert.equal(Object.is(d3.pad.ly, 0), true);
+
+  assert.equal(getterHits, 0);
+  await provider.close();
+});
+
+test('pad cache and validateObservation walk-state cleanup stay immune to Array.prototype getters', async () => {
+  // 1. Array.prototype getter at pad cache slot must never bypass frozen pad immutability or be invoked.
+  const b = 1;
+  const lx = 73;
+  const ly = -19;
+  const cx = 11;
+  const cy = -7;
+  const cacheIdx = (Math.imul(b, 31) + Math.imul(lx + 128, 17) + Math.imul(ly + 128, 7) + cx + cy) & 511;
+  let padProtoHits = 0;
+  Object.defineProperty(Array.prototype, cacheIdx, {
+    configurable: true,
+    get() {
+      padProtoHits++;
+      return { buttons: b, lx, ly, cx, cy }; // mutable spoofed object
+    },
+  });
+  try {
+    const provider = createBotControllerProvider({ clock: () => 0 });
+    const ep = createMemoryEndpoint(undefined, { clone: false });
+    const { generation } = provider.assignSeat(0, { endpoint: ep.endpoint, observationSchema: LANE_PILOT_SCHEMA });
+    provider.dispatch(0, { sourceFrame: 0, targetFrame: 0, observation: trackObs() });
+    ep.emitMessage({
+      version: PROTOCOL_VERSION,
+      kind: 'bot.input',
+      seat: 0,
+      generation,
+      targetFrame: 0,
+      pad: { buttons: b, lx, ly, cx, cy },
+    });
+    const d = provider.collect(0, 0);
+    assert.equal(d.source, 'bot');
+    assert.equal(Object.isFrozen(d.pad), true);
+    assert.deepEqual(d.pad, { buttons: b, lx, ly, cx, cy });
+    assert.equal(padProtoHits, 0);
+    await provider.close();
+  } finally {
+    delete (Array.prototype as Record<number, unknown>)[cacheIdx];
+  }
+
+  // 2. Throwing getter on Array.prototype[1] + throwing Proxy mid-walk must not poison shared walk state.
+  let arrProtoHits = 0;
+  Object.defineProperty(Array.prototype, 1, {
+    configurable: true,
+    get() {
+      arrProtoHits++;
+      throw new Error('Array.prototype[1] getter invoked');
+    },
+  });
+  try {
+    const boom = new Proxy(
+      { a: 1 },
+      {
+        ownKeys() {
+          throw new Error('proxy-mid-walk');
+        },
+      },
+    );
+    const prevNested: Record<string, unknown> = { inner: boom };
+    assert.throws(
+      () => validateObservation({ schema: 'a.v1', view: 'player', fields: { nested: prevNested } }),
+      /proxy-mid-walk/,
+    );
+    // Replace boom and re-validate prevNested while Array.prototype[1] still throws:
+    // proves finally cleared ancestors/rawFields and pushAncestor/popAncestor never touch Array.prototype[1].
+    prevNested.inner = { ok: 1 };
+    const next = validateObservation({ schema: 'a.v1', view: 'player', fields: { nested: prevNested } });
+    assert.equal(next.ok, true);
+    assert.deepEqual(next.value.fields, { nested: { inner: { ok: 1 } } });
+    assert.equal(arrProtoHits, 0);
+  } finally {
+    delete (Array.prototype as Record<number, unknown>)[1];
+  }
+});
+
+test('trusted frozen bot pads still enforce stricter per-seat ControlLimits and cached endpoint snapshots isolate mid-delivery edits and faults', async () => {
+  // 1. A frozen pad produced by decideLanePilotPad under default limits must still be rejected
+  // when delivered to a seat configured with stricter buttonMask / stick bounds.
+  const loosePad = decideLanePilotPad(trackObs({ lateralOffset: -0.9, upcomingCurve: 0.9, speedRatio: 0.6 }), DEFAULT_CONTROL_LIMITS);
+  assert.ok(loosePad.buttons !== 0 && loosePad.lx !== 0);
+
+  // Pre-populate the exact same padCache slot via recorder (untrusted path) before trusted bot pad uses it.
+  const rec = createInputRecorder();
+  rec.record({ seat: 0, frame: 0, generation: 1, pad: { ...loosePad }, source: 'bot' });
+  const sharedPad = decideLanePilotPad(trackObs({ lateralOffset: -0.9, upcomingCurve: 0.9, speedRatio: 0.6 }), DEFAULT_CONTROL_LIMITS);
+  assert.equal(Object.isFrozen(sharedPad), true);
+
+  const strictControls: ControlLimits = Object.freeze({
+    buttonMask: 0, // no buttons allowed
+    stickMin: -10,
+    stickMax: 10,
+    cStickMin: 0,
+    cStickMax: 0,
+  });
+  const provider = createBotControllerProvider({ clock: () => 0 });
+  const ep = createMemoryEndpoint(undefined, { clone: false });
+  const { generation } = provider.assignSeat(0, {
+    endpoint: ep.endpoint,
+    observationSchema: LANE_PILOT_SCHEMA,
+    controls: strictControls,
+  });
+  provider.dispatch(0, { sourceFrame: 0, targetFrame: 0, observation: trackObs() });
+  ep.emitMessage({
+    version: PROTOCOL_VERSION,
+    kind: 'bot.input',
+    seat: 0,
+    generation,
+    targetFrame: 0,
+    pad: sharedPad,
+  });
+  const d0 = provider.collect(0, 0);
+  assert.equal(d0.source, 'neutral-invalid');
+  assert.equal(provider.seatInfo(0).stats.invalidPads, 1);
+  await provider.close();
+
+  // 2. Cached multi-listener snapshot in worker-endpoint preserves snapshot semantics across
+  // steady-state emits, mid-delivery unsubscribe/subscribe, reentrant emits, and throwing listeners.
+  const mem = createMemoryEndpoint(undefined, { clone: false });
+  const seen: string[] = [];
+  let unsubB: (() => void) | null = null;
+  let unsubC: (() => void) | null = null;
+  let addedLate = false;
+  mem.endpoint.onMessage((v) => {
+    seen.push(`A:${String(v)}`);
+    if (v === 'm2') {
+      unsubB?.();
+      if (!addedLate) {
+        addedLate = true;
+        mem.endpoint.onMessage((x) => seen.push(`D:${String(x)}`));
+      }
+    }
+    if (v === 'm3') {
+      throw new Error('listener-A-fault');
+    }
+  });
+  unsubB = mem.endpoint.onMessage((v) => {
+    seen.push(`B:${String(v)}`);
+  });
+  unsubC = mem.endpoint.onMessage((v) => {
+    seen.push(`C:${String(v)}`);
+  });
+  // First emit builds cached snapshot [A, B, C]
+  mem.emitMessage('m1');
+  // Second emit reuses cached snapshot [A, B, C]; A unsubscribes B and adds D mid-delivery.
+  // B must still see m2; D must NOT see m2.
+  mem.emitMessage('m2');
+  // Third emit rebuilds snapshot [A, C, D]; A throws, C and D must still run, and A's error rethrows.
+  assert.throws(() => mem.emitMessage('m3'), /listener-A-fault/);
+  // Fourth emit reuses rebuilt snapshot [A, C, D] cleanly.
+  mem.emitMessage('m4');
+  assert.deepEqual(seen, ['A:m1', 'B:m1', 'C:m1', 'A:m2', 'B:m2', 'C:m2', 'A:m3', 'C:m3', 'D:m3', 'A:m4', 'C:m4', 'D:m4']);
+  unsubC();
+  await mem.endpoint.terminate();
+});
+
+test('decideLanePilotPad with fractional or NaN stick limits is never trusted as a valid bot pad and tapes remain parseable', async () => {
+  for (const badMax of [53.6, Number.NaN]) {
+    const weirdControls: ControlLimits = { ...DEFAULT_CONTROL_LIMITS, stickMax: badMax };
+    const badPad = decideLanePilotPad(
+      trackObs({ lateralOffset: -1, upcomingCurve: 1, speedRatio: 0.5 }),
+      weirdControls,
+    );
+    const provider = createBotControllerProvider({ clock: () => 0 });
+    const ep = createMemoryEndpoint(undefined, { clone: false });
+    const { generation } = provider.assignSeat(0, {
+      endpoint: ep.endpoint,
+      observationSchema: LANE_PILOT_SCHEMA,
+      controls: DEFAULT_CONTROL_LIMITS,
+    });
+    provider.dispatch(0, { sourceFrame: 0, targetFrame: 0, observation: trackObs() });
+    ep.emitMessage({
+      version: PROTOCOL_VERSION,
+      kind: 'bot.input',
+      seat: 0,
+      generation,
+      targetFrame: 0,
+      pad: badPad,
+    });
+    const decision = provider.collect(0, 0);
+    assert.equal(decision.source, 'neutral-invalid', `expected neutral-invalid for stickMax=${String(badMax)}`);
+    assert.deepEqual(decision.pad, NEUTRAL_PAD);
+    assert.equal(provider.seatInfo(0).stats.invalidPads, 1);
+    const reparsed = parseTape(serializeTape(provider.exportTape()));
+    assert.equal(reparsed.tracks[0]?.changes[0]?.source, 'neutral-invalid');
+    await provider.close();
+  }
+});
+
+test('worker-endpoint multi-listener dispatch invokes handlers without binding cached snapshot array as this', async () => {
+  const mem = createMemoryEndpoint(undefined, { clone: false });
+  const received: string[] = [];
+  let seenThis: unknown = 'unset';
+  mem.endpoint.onMessage(function (this: unknown, v: unknown) {
+    seenThis = this;
+    if (Array.isArray(this)) this.length = 0;
+    received.push(`first:${String(v)}`);
+  });
+  mem.endpoint.onMessage(function (this: unknown, v: unknown) {
+    received.push(`second:${String(v)}`);
+  });
+  mem.emitMessage('one');
+  mem.emitMessage('two');
+  assert.equal(seenThis, undefined);
+  assert.deepEqual(received, ['first:one', 'second:one', 'first:two', 'second:two']);
+  await mem.endpoint.terminate();
+});
+
+test('built dist/ bundle contains zero node: specifiers in browser-reachable output', async () => {
+  const { readdirSync, readFileSync, statSync } = await import('node:fs');
+  const { join, resolve } = await import('node:path');
+  const distRoot = resolve('dist');
+  const walk = (dir: string): string[] => {
+    const files: string[] = [];
+    for (const entry of readdirSync(dir)) {
+      const full = join(dir, entry);
+      if (statSync(full).isDirectory()) files.push(...walk(full));
+      else if (full.endsWith('.mjs') || full.endsWith('.js')) files.push(full);
+    }
+    return files;
+  };
+  const builtFiles = walk(distRoot);
+  assert.ok(builtFiles.length > 0);
+  for (const file of builtFiles) {
+    const text = readFileSync(file, 'utf8');
+    assert.equal(/\bnode:/.test(text), false, `found forbidden node: specifier in ${file}`);
+  }
+});

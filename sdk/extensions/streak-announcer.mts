@@ -25,8 +25,10 @@ export interface StreakAnnouncerOptions {
   readonly rivalrySwaps?: number;
 }
 
+const isValidLapMs = (ms: number): boolean => Number.isSafeInteger(ms) && ms > 0 && ms <= 600000;
+
 function formatLap(ms: number): string | null {
-  if (!Number.isSafeInteger(ms) || ms <= 0 || ms > 600000) return null;
+  if (!isValidLapMs(ms)) return null;
   const seconds = String(Math.floor(ms / 1000) % 60).padStart(2, '0');
   return Math.floor(ms / 60000) + ':' + seconds + '.' + String(ms % 1000).padStart(3, '0');
 }
@@ -144,15 +146,15 @@ export function createStreakAnnouncerPlugin(options: StreakAnnouncerOptions = {}
 
       // 3. New fastest lap in the round (after a baseline lap has been set).
       if (moment.kind === 'lap' && moment.by !== null && moment.byLabel && moment.n !== null) {
-        const split = formatLap(moment.n);
-        if (!split) return;
+        const ms = moment.n;
+        if (!isValidLapMs(ms)) return;
         if (bestLapMs === Infinity) {
-          bestLapMs = moment.n;
+          bestLapMs = ms;
           return;
         }
-        if (moment.n < bestLapMs) {
-          bestLapMs = moment.n;
-          ctx.banner(`New fastest lap! ${moment.byLabel} · ${split}`, 'fastest-lap');
+        if (ms < bestLapMs) {
+          bestLapMs = ms;
+          ctx.banner(`New fastest lap! ${moment.byLabel} · ${formatLap(ms)}`, 'fastest-lap');
         }
       }
     },

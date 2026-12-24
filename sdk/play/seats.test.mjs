@@ -416,3 +416,122 @@ test('seeded differential oracle: inputHistory ring buffer and comparisons ring6
     assert.deepEqual(sut.counts, ref.counts, `comparisons seed=${seed}`);
   }
 });
+
+test('chunked inputHistory handles multi-chunk growth (>8192 frames), exact 512-boundary release, and multi-chunk slices', () => {
+  const hist = inputHistory();
+  // Push 10,000 frames (> 16 * 512 = 8192 to exercise chunk-ring growth and shrink).
+  for (let i = 0; i < 10000; i++) hist.push([i, i & 7]);
+  assert.equal(hist.first, 0);
+  assert.equal(hist.length, 10000);
+  assert.equal(hist.retained, 10000);
+
+  // Slice crossing chunk boundaries (510..515, 500..1100 spanning 3 chunks).
+  assert.deepEqual(
+    hist.slice(510, 515).map((r) => r[0]),
+    [510, 511, 512, 513, 514],
+  );
+  const wide = hist.slice(500, 1100);
+  assert.equal(wide.length, 600);
+  assert.equal(wide[0][0], 500);
+  assert.equal(wide[599][0], 1099);
+
+  // Exact 512-frame boundary release.
+  hist.release(512);
+  assert.equal(hist.first, 512);
+  assert.equal(hist.retained, 9488);
+  assert.equal(hist.at(511), undefined);
+  assert.deepEqual(hist.at(512), [512, 0]);
+  assert.deepEqual(hist.slice(512, 514), [[512, 0], [513, 1]]);
+
+  // Drain most of backlog to trigger chunk-ring shrink, then push more to verify wraparound.
+  for (let c = 1000; c <= 9800; c += 200) {
+    hist.release(c);
+    assert.equal(hist.first, c);
+    assert.deepEqual(hist.at(c), [c, c & 7]);
+  }
+  for (let i = 10000; i < 11200; i += 3) hist.push([i, 0], [i + 1, 1], [i + 2, 2]);
+  assert.equal(hist.length, 11200);
+  assert.deepEqual(hist.at(11199), [11199, 2]);
+  assert.deepEqual(hist.slice(10238, 10242).map((r) => r[0]), [10238, 10239, 10240, 10241]);
+
+  // Releasing exactly to retained length empties cleanly without losing absolute frame numbering.
+  hist.release(11200);
+  assert.equal(hist.first, 11200);
+  assert.equal(hist.retained, 0);
+  assert.equal(hist.length, 11200);
+  hist.push([11200, 9]);
+  assert.deepEqual(hist.at(11200), [11200, 9]);
+  assert.deepEqual(hist.slice(11200, 11201), [[11200, 9]]);
+});
+
+test('deliverFrames isolates channel-mutated rows across rejections, retries, cursor jumps, and acceptance', () => {
+  const hist = inputHistory();
+  for (let i = 0; i < 250; i++) hist.push([i]);
+  let allow = false;
+  const received = [];
+  const peer = {
+    ...seatState(2),
+    connected: true,
+    channel: {
+      queued: 0,
+      send(msg) {
+        if (!allow) {
+          // Hostile/buggy rejecting channel mutates msg.rows in place.
+          msg.rows.push([99999]);
+          msg.rows[0] = [-1];
+          return false;
+        }
+        // Snapshot before mutating on accept as well.
+        received.push({ from: msg.from, head: msg.head, rows: msg.rows.slice() });
+        msg.rows.push([88888]);
+        return true;
+      },
+    },
+  };
+
+  // Repeated stalled ticks with in-place row mutation must not corrupt retries or advance reader.
+  deliverFrames(peer, hist);
+  deliverFrames(peer, hist);
+  assert.equal(peer.reader, 0);
+
+  // Recovery delivers the exact unmodified 100-frame batches and reader stops at exact history head (250).
+  allow = true;
+  deliverFrames(peer, hist);
+  assert.equal(peer.reader, 250);
+  assert.deepEqual(
+    received.map((m) => [m.from, m.rows.length, m.rows[0][0], m.rows[m.rows.length - 1][0]]),
+    [
+      [0, 100, 0, 99],
+      [100, 100, 100, 199],
+      [200, 50, 200, 249],
+    ],
+  );
+
+  // If history advances past a stalled peer cursor, deliverFrames still throws behind-history.
+  const hist2 = inputHistory();
+  for (let i = 0; i < 200; i++) hist2.push([i]);
+  const stalled = { ...seatState(3), connected: true, channel: { queued: 0, send: () => false } };
+  deliverFrames(stalled, hist2);
+  hist2.release(120);
+  assert.throws(() => deliverFrames(stalled, hist2), /behind/);
+
+  // Plain array history reflects mutations cleanly.
+  const arrHist = Array.from({ length: 100 }, (_, i) => [i]);
+  let lastRows = null;
+  const plainPeer = {
+    ...seatState(4),
+    connected: true,
+    channel: {
+      queued: 0,
+      send(msg) {
+        lastRows = msg.rows;
+        return false;
+      },
+    },
+  };
+  deliverFrames(plainPeer, arrHist);
+  assert.equal(lastRows[0][0], 0);
+  arrHist[0] = [999];
+  deliverFrames(plainPeer, arrHist);
+  assert.equal(lastRows[0][0], 999);
+});

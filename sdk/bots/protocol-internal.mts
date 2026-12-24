@@ -1,9 +1,12 @@
 // Internal fast-path wire decoder for provider.mts on the live bot.input hot path.
 // Not part of the public @longcouch/sdk/bots API surface.
-// Preserves full getter-free Object.getOwnPropertyDescriptor security; any
-// non-happy-path payload returns UNMATCHED_BOT_INPUT / null so provider.mts
-// falls back to parseBotEnvelope + validatePadInput for exact error classification.
-import { NEUTRAL_PAD, PROTOCOL_VERSION, type ControlLimits, type PadInput, type Slot } from './protocol.mts';
+// Preserves full getter-free property inspection security; any non-happy-path payload
+// returns UNMATCHED_BOT_INPUT / null so provider.mts falls back to parseBotEnvelope +
+// validatePadInput for exact error classification.
+import { PROTOCOL_VERSION, type ControlLimits, type PadInput, type Slot } from './protocol.mts';
+import { NEUTRAL_PAD, TRUSTED_FROZEN_PADS, freezePadValues, freezeTrustedBotPad } from './inspect-internal.mts';
+
+export { freezePadValues, freezeTrustedBotPad };
 
 export const UNMATCHED_BOT_INPUT: unique symbol = Symbol('unmatched-bot-input');
 
@@ -26,20 +29,67 @@ export function extractMatchingBotInputRawPad(
   expectedGeneration: number,
   expectedTargetFrame: number,
 ): unknown {
-  if (!isPlainObject(raw) || Object.keys(raw).length !== 6) return UNMATCHED_BOT_INPUT;
+  if (!isPlainObject(raw)) return UNMATCHED_BOT_INPUT;
+  if (Object.keys(raw).length !== 6) return UNMATCHED_BOT_INPUT;
   const dKind = Object.getOwnPropertyDescriptor(raw, 'kind');
-  if (!dKind || !dKind.enumerable || !('value' in dKind) || dKind.value !== 'bot.input') return UNMATCHED_BOT_INPUT;
+  if (!dKind || !dKind.enumerable || !('value' in dKind) || dKind.value !== 'bot.input') {
+    return UNMATCHED_BOT_INPUT;
+  }
   const dVer = Object.getOwnPropertyDescriptor(raw, 'version');
-  if (!dVer || !dVer.enumerable || !('value' in dVer) || dVer.value !== PROTOCOL_VERSION) return UNMATCHED_BOT_INPUT;
+  if (!dVer || !dVer.enumerable || !('value' in dVer) || dVer.value !== PROTOCOL_VERSION) {
+    return UNMATCHED_BOT_INPUT;
+  }
   const dSeat = Object.getOwnPropertyDescriptor(raw, 'seat');
-  if (!dSeat || !dSeat.enumerable || !('value' in dSeat) || dSeat.value !== expectedSeat) return UNMATCHED_BOT_INPUT;
+  if (!dSeat || !dSeat.enumerable || !('value' in dSeat) || dSeat.value !== expectedSeat) {
+    return UNMATCHED_BOT_INPUT;
+  }
   const dGen = Object.getOwnPropertyDescriptor(raw, 'generation');
-  if (!dGen || !dGen.enumerable || !('value' in dGen) || dGen.value !== expectedGeneration) return UNMATCHED_BOT_INPUT;
+  if (!dGen || !dGen.enumerable || !('value' in dGen) || dGen.value !== expectedGeneration) {
+    return UNMATCHED_BOT_INPUT;
+  }
   const dTf = Object.getOwnPropertyDescriptor(raw, 'targetFrame');
-  if (!dTf || !dTf.enumerable || !('value' in dTf) || dTf.value !== expectedTargetFrame) return UNMATCHED_BOT_INPUT;
+  if (!dTf || !dTf.enumerable || !('value' in dTf) || dTf.value !== expectedTargetFrame) {
+    return UNMATCHED_BOT_INPUT;
+  }
   const dPad = Object.getOwnPropertyDescriptor(raw, 'pad');
   if (!dPad || !dPad.enumerable || !('value' in dPad)) return UNMATCHED_BOT_INPUT;
   return dPad.value;
+}
+
+function checkPadValues(
+  buttons: unknown,
+  lx: unknown,
+  ly: unknown,
+  cx: unknown,
+  cy: unknown,
+  controls: ControlLimits,
+): Readonly<PadInput> | null {
+  if (
+    typeof buttons !== 'number' ||
+    typeof lx !== 'number' ||
+    typeof ly !== 'number' ||
+    typeof cx !== 'number' ||
+    typeof cy !== 'number'
+  ) {
+    return null;
+  }
+  if (
+    (buttons >>> 0) !== buttons ||
+    (lx | 0) !== lx ||
+    (ly | 0) !== ly ||
+    (cx | 0) !== cx ||
+    (cy | 0) !== cy
+  ) {
+    return null;
+  }
+  if (((buttons & controls.buttonMask) >>> 0) !== buttons) return null;
+  if (lx < controls.stickMin || lx > controls.stickMax || ly < controls.stickMin || ly > controls.stickMax) {
+    return null;
+  }
+  if (cx < controls.cStickMin || cx > controls.cStickMax || cy < controls.cStickMin || cy > controls.cStickMax) {
+    return null;
+  }
+  return freezePadValues(buttons, lx, ly, cx, cy);
 }
 
 /**
@@ -48,7 +98,43 @@ export function extractMatchingBotInputRawPad(
  * validatePadInput() for the exact failure reason.
  */
 export function validatePadDirect(rawPad: unknown, controls: ControlLimits): Readonly<PadInput> | null {
-  if (!isPlainObject(rawPad) || Object.keys(rawPad).length !== 5) return null;
+  if (rawPad === NEUTRAL_PAD) return NEUTRAL_PAD;
+  if (typeof rawPad === 'object' && rawPad !== null && TRUSTED_FROZEN_PADS.has(rawPad as Readonly<PadInput>)) {
+    const p = rawPad as Readonly<PadInput>;
+    if (
+      (p.buttons >>> 0) !== p.buttons ||
+      (p.lx | 0) !== p.lx ||
+      (p.ly | 0) !== p.ly ||
+      (p.cx | 0) !== p.cx ||
+      (p.cy | 0) !== p.cy
+    ) {
+      return null;
+    }
+    if (((p.buttons & controls.buttonMask) >>> 0) !== p.buttons) return null;
+    if (
+      !(
+        p.lx >= controls.stickMin &&
+        p.lx <= controls.stickMax &&
+        p.ly >= controls.stickMin &&
+        p.ly <= controls.stickMax
+      )
+    ) {
+      return null;
+    }
+    if (
+      !(
+        p.cx >= controls.cStickMin &&
+        p.cx <= controls.cStickMax &&
+        p.cy >= controls.cStickMin &&
+        p.cy <= controls.cStickMax
+      )
+    ) {
+      return null;
+    }
+    return p;
+  }
+  if (!isPlainObject(rawPad)) return null;
+  if (Object.keys(rawPad).length !== 5) return null;
   const dB = Object.getOwnPropertyDescriptor(rawPad, 'buttons');
   const dLx = Object.getOwnPropertyDescriptor(rawPad, 'lx');
   const dLy = Object.getOwnPropertyDescriptor(rawPad, 'ly');
@@ -73,44 +159,5 @@ export function validatePadDirect(rawPad: unknown, controls: ControlLimits): Rea
   ) {
     return null;
   }
-
-  const buttons = dB.value;
-  const lx = dLx.value;
-  const ly = dLy.value;
-  const cx = dCx.value;
-  const cy = dCy.value;
-  if (
-    typeof buttons !== 'number' ||
-    typeof lx !== 'number' ||
-    typeof ly !== 'number' ||
-    typeof cx !== 'number' ||
-    typeof cy !== 'number'
-  ) {
-    return null;
-  }
-  if (
-    !Number.isInteger(buttons) ||
-    !Number.isInteger(lx) ||
-    !Number.isInteger(ly) ||
-    !Number.isInteger(cx) ||
-    !Number.isInteger(cy)
-  ) {
-    return null;
-  }
-  if (buttons < 0 || buttons > 0xffffffff) return null;
-  if (((buttons & controls.buttonMask) >>> 0) !== (buttons >>> 0)) return null;
-  if (lx < controls.stickMin || lx > controls.stickMax || ly < controls.stickMin || ly > controls.stickMax) {
-    return null;
-  }
-  if (cx < controls.cStickMin || cx > controls.cStickMax || cy < controls.cStickMin || cy > controls.cStickMax) {
-    return null;
-  }
-  if (buttons === 0 && lx === 0 && ly === 0 && cx === 0 && cy === 0) return NEUTRAL_PAD;
-  return Object.freeze({
-    buttons: buttons === 0 ? 0 : buttons,
-    lx: lx === 0 ? 0 : lx,
-    ly: ly === 0 ? 0 : ly,
-    cx: cx === 0 ? 0 : cx,
-    cy: cy === 0 ? 0 : cy,
-  });
+  return checkPadValues(dB.value, dLx.value, dLy.value, dCx.value, dCy.value, controls);
 }

@@ -1,6 +1,5 @@
 // One instance per paired game channel. Only invitations and complete descriptions
 // cross that channel. No camera, mic or RTCPeerConnection until a local Join.
-import { routeCounts } from './routes.mjs';
 import {
   cameraControl,
   cameraConstraints as video,
@@ -13,9 +12,20 @@ import {
   watchRemoteVideo,
 } from './camera.mjs';
 const maxSdp = 32768;
-const endTracks = (stream) => stream?.getTracks().forEach((track) => track.stop());
-const liveTrack = (stream, kind) =>
-  stream?.getTracks?.().find((t) => t.kind === kind && t.readyState === 'live') ?? null;
+const endTracks = (stream) => {
+  if (!stream) return;
+  const tracks = stream.getTracks();
+  for (let i = 0; i < tracks.length; i++) tracks[i].stop();
+};
+const liveTrack = (stream, kind) => {
+  const tracks = stream?.getTracks?.();
+  if (!tracks) return null;
+  for (let i = 0; i < tracks.length; i++) {
+    const t = tracks[i];
+    if (t.kind === kind && t.readyState === 'live') return t;
+  }
+  return null;
+};
 
 export function createCall({
   guest,
@@ -108,22 +118,21 @@ export function createCall({
     try {
       const report = await s.pc.getStats();
       if (current !== s) return;
-      let decodedVideoFrames;
-      s.path = sampleCallReport(
-        report,
-        s.videoLink,
-        (row) => {
-          decodedVideoFrames = row.framesDecoded;
+      s.decodedVideoFrames = undefined;
+      if (!s.onInboundVideo) {
+        s.onInboundVideo = (row) => {
+          s.decodedVideoFrames = row.framesDecoded;
           counters.callVideoFrames = row.framesDecoded ?? 0;
           counters.callVideoDrops = row.framesDropped ?? 0;
           counters.callVideoFreezes = row.freezeCount ?? 0;
-        },
-        (row) => {
+        };
+        s.onInboundAudio = (row) => {
           counters.callAudioSamples = row.totalSamplesReceived ?? 0;
           counters.callAudioConcealed = row.concealedSamples ?? 0;
-        },
-      );
-      if (watchRemoteVideo((s.videoWatch ??= {}), remoteVideo, decodedVideoFrames, play, s.needsPlay)) {
+        };
+      }
+      s.path = sampleCallReport(report, s.videoLink, s.onInboundVideo, s.onInboundAudio);
+      if (watchRemoteVideo((s.videoWatch ??= {}), remoteVideo, s.decodedVideoFrames, play, s.needsPlay)) {
         counters.callVideoRecoveries = (counters.callVideoRecoveries ?? 0) + 1;
       }
     } catch {
@@ -174,9 +183,10 @@ export function createCall({
       s.deadline = setTimeout(() => fail(s), 20000);
       show('connecting', 'Connecting video chat…');
       pc.ontrack = ({ track }) => {
-        if (current !== s || !['audio', 'video'].includes(track.kind)) return;
+        if (current !== s || (track.kind !== 'audio' && track.kind !== 'video')) return;
         if (!s.incoming) s.incoming = new MediaStream();
-        if (s.incoming.getTracks().some((t) => t.kind === track.kind)) return;
+        const existing = s.incoming.getTracks();
+        for (let i = 0; i < existing.length; i++) if (existing[i].kind === track.kind) return;
         s.incoming.addTrack(track);
         track.onended = () => fail(s);
         remoteVideo.muted = false;
@@ -187,8 +197,9 @@ export function createCall({
       };
       pc.onconnectionstatechange = () => {
         if (current !== s) return;
-        if (['failed', 'disconnected', 'closed'].includes(pc.connectionState)) return fail(s);
-        if (pc.connectionState !== 'connected' || s.poll) return;
+        const st = pc.connectionState;
+        if (st === 'failed' || st === 'disconnected' || st === 'closed') return fail(s);
+        if (st !== 'connected' || s.poll) return;
         clearTimeout(s.deadline);
         s.videoLink =
           s.camera && s.sender
@@ -351,14 +362,20 @@ export function createCall({
         current?.rxBudget?.observe(data, ms);
       }
     },
-    stats: () => ({
-      ...(current?.camera?.stats() ?? current?.rxBudget?.stats()),
-      ...routeCounts('call', phase === 'live' ? [current?.path] : []),
-      callLive: Number(phase === 'live'),
-      callMuted: Number(!!current?.muted),
-      callFaults: faults,
-      ...counters,
-    }),
+    stats() {
+      const isLive = phase === 'live';
+      const path = isLive ? current?.path : null;
+      return {
+        ...(current?.camera?.stats() ?? current?.rxBudget?.stats()),
+        callDirect: isLive && path === 'direct' ? 1 : 0,
+        callRelay: isLive && path === 'relay' ? 1 : 0,
+        callUnknown: isLive && path !== 'direct' && path !== 'relay' ? 1 : 0,
+        callLive: Number(isLive),
+        callMuted: Number(!!current?.muted),
+        callFaults: faults,
+        ...counters,
+      };
+    },
     leave() {
       if (current) finish('idle', 'You left video chat.');
     },

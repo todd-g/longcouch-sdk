@@ -186,8 +186,8 @@ function cleanText(value: unknown): string | null {
   if (typeof value !== 'string') return null;
   const len = value.length;
   if (len === 0) return null;
-  // Fast path: already-clean printable ASCII within MAX_TEXT_LEN with no leading,
-  // trailing, or repeated spaces needs no regex or grapheme segmentation.
+  // Fast path: printable ASCII within MAX_TEXT_LEN.
+  // Returns directly if already clean, or folds ASCII whitespace in one pass without regex.
   if (len <= MAX_TEXT_LEN) {
     const first = value.charCodeAt(0);
     const last = value.charCodeAt(len - 1);
@@ -210,6 +210,31 @@ function cleanText(value: unknown): string | null {
         }
       }
       if (clean) return value;
+    }
+    // Single-pass ASCII whitespace fold (handles leading/trailing/repeated spaces & \t\n\r\v\f).
+    let asciiOnly = true;
+    let out = '';
+    let segStart = -1;
+    for (let i = 0; i < len; i++) {
+      const c = value.charCodeAt(i);
+      if (c > 0x7e) {
+        asciiOnly = false;
+        break;
+      }
+      if (c === 0x20 || (c >= 0x09 && c <= 0x0d)) {
+        if (segStart !== -1) {
+          out = out.length === 0 ? value.slice(segStart, i) : out + ' ' + value.slice(segStart, i);
+          segStart = -1;
+        }
+      } else if (segStart === -1) {
+        segStart = i;
+      }
+    }
+    if (asciiOnly) {
+      if (segStart !== -1) {
+        out = out.length === 0 ? value.slice(segStart) : out + ' ' + value.slice(segStart);
+      }
+      return out.length > 0 ? out : null;
     }
   }
   const trimmed = cutUnits(value, MAX_TEXT_SCAN).replace(/\s+/g, ' ').trim();
@@ -260,6 +285,27 @@ function frozenCopy(value: unknown, depth = 0): unknown {
     }
   }
   return Object.freeze(out);
+}
+
+function frozenCopyEvent(rec: Record<string, unknown>): Readonly<Record<string, unknown>> {
+  if (Object.getPrototypeOf(rec) === Object.prototype) {
+    const keys = Object.keys(rec);
+    if (keys.length === 4 && keys[0] === 'kind' && keys[1] === 'by' && keys[2] === 'on' && keys[3] === 'n') {
+      const kind = rec.kind;
+      const by = rec.by;
+      const on = rec.on;
+      const n = rec.n;
+      if (
+        typeof kind === 'string' &&
+        (by === null || (typeof by === 'number' && Number.isFinite(by))) &&
+        (on === null || (typeof on === 'number' && Number.isFinite(on))) &&
+        (n === null || (typeof n === 'number' && Number.isFinite(n)))
+      ) {
+        return Object.freeze({ kind, by, on, n });
+      }
+    }
+  }
+  return frozenCopy(rec) as Readonly<Record<string, unknown>>;
 }
 
 const NOOP_FALSE = () => false;
@@ -529,7 +575,7 @@ export function createMomentPlugins(options: MomentPluginHostOptions) {
       on,
       onLabel: resolveLabel(on, message.frame),
       n,
-      event: frozenCopy(rawRecord) as Readonly<Record<string, unknown>>,
+      event: frozenCopyEvent(rawRecord),
     });
 
     delivered++;
@@ -557,79 +603,73 @@ export function createMomentPlugins(options: MomentPluginHostOptions) {
 
     for (let i = 0; i < entries.length; i++) {
       const entry = entries[i]!;
-      const id = entry.id;
-      let didBanner = false;
-      let didMark = false;
-      let didSound = false;
-      let didHaptic = false;
-      let didCard = false;
-      // A ctx asks only during the call it was made for: kept for later, or past
-      // its plugin's time (retired, replaced, the bus closed), it asks for nothing.
-      let open = true;
+      // Bitmask: 1=open, 2=banner, 4=clipMark, 8=sound, 16=haptic, 32=card.
+      // Single integer shrinks per-delivery closure Context to 3 captured bindings.
+      let flags = 1;
 
       const ctx: MomentPluginContext = {
         banner(text, kind) {
-          if (!open || closed || didBanner || !entry.alive) return false;
+          if ((flags & 3) !== 1 || closed || !entry.alive) return false;
           const clean = cleanText(text);
           if (!clean) return false;
-          didBanner = true;
+          flags |= 2;
           actions++;
           if (onBanner) {
             const cleanKind = kind === undefined ? 'plugin' : (cleanText(kind) ?? 'plugin');
             try {
-              onBanner({ pluginId: id, text: clean, kind: cleanKind, frame: envelope.frame });
+              onBanner({ pluginId: entry.id, text: clean, kind: cleanKind, frame: envelope.frame });
             } catch {}
           }
           return true;
         },
         clipMark(label, kind) {
-          if (!open || closed || didMark || !entry.alive) return false;
+          if ((flags & 5) !== 1 || closed || !entry.alive) return false;
           const clean = cleanText(label);
           if (!clean) return false;
-          didMark = true;
+          flags |= 4;
           actions++;
           if (onClipMark) {
             const cleanKind = kind === undefined ? 'plugin' : (cleanText(kind) ?? 'plugin');
             try {
-              onClipMark({ pluginId: id, text: clean, kind: cleanKind, frame: envelope.frame });
+              onClipMark({ pluginId: entry.id, text: clean, kind: cleanKind, frame: envelope.frame });
             } catch {}
           }
           return true;
         },
         sound(cue) {
-          if (!open || closed || didSound || !entry.alive) return false;
-          didSound = true;
+          if ((flags & 9) !== 1 || closed || !entry.alive) return false;
+          flags |= 8;
           actions++;
           if (onSound) {
             const cleanCue = cue === undefined ? 'chime' : (cleanText(cue) ?? 'chime');
             try {
-              onSound({ pluginId: id, cue: cleanCue, frame: envelope.frame });
+              onSound({ pluginId: entry.id, cue: cleanCue, frame: envelope.frame });
             } catch {}
           }
           return true;
         },
         haptic(kind) {
-          if (!open || closed || didHaptic || !entry.alive) return false;
-          didHaptic = true;
+          if ((flags & 17) !== 1 || closed || !entry.alive) return false;
+          flags |= 16;
           actions++;
           if (onHaptic) {
             const cleanKind = kind === undefined ? 'moment' : (cleanText(kind) ?? 'moment');
             try {
-              onHaptic({ pluginId: id, kind: cleanKind, frame: envelope.frame });
+              onHaptic({ pluginId: entry.id, kind: cleanKind, frame: envelope.frame });
             } catch {}
           }
           return true;
         },
         card(ask) {
-          if (!open || closed || didCard || !entry.alive) return false;
+          if ((flags & 33) !== 1 || closed || !entry.alive) return false;
           const clean = cleanCardAsk(ask);
           // Checked again: reading the ask can run the plugin's own code, which may have asked already.
-          if (!clean || didCard || !open || closed || !entry.alive) return false;
-          didCard = true;
+          if (!clean || (flags & 33) !== 1 || closed || !entry.alive) return false;
+          flags |= 32;
           actions++;
           if (onCard) {
             const req: CardRequest = Object.freeze({
-              pluginId: id,
+              pluginId: entry.id,
               frame: envelope.frame,
               seq: envelope.seq,
               kind: envelope.kind,
@@ -647,9 +687,9 @@ export function createMomentPlugins(options: MomentPluginHostOptions) {
         entry.plugin.onMoment(envelope, ctx);
       } catch {
         faults++;
-        retire(id);
+        retire(entry.id);
       } finally {
-        open = false;
+        flags &= ~1;
       }
     }
 
