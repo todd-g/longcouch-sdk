@@ -1,19 +1,21 @@
 # Long Couch SDK
 
-**A standard layer for modern multiplayer features in retro games.** Add voice and video chat, highlight markers, bots and plugins to a browser-based room. Use [Long Couch 64](https://github.com/todd-g/longcouch-64) or your own emulator.
+**A standard layer for modern multiplayer features in retro games.** Add voice and video chat, controller haptics, casual achievements (beta), highlight markers, bots, synced mod packs and plugins to a browser-based room. Use [Long Couch 64](https://github.com/todd-g/longcouch-64) or your own emulator.
 
 ## What you can add
 
 - **Voice and video chat.** Keep the call going between games. [Adaptive video](sdk/play/camera.mjs) adjusts bitrate, resolution and frame rate for each connection.
-- **Highlight clips.** Use `clipMark` to flag a confirmed pass or win for a highlight reel. Your app handles consent, recording and storage.
 - **Game events.** Turn game state into [confirmed moments](sdk/room/confirmed.mts). A late input can erase a predicted pass before anyone sees a false announcement.
-- **[Plugins](docs/plugins.md).** Request banners, on-screen cards, sounds and controller vibration. Rebuild plugin state after a reconnect without repeating old effects.
+- **Haptics (via moments and hardware rumble).** Drive modern Web Gamepad `dual-rumble` controllers through [`@longcouch/sdk/haptics`](sdk/play/haptics.mts). Piggyback tactile cues onto confirmed moments with [`createMomentHapticsPlugin`](sdk/extensions/moment-haptics.mts)—even on systems that never had rumble hardware—and bridge emulator Rumble Pak state with `createRumblePakBridge` while suppressing rollback replay frames.
+- **Casual achievements (beta).** Award couch-night honors and cross-game milestones with [`createCasualAchievementsPlugin`](sdk/extensions/achievements.mts) from confirmed moments and settled match results, firing banners, chimes, seat-targeted haptics and highlight clip marks with no external account setup.
+- **Highlight clips.** Use `clipMark` to flag a confirmed pass, unlock or win for a highlight reel. Your app handles consent, recording and storage.
+- **[Plugins](docs/plugins.md) and synced mod packs.** Combine read-only presentation plugins and host-locked declarative RAM-patch unlocks, fixes or mutators in one [unified room catalog](sdk/extensions/catalog.mts), with active mod pack IDs bound into `startingDigest`.
 - **[Bots](docs/bots.md).** Fill an empty seat with a [worker](sdk/bots/example-worker.mts). Record the accepted input so replay never needs a second decision.
 - **Netplay.** Track [input delivery](sdk/play/seats.mjs) for each guest and [adjust pacing](sdk/play/lobby.mjs) for latency and jitter.
 
 ## Why a shared layer?
 
-- **Build once across games.** Two racing games can store standings differently. Give each one a reader that emits a `lead` event, and both can use the same [first-pass plugin](examples/first-pass.mjs).
+- **Build once across games.** Two racing games can store standings differently. Give each one a reader that emits `lead` and `finish` events, and both automatically share the [first-pass plugin](examples/first-pass.mjs), [moment haptics](sdk/extensions/moment-haptics.mts) and [casual achievements (beta)](sdk/extensions/achievements.mts).
 - **Keep the room together.** Players and calls belong to the room. Each match gets fresh game state, input history, bots and plugins.
 - **Leave room for gameplay.** On a slower phone, the SDK can reduce camera work when game ticks slow down or the device struggles to keep up with clip recording.
 
