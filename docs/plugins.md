@@ -20,8 +20,16 @@ Try changing the banner text. Run the test again and inspect the expected and ob
 
 1. Filter on `moment.kind`. Preserve unknown actors. Port 0 is a real player, while `null` means unknown. A label can be missing even for a known port.
 2. Use `moment.frame` for time. Keep state in the factory, reset round state in `onRoundStart` and update it even when the delivery is history. Replaying history rebuilds the plugin's knowledge with transient actions suppressed.
-3. Call `ctx.banner`, `clipMark`, `sound`, `haptic` or `card` synchronously during the handler. An action can be declined. A standing picture request belongs on `pictures` at registration. The SDK describes requests. Your host supplies the media and checks permissions.
+3. Call `ctx.banner`, `clipMark`, `sound`, `haptic(kind, seat?)` or `card` synchronously during the handler. An action can be declined. A standing picture request belongs on `pictures` at registration. The SDK describes requests. Your host supplies the media and checks permissions.
 4. Return promptly. Avoid I/O, clocks, randomness, global state, timers and promises. A throw retires that plugin. Never depend on effects running during replay or on another plugin's registration order.
+
+## Built-in moment plugins
+
+Besides [the first-pass example](../examples/first-pass.mjs), `@longcouch/sdk/plugins` includes ready-made plugins that show how confirmed moments power modern features across games:
+
+- **Moment Haptics** ([`createMomentHapticsPlugin`](../sdk/extensions/moment-haptics.mts)): piggybacks seat-targeted `dual-rumble` cues onto standard confirmed moments (`by` vs. `on`) and honors optional `haptic` hints attached to a moment's event payload (`haptic: 'ko'`, `{ kind: 'tap', target: 0 }`, or `haptic: false` to opt out).
+- **Casual Achievements (beta)** ([`createCasualAchievementsPlugin`](../sdk/extensions/achievements.mts)): tracks rollback-safe round awards from live moments and match awards from settled `MatchResult`s, requesting a banner, sound, seat-targeted haptic and `clipMark` on each live unlock.
+- **Streak Announcer** ([`createStreakAnnouncerPlugin`](../sdk/extensions/streak-announcer.mts)): calls out streaks, comebacks and rivalries with banners, chimes, haptics and clip marks.
 
 ## Exercise more than the happy path
 
