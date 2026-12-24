@@ -113,8 +113,48 @@ export interface PictureSurface {
   readonly places?: Readonly<Record<number, ReadonlyArray<readonly [number, number]>>>;
 }
 
-/** A texture's name: FNV-1a over its RGBA8 bytes. The same on every device, for the same game. */
-export function pixelHash(data: ArrayLike<number>): string {
+// Kept as separate monomorphic loops per TypedArray element kind so V8 TurboFan
+// avoids polymorphic element-kind checks when callers mix Uint8Array, Uint8ClampedArray,
+// and plain ArrayLike<number> buffers.
+function hashUint8Array(data: Uint8Array): string {
+  let h = 2166136261 | 0;
+  const len = data.length;
+  let i = 0;
+  const limit = len - 7;
+  for (; i < limit; i += 8) {
+    h = Math.imul(h ^ data[i]!, 16777619);
+    h = Math.imul(h ^ data[i + 1]!, 16777619);
+    h = Math.imul(h ^ data[i + 2]!, 16777619);
+    h = Math.imul(h ^ data[i + 3]!, 16777619);
+    h = Math.imul(h ^ data[i + 4]!, 16777619);
+    h = Math.imul(h ^ data[i + 5]!, 16777619);
+    h = Math.imul(h ^ data[i + 6]!, 16777619);
+    h = Math.imul(h ^ data[i + 7]!, 16777619);
+  }
+  for (; i < len; i++) h = Math.imul(h ^ data[i]!, 16777619);
+  return (h >>> 0).toString(16).padStart(8, '0');
+}
+
+function hashUint8ClampedArray(data: Uint8ClampedArray): string {
+  let h = 2166136261 | 0;
+  const len = data.length;
+  let i = 0;
+  const limit = len - 7;
+  for (; i < limit; i += 8) {
+    h = Math.imul(h ^ data[i]!, 16777619);
+    h = Math.imul(h ^ data[i + 1]!, 16777619);
+    h = Math.imul(h ^ data[i + 2]!, 16777619);
+    h = Math.imul(h ^ data[i + 3]!, 16777619);
+    h = Math.imul(h ^ data[i + 4]!, 16777619);
+    h = Math.imul(h ^ data[i + 5]!, 16777619);
+    h = Math.imul(h ^ data[i + 6]!, 16777619);
+    h = Math.imul(h ^ data[i + 7]!, 16777619);
+  }
+  for (; i < len; i++) h = Math.imul(h ^ data[i]!, 16777619);
+  return (h >>> 0).toString(16).padStart(8, '0');
+}
+
+function hashArrayLike(data: ArrayLike<number>): string {
   let h = 2166136261 | 0;
   const len = data.length;
   let i = 0;
@@ -129,10 +169,63 @@ export function pixelHash(data: ArrayLike<number>): string {
   return (h >>> 0).toString(16).padStart(8, '0');
 }
 
+/** A texture's name: FNV-1a over its RGBA8 bytes. The same on every device, for the same game. */
+export function pixelHash(data: ArrayLike<number>): string {
+  if (data instanceof Uint8Array) return hashUint8Array(data);
+  if (data instanceof Uint8ClampedArray) return hashUint8ClampedArray(data);
+  return hashArrayLike(data);
+}
+
 const MAX_ASKS = 4;
-const SURFACE_ID = /^[a-z0-9][a-z0-9.-]{1,47}$/;
-const SCREEN = /^[a-z][a-z0-9-]{0,23}$/;
-const PIXELS = /^[0-9a-f]{8}$/;
+
+// Exact ASCII equivalents of /^[a-z0-9][a-z0-9.-]{1,47}$/, /^[a-z][a-z0-9-]{0,23}$/, and /^[0-9a-f]{8}$/.
+function isValidSurfaceId(s: string): boolean {
+  const len = s.length;
+  if (len < 2 || len > 48) return false;
+  const c0 = s.charCodeAt(0);
+  if (!((c0 >= 97 && c0 <= 122) || (c0 >= 48 && c0 <= 57))) return false;
+  for (let i = 1; i < len; i++) {
+    const c = s.charCodeAt(i);
+    if (!((c >= 97 && c <= 122) || (c >= 48 && c <= 57) || c === 46 || c === 45)) return false;
+  }
+  return true;
+}
+
+function isValidScreenOrWho(s: string): boolean {
+  const len = s.length;
+  if (len < 1 || len > 24) return false;
+  const c0 = s.charCodeAt(0);
+  if (c0 < 97 || c0 > 122) return false;
+  for (let i = 1; i < len; i++) {
+    const c = s.charCodeAt(i);
+    if (!((c >= 97 && c <= 122) || (c >= 48 && c <= 57) || c === 45)) return false;
+  }
+  return true;
+}
+
+function isValidPixelsHex(s: string): boolean {
+  if (typeof s !== 'string' || s.length !== 8) return false;
+  for (let i = 0; i < 8; i++) {
+    const c = s.charCodeAt(i);
+    if (!((c >= 48 && c <= 57) || (c >= 97 && c <= 102))) return false;
+  }
+  return true;
+}
+
+function isWhole(n: number, low: number, high: number): boolean {
+  return Number.isInteger(n) && n >= low && n <= high;
+}
+
+function fitsPiece(size: number, step: number): boolean {
+  return isWhole(step, 8, 64) && (size === step || size === step + 1) && size <= 64;
+}
+
+function hasAnyOwnKey(obj: object): boolean {
+  for (const k in obj) {
+    if (Object.hasOwn(obj, k)) return true;
+  }
+  return false;
+}
 
 const pair = ([a, b]: readonly [number, number]): readonly [number, number] => Object.freeze([a, b] as const);
 
@@ -309,68 +402,129 @@ export function baseCapture(surface: PictureSurface): readonly [number, number] 
 
 /** True when every texture of every surface is named properly. For the tests. */
 export function validPictureSurface(surface: PictureSurface): boolean {
-  const pers = ['character', 'seat', 'leader', 'last'];
-  if (!SURFACE_ID.test(surface.id) || !pers.includes(surface.per)) return false;
-  const whole = (n: number, low: number, high: number) => Number.isInteger(n) && n >= low && n <= high;
-  if (!whole(surface.paint[0], 1, 1024) || !whole(surface.paint[1], 1, 1024) || !whole(surface.keep, 0, 16))
+  if (!surface || typeof surface !== 'object') return false;
+  const per = surface.per;
+  if (
+    typeof surface.id !== 'string' ||
+    !isValidSurfaceId(surface.id) ||
+    (per !== 'character' && per !== 'seat' && per !== 'leader' && per !== 'last')
+  ) {
     return false;
-  if (surface.per === 'seat') {
+  }
+  if (
+    !Array.isArray(surface.paint) ||
+    !isWhole(surface.paint[0], 1, 1024) ||
+    !isWhole(surface.paint[1], 1, 1024) ||
+    !isWhole(surface.keep, 0, 16)
+  ) {
+    return false;
+  }
+  const textures = surface.textures;
+  if (!textures || typeof textures !== 'object' || Array.isArray(textures)) return false;
+  if (per === 'seat') {
     const { pieces, places, screen } = surface;
-    if (!pieces || !places || !screen || !SCREEN.test(screen) || surface.flat !== undefined) return false;
-    if (Object.keys(surface.textures).length > 0 || (pieces.kind !== 'r' && pieces.kind !== 'c')) return false;
+    if (
+      !pieces ||
+      typeof pieces !== 'object' ||
+      !places ||
+      typeof places !== 'object' ||
+      Array.isArray(places) ||
+      typeof screen !== 'string' ||
+      !isValidScreenOrWho(screen) ||
+      surface.flat !== undefined
+    ) {
+      return false;
+    }
+    if (hasAnyOwnKey(textures) || (pieces.kind !== 'r' && pieces.kind !== 'c')) return false;
     if (pieces.slides !== undefined && pieces.slides !== 'last-seat-first') return false;
+    if (!Array.isArray(pieces.grid) || !Array.isArray(pieces.step) || !Array.isArray(pieces.size)) return false;
     // Every seat's pieces at once must fit what the renderer side holds (MAX_PLACES in ../play/picture-rdp.mjs).
-    if (pieces.grid[0] * pieces.grid[1] * 4 > 32) return false;
-    const [across, down] = pieces.grid;
-    if (!whole(across, 1, 4) || !whole(down, 1, 4)) return false;
+    const across = pieces.grid[0];
+    const down = pieces.grid[1];
+    if (!isWhole(across, 1, 4) || !isWhole(down, 1, 4)) return false;
+    if (across * down * 4 > 32) return false;
     // A piece's texture is its own part of the picture, or that and one more column and row.
-    const fits = (size: number, step: number) =>
-      whole(step, 8, 64) && (size === step || size === step + 1) && size <= 64;
-    if (!fits(pieces.size[0], pieces.step[0]) || !fits(pieces.size[1], pieces.step[1])) return false;
-    const [w, h] = baseCapture(surface);
+    if (!fitsPiece(pieces.size[0], pieces.step[0]) || !fitsPiece(pieces.size[1], pieces.step[1])) return false;
+    const w = across * pieces.step[0];
+    const h = down * pieces.step[1];
     const scale = surface.paint[0] / w;
     if ((scale !== 1 && scale !== 2) || surface.paint[1] !== h * scale) return false;
-    const counts = Object.entries(places);
-    return (
-      counts.length > 0 &&
-      counts.every(
-        ([count, list]) =>
-          whole(Number(count), 1, 4) &&
-          list.length === Number(count) &&
-          list.every(([x, y]) => whole(x, 0, 320 - w) && whole(y, 0, 240 - h)),
-      )
-    );
+    const maxX = 320 - w;
+    const maxY = 240 - h;
+    let countEntries = 0;
+    for (const countKey in places) {
+      if (!Object.hasOwn(places, countKey)) continue;
+      countEntries++;
+      const n = Number(countKey);
+      const list = places[countKey as unknown as number];
+      if (!isWhole(n, 1, 4) || !Array.isArray(list) || list.length !== n) return false;
+      for (let i = 0; i < n; i++) {
+        if (!Object.hasOwn(list, i)) return false;
+        const pt = list[i];
+        if (!Array.isArray(pt) || !isWhole(pt[0], 0, maxX) || !isWhole(pt[1], 0, maxY)) return false;
+      }
+    }
+    return countEntries > 0;
   }
   if (surface.screen || surface.pieces || surface.places) return false;
-  if (surface.flat !== undefined && (typeof surface.flat !== 'string' || !SCREEN.test(surface.flat))) return false;
-  const one = surface.per === 'leader' || surface.per === 'last';
-  if (surface.per !== 'character' && !one) return false;
+  if (surface.flat !== undefined && (typeof surface.flat !== 'string' || !isValidScreenOrWho(surface.flat))) {
+    return false;
+  }
+  const one = per === 'leader' || per === 'last';
   // For one seat the picture is cut across the textures: no frame of the game's is kept.
   if (one && surface.keep !== 0) return false;
   // A sign's textures are the renderer's to paint: no side over 64 texels.
   const side = one ? 64 : 1024;
-  const texture = (t: PictureTexture) =>
-    PIXELS.test(t.pixels) &&
-    whole(t.size[0], 1, side) &&
-    whole(t.size[1], 1, side) &&
-    (one ? !!t.at && whole(t.at[0], 0, 1024) && whole(t.at[1], 0, 1024) : t.at === undefined);
-  const signs = Object.entries(surface.textures);
-  // A sign is cut in parts, one per texture: the same texture twice in one sign could not be two parts.
-  if (one && (signs.length === 0 || signs.some(([, list]) => new Set(list.map((t) => t.pixels)).size !== list.length)))
-    return false;
-  return signs.every(
-    ([who, list]) =>
-      /^[a-z][a-z0-9-]{0,23}$/.test(who) && list.length > 0 && list.length <= (one ? 8 : 1024) && list.every(texture),
-  );
+  const maxList = one ? 8 : 1024;
+  let signCount = 0;
+  for (const who in textures) {
+    if (!Object.hasOwn(textures, who)) continue;
+    signCount++;
+    if (!isValidScreenOrWho(who)) return false;
+    const list = textures[who];
+    if (!Array.isArray(list)) return false;
+    const len = list.length;
+    if (len === 0 || len > maxList) return false;
+    for (let i = 0; i < len; i++) {
+      if (!Object.hasOwn(list, i)) return false;
+      const t = list[i];
+      if (
+        !t ||
+        typeof t !== 'object' ||
+        !isValidPixelsHex(t.pixels) ||
+        !Array.isArray(t.size) ||
+        !isWhole(t.size[0], 1, side) ||
+        !isWhole(t.size[1], 1, side)
+      ) {
+        return false;
+      }
+      if (one) {
+        if (!Array.isArray(t.at) || !isWhole(t.at[0], 0, 1024) || !isWhole(t.at[1], 0, 1024)) return false;
+        // A sign is cut in parts, one per texture: the same texture twice in one sign could not be two parts.
+        for (let j = 0; j < i; j++) {
+          if (list[j]!.pixels === t.pixels) return false;
+        }
+      } else if (t.at !== undefined) {
+        return false;
+      }
+    }
+  }
+  if (one && signCount === 0) return false;
+  return true;
 }
 
 /** For a surface for one seat: the whole picture a texture is part of, as wide and high as its textures reach. */
 export function pictureExtent(list: readonly PictureTexture[]): readonly [number, number] {
   let width = 0;
   let height = 0;
-  for (const t of list) {
-    width = Math.max(width, (t.at?.[0] ?? 0) + t.size[0]);
-    height = Math.max(height, (t.at?.[1] ?? 0) + t.size[1]);
+  for (let i = 0; i < list.length; i++) {
+    const t = list[i]!;
+    const at = t.at;
+    const size = t.size;
+    const right = (at ? (at[0] ?? 0) : 0) + size[0];
+    const bottom = (at ? (at[1] ?? 0) : 0) + size[1];
+    if (width === width && (right > width || right !== right)) width = right;
+    if (height === height && (bottom > height || bottom !== bottom)) height = bottom;
   }
   return [width, height];
 }
@@ -385,18 +539,44 @@ export function cleanPictureAsks(value: unknown): PicturesRequest['asks'] | null
   if (!Array.isArray(value)) return null;
   // The length is read once: a list that grows while it is read is still held to what it said first.
   const count: unknown = value.length;
-  if (typeof count !== 'number' || !Number.isInteger(count) || count < 1 || count > MAX_ASKS) return null;
-  const out: Array<Readonly<{ surface: string; show: PictureShow; who: PictureWho }>> = [];
-  const seen = new Set<string>();
+  if (typeof count !== 'number' || (count | 0) !== count || count < 1 || count > MAX_ASKS) return null;
+  // Deduplicate in stack locals and construct the result with an array literal (CreateDataProperty)
+  // so inherited numeric accessors on Array.prototype can neither intercept writes nor defeat dedupe.
+  let s0 = '';
+  let s1 = '';
+  let s2 = '';
+  let e0: Readonly<{ surface: string; show: PictureShow; who: PictureWho }> | undefined;
+  let e1: Readonly<{ surface: string; show: PictureShow; who: PictureWho }> | undefined;
+  let e2: Readonly<{ surface: string; show: PictureShow; who: PictureWho }> | undefined;
+  let e3: Readonly<{ surface: string; show: PictureShow; who: PictureWho }> | undefined;
   for (let i = 0; i < count; i++) {
+    if (!Object.hasOwn(value, i)) return null;
     const ask: unknown = value[i];
     if (!ask || typeof ask !== 'object') return null;
-    const { surface, show, who } = ask as { surface?: unknown; show?: unknown; who?: unknown };
-    if (typeof surface !== 'string' || !SURFACE_ID.test(surface) || seen.has(surface)) return null;
+    const rec = ask as { surface?: unknown; show?: unknown; who?: unknown };
+    const surface = rec.surface;
+    const show = rec.show;
+    const who = rec.who;
+    if (typeof surface !== 'string' || !isValidSurfaceId(surface)) return null;
+    if (i > 0 && (surface === s0 || (i > 1 && surface === s1) || (i > 2 && surface === s2))) return null;
     if (show !== 'video' && show !== 'face') return null;
     if (who !== undefined && who !== 'each') return null;
-    seen.add(surface);
-    out.push(Object.freeze({ surface, show, who: 'each' }));
+    const entry = Object.freeze({ surface, show, who: 'each' as const });
+    if (i === 0) {
+      s0 = surface;
+      e0 = entry;
+    } else if (i === 1) {
+      s1 = surface;
+      e1 = entry;
+    } else if (i === 2) {
+      s2 = surface;
+      e2 = entry;
+    } else {
+      e3 = entry;
+    }
   }
-  return Object.freeze(out);
+  if (count === 1) return Object.freeze([e0!]);
+  if (count === 2) return Object.freeze([e0!, e1!]);
+  if (count === 3) return Object.freeze([e0!, e1!, e2!]);
+  return Object.freeze([e0!, e1!, e2!, e3!]);
 }

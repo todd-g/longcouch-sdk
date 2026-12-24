@@ -93,6 +93,15 @@ export function videoBudget(change, { maxTier = tiers.length - 1, floorTier = 0 
       easy = busy = severeBusy = 0;
       change(tier);
     },
+    get tier() {
+      return tier;
+    },
+    get changes() {
+      return transitions;
+    },
+    get targetFps() {
+      return tiers[tier].fps;
+    },
     stats: () => ({ callTier: tier, callChanges: transitions, callTargetFps: tiers[tier].fps }),
   };
 }
@@ -251,7 +260,15 @@ export function cameraControl(track, group = false, { floorTier = 0 } = {}) {
         const hasGet = typeof report.get === 'function';
         for (const row of report.values()) {
           const type = row.type;
-          if (type === 'transport') {
+          if (type === 'outbound-rtp') {
+            if (row.kind === 'video') {
+              if (outbound === null) outbound = row;
+              else {
+                if (extraOutbound === null) extraOutbound = [outbound];
+                extraOutbound.push(row);
+              }
+            }
+          } else if (type === 'transport') {
             if (selectedId === undefined && row.selectedCandidatePairId) {
               selectedId = row.selectedCandidatePairId;
               if (hasGet) {
@@ -261,19 +278,13 @@ export function cameraControl(track, group = false, { floorTier = 0 } = {}) {
                 }
               }
             }
-          } else if (type === 'candidate-pair') {
-            if (selectedRtt === undefined && Number.isFinite(row.currentRoundTripTime)) {
+          } else if (selectedRtt === undefined && type === 'candidate-pair') {
+            if (Number.isFinite(row.currentRoundTripTime)) {
               if (selectedId && row.id === selectedId) {
                 selectedRtt = row.currentRoundTripTime * 1000;
               } else if (row.state === 'succeeded' && (row.nominated || row.selected)) {
                 fallbackRtt = row.currentRoundTripTime * 1000;
               }
-            }
-          } else if (type === 'outbound-rtp' && row.kind === 'video') {
-            if (outbound === null) outbound = row;
-            else {
-              if (extraOutbound === null) extraOutbound = [outbound];
-              extraOutbound.push(row);
             }
           }
         }
@@ -329,7 +340,9 @@ export function cameraControl(track, group = false, { floorTier = 0 } = {}) {
         }
       }
       return {
-        ...policy.stats(),
+        callTier: policy.tier,
+        callChanges: policy.changes,
+        callTargetFps: policy.targetFps,
         callSendTier: sendTier,
         callNetTier: netTier,
         callRateErrors: errors,
@@ -370,7 +383,17 @@ export function receiveOnlyControl(onTier, { floorTier = 0 } = {}) {
 // without tearing down the RTCPeerConnection or disrupting game frames.
 export function watchRemoteVideo(state, video, framesDecoded, play, blocked = false) {
   const stream = video?.srcObject;
-  const hasLiveVideo = stream?.getVideoTracks?.().some((t) => t.readyState === 'live' && !t.muted);
+  const tracks = stream?.getVideoTracks?.();
+  let hasLiveVideo = false;
+  if (tracks) {
+    for (let i = 0; i < tracks.length; i++) {
+      const t = tracks[i];
+      if (t.readyState === 'live' && !t.muted) {
+        hasLiveVideo = true;
+        break;
+      }
+    }
+  }
   if (!hasLiveVideo) {
     state.stallTicks = 0;
     return false;
@@ -446,6 +469,14 @@ export function sampleCallReport(report, videoLink, onInboundVideo, onInboundAud
     if (type === 'inbound-rtp') {
       if (row.kind === 'video') onInboundVideo(row);
       else if (row.kind === 'audio') onInboundAudio(row);
+    } else if (videoLink && type === 'outbound-rtp') {
+      if (row.kind === 'video') {
+        if (outbound === null) outbound = row;
+        else {
+          if (extraOutbound === null) extraOutbound = [outbound];
+          extraOutbound.push(row);
+        }
+      }
     } else if (type === 'transport') {
       const id = row.selectedCandidatePairId;
       if (id) {
@@ -467,7 +498,7 @@ export function sampleCallReport(report, videoLink, onInboundVideo, onInboundAud
           }
         }
       }
-    } else if (type === 'candidate-pair') {
+    } else if ((!transportFound || selectedRtt === undefined) && type === 'candidate-pair') {
       if (hasGet && !transportFound) {
         if (row.selected === true) {
           selectedFound = true;
@@ -487,12 +518,6 @@ export function sampleCallReport(report, videoLink, onInboundVideo, onInboundAud
         } else if (row.state === 'succeeded' && (row.nominated || row.selected)) {
           fallbackRtt = row.currentRoundTripTime * 1000;
         }
-      }
-    } else if (videoLink && type === 'outbound-rtp' && row.kind === 'video') {
-      if (outbound === null) outbound = row;
-      else {
-        if (extraOutbound === null) extraOutbound = [outbound];
-        extraOutbound.push(row);
       }
     }
   }

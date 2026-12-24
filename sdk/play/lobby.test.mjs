@@ -152,3 +152,30 @@ test('partial-human 4-player lobby locks with only occupied human seats when bot
   assert.equal(room.loaded(2, digest), 'go');
   assert.equal(room.phase, 'racing');
 });
+
+test('raceLobby rejects uppercase/malformed hex digests and handles >30 player fallback cleanly', () => {
+  const room = raceLobby(2);
+  room.lock();
+  assert.equal(room.loaded(1, 'A'.repeat(64)), 'drift');
+  assert.equal(room.loaded(1, 'a'.repeat(63)), 'drift');
+  assert.equal(room.loaded(1, 'a'.repeat(65)), 'drift');
+  assert.equal(room.loaded(1, hash), 'waiting');
+  assert.equal(room.loaded(1, 'b'.repeat(64)), undefined); // already loaded seat ignored
+
+  // Fallback path when players > 30 (outside 32-bit loadedMask range)
+  const big = raceLobby(32);
+  assert.equal(big.lock([1, 32]), true);
+  assert.equal(big.loaded(1, hash), 'waiting');
+  assert.equal(big.loaded(32, 'b'.repeat(64)), 'drift');
+  assert.equal(big.loaded(32, hash), 'go');
+  assert.equal(big.phase, 'racing');
+});
+
+test('blockingSeat supports non-array iterables such as Set and Map.values()', () => {
+  const peerList = [2, 3, 4].map((n) => ({ ...seatState(n), connected: true, ackFrame: n === 3 ? 60 : 67 }));
+  assert.equal(blockingSeat(new Set(peerList), 67), undefined);
+  assert.equal(blockingSeat(new Set(peerList), 60 + maxLead), 3);
+  const peerMap = new Map(peerList.map((p) => [p.number, p]));
+  assert.equal(blockingSeat(peerMap.values(), 67), undefined);
+  assert.equal(blockingSeat(peerMap.values(), 60 + maxLead), 3);
+});

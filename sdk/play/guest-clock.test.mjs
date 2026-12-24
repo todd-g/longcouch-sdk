@@ -78,3 +78,27 @@ test('pause and idle retain a timer, a missing channel uses the old yield', () =
   x.scheduler.close();
   assert.equal(x.timers.size, 0);
 });
+
+test('wake and close skip redundant clearTimeout calls when no timer is active', () => {
+  let clearCalls = 0;
+  const jobs = [];
+  class Channel {
+    port1 = { close() {} };
+    port2 = { postMessage: () => jobs.push(this.port1.onmessage), close() {} };
+  }
+  const scheduler = guestClock(() => {}, {
+    MessageChannel: Channel,
+    setTimeout: () => 42,
+    clearTimeout() {
+      clearCalls++;
+    },
+  });
+  scheduler.wake();
+  assert.equal(clearCalls, 0);
+  jobs.shift()();
+  scheduler.schedule(false, false);
+  scheduler.wake();
+  assert.equal(clearCalls, 1);
+  scheduler.close();
+  assert.equal(clearCalls, 1);
+});
