@@ -14,8 +14,10 @@ export function guestClock(tick, scope = globalThis) {
   if (channel) channel.port1.onmessage = run;
   function wake() {
     if (pending || closed) return;
-    scope.clearTimeout(timer);
-    timer = undefined;
+    if (timer !== undefined) {
+      scope.clearTimeout(timer);
+      timer = undefined;
+    }
     pending = true;
     if (channel) channel.port2.postMessage('guest-tick');
     else timer = scope.setTimeout(run, 0);
@@ -25,14 +27,17 @@ export function guestClock(tick, scope = globalThis) {
     schedule(backlog, paused) {
       if (pending || closed) return;
       if (backlog && !paused) return wake();
-      scope.clearTimeout(timer);
+      if (timer !== undefined) scope.clearTimeout(timer);
       // Continue publishing controls and frame acknowledgements if no rows arrive.
       timer = scope.setTimeout(run, paused ? 40 : 8);
     },
     close() {
       if (closed) return;
       closed = true;
-      scope.clearTimeout(timer);
+      if (timer !== undefined) {
+        scope.clearTimeout(timer);
+        timer = undefined;
+      }
       channel?.port1.close();
       channel?.port2.close();
     },

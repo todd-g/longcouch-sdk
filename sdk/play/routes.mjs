@@ -52,17 +52,47 @@ export function selectedRoute(report) {
   return 'unknown';
 }
 export function routeCounts(key, paths) {
-  const counts = { [key + 'Direct']: 0, [key + 'Relay']: 0, [key + 'Unknown']: 0 };
-  for (const path of paths) counts[key + (path === 'direct' ? 'Direct' : path === 'relay' ? 'Relay' : 'Unknown')]++;
-  return counts;
+  let direct = 0;
+  let relay = 0;
+  let unknown = 0;
+  if (Array.isArray(paths)) {
+    for (let i = 0; i < paths.length; i++) {
+      const path = paths[i];
+      if (path === 'direct') direct++;
+      else if (path === 'relay') relay++;
+      else unknown++;
+    }
+  } else {
+    for (const path of paths) {
+      if (path === 'direct') direct++;
+      else if (path === 'relay') relay++;
+      else unknown++;
+    }
+  }
+  if (key === 'call') return { callDirect: direct, callRelay: relay, callUnknown: unknown };
+  if (key === 'game') return { gameDirect: direct, gameRelay: relay, gameUnknown: unknown };
+  return { [key + 'Direct']: direct, [key + 'Relay']: relay, [key + 'Unknown']: unknown };
 }
 export function routeLabel(sample, key) {
-  const direct = sample[key + 'Direct'] || 0,
-    relay = sample[key + 'Relay'] || 0,
+  let direct, relay, unknown;
+  if (key === 'call') {
+    direct = sample.callDirect || 0;
+    relay = sample.callRelay || 0;
+    unknown = sample.callUnknown || 0;
+  } else if (key === 'game') {
+    direct = sample.gameDirect || 0;
+    relay = sample.gameRelay || 0;
+    unknown = sample.gameUnknown || 0;
+  } else {
+    direct = sample[key + 'Direct'] || 0;
+    relay = sample[key + 'Relay'] || 0;
     unknown = sample[key + 'Unknown'] || 0;
+  }
   if (!direct && !relay && !unknown) return '—';
   if (!unknown && (!direct || !relay)) return direct ? 'Direct' : 'TURN';
-  return [direct && direct + ' direct', relay && relay + ' TURN', unknown && unknown + ' unknown']
-    .filter(Boolean)
-    .join(' · ');
+  let out = '';
+  if (direct) out = direct + ' direct';
+  if (relay) out = out ? out + ' · ' + relay + ' TURN' : relay + ' TURN';
+  if (unknown) out = out ? out + ' · ' + unknown + ' unknown' : unknown + ' unknown';
+  return out;
 }

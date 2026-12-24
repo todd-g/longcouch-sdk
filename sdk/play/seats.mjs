@@ -62,11 +62,12 @@ export function deliverFrames(peer, history, metadata) {
   for (let i = 0; i < 4 && peer.reader < head; i++) {
     const from = peer.reader;
     const rows = history.slice(from, from + 100);
+    const sent = rows.length;
     const msg = metadata
-      ? { ...metadata(from, from + rows.length), type: 'frames', from, head, rows }
+      ? { ...metadata(from, from + sent), type: 'frames', from, head, rows }
       : { type: 'frames', from, head, rows };
     if (!peer.channel.send(msg)) break;
-    peer.reader = from + rows.length;
+    peer.reader = from + sent;
   }
 }
 
@@ -176,27 +177,40 @@ export const valid = (a) => {
 // Absolute frame numbers stay stable on the wire. A locked room cannot add
 // seats, so only unsent rows and the guest's unplayed backlog need to survive.
 // Local late-join hosts keep the complete tape by never calling release().
+const CHUNK_SHIFT = 9;
+const CHUNK_SIZE = 1 << CHUNK_SHIFT;
+const CHUNK_MASK = CHUNK_SIZE - 1;
+
 export function inputHistory() {
   let first = 0,
-    buf = new Array(128),
-    mask = 127,
-    head = 0,
-    count = 0;
+    chunks = new Array(16),
+    cMask = 15,
+    cHead = 0,
+    cTail = 0,
+    headOff = 0,
+    tailOff = 0,
+    count = 0,
+    headChunk = new Array(CHUNK_SIZE),
+    tailChunk = headChunk;
+  chunks[0] = headChunk;
 
-  function reallocate(nextCap) {
-    const next = new Array(nextCap);
-    const firstChunk = Math.min(count, buf.length - head);
-    for (let i = 0; i < firstChunk; i++) next[i] = buf[head + i];
-    for (let i = firstChunk; i < count; i++) next[i] = buf[i - firstChunk];
-    buf = next;
-    mask = nextCap - 1;
-    head = 0;
-  }
-
-  function grow(needed) {
-    let nextCap = buf.length;
-    while (nextCap < needed) nextCap <<= 1;
-    reallocate(nextCap);
+  function appendChunk() {
+    const nextTail = (cTail + 1) & cMask;
+    if (nextTail === cHead) {
+      const oldLen = chunks.length;
+      const nextCap = oldLen << 1;
+      const next = new Array(nextCap);
+      for (let i = 0; i < oldLen; i++) next[i] = chunks[(cHead + i) & cMask];
+      chunks = next;
+      cMask = nextCap - 1;
+      cHead = 0;
+      cTail = oldLen;
+    } else {
+      cTail = nextTail;
+    }
+    tailChunk = new Array(CHUNK_SIZE);
+    chunks[cTail] = tailChunk;
+    tailOff = 0;
   }
 
   return {
@@ -213,21 +227,30 @@ export function inputHistory() {
       function () {
         const n = arguments.length;
         if (n === 1) {
-          if (count === buf.length) grow(count + 1);
-          buf[(head + count) & mask] = arguments[0];
+          if (tailOff === CHUNK_SIZE) appendChunk();
+          tailChunk[tailOff++] = arguments[0];
           count++;
           return;
         }
         if (n === 0) return;
-        if (count + n > buf.length) grow(count + n);
-        for (let i = 0; i < n; i++) buf[(head + count + i) & mask] = arguments[i];
+        let i = 0;
+        while (i < n) {
+          if (tailOff === CHUNK_SIZE) appendChunk();
+          const avail = CHUNK_SIZE - tailOff;
+          const take = n - i < avail ? n - i : avail;
+          for (let j = 0; j < take; j++) tailChunk[tailOff + j] = arguments[i + j];
+          tailOff += take;
+          i += take;
+        }
         count += n;
       }
     ),
     at(frame) {
       const idx = frame - first;
       if (idx < 0 || idx >= count || !Number.isInteger(idx)) return undefined;
-      return buf[(head + idx) & mask];
+      const absOff = headOff + idx;
+      if (absOff < CHUNK_SIZE) return headChunk[absOff];
+      return chunks[(cHead + (absOff >>> CHUNK_SHIFT)) & cMask][absOff & CHUNK_MASK];
     },
     slice(from, end) {
       if (from < first) throw Error('Input cursor behind retained history');
@@ -236,12 +259,27 @@ export function inputHistory() {
       const stop = end === undefined ? 0 : Math.min(count, end - first);
       if (!(stop > start)) return [];
       const len = stop - start;
-      if (len === 1) return [buf[(head + start) & mask]];
+      const absStart = headOff + start;
+      if (absStart + len <= CHUNK_SIZE) {
+        if (len === 1) return [headChunk[absStart]];
+        return headChunk.slice(absStart, absStart + len);
+      }
+      let cIdx = (cHead + (absStart >>> CHUNK_SHIFT)) & cMask;
+      let off = absStart & CHUNK_MASK;
+      if (len === 1) return [chunks[cIdx][off]];
+      if (off + len <= CHUNK_SIZE) {
+        return chunks[cIdx].slice(off, off + len);
+      }
       const out = new Array(len);
-      const startPos = (head + start) & mask;
-      const firstChunk = Math.min(len, buf.length - startPos);
-      for (let i = 0; i < firstChunk; i++) out[i] = buf[startPos + i];
-      for (let i = firstChunk; i < len; i++) out[i] = buf[i - firstChunk];
+      let copied = 0;
+      while (copied < len) {
+        const chunk = chunks[cIdx];
+        const take = Math.min(len - copied, CHUNK_SIZE - off);
+        for (let i = 0; i < take; i++) out[copied + i] = chunk[off + i];
+        copied += take;
+        cIdx = (cIdx + 1) & cMask;
+        off = 0;
+      }
       return out;
     },
     /** @param {number} consumed @param {Map<number, { connected: boolean, reader: number }>} [peers] */
@@ -261,26 +299,60 @@ export function inputHistory() {
       }
       const drop = consumed - first;
       if (drop < 60) return;
+      first = consumed;
       if (drop >= count) {
-        if (buf.length > 256) {
-          buf = new Array(128);
-          mask = 127;
-        } else {
-          for (let i = 0; i < count; i++) buf[(head + i) & mask] = undefined;
+        if (cHead === cTail) {
+          for (let i = headOff; i < tailOff; i++) headChunk[i] = undefined;
+          headOff = 0;
+          tailOff = 0;
+          count = 0;
+          return;
         }
-        head = 0;
+        let c = cHead;
+        while (c !== cTail) {
+          chunks[c] = undefined;
+          c = (c + 1) & cMask;
+        }
+        chunks[cTail] = undefined;
+        if (chunks.length > 32) {
+          chunks = new Array(16);
+          cMask = 15;
+        }
+        headChunk = new Array(CHUNK_SIZE);
+        tailChunk = headChunk;
+        chunks[0] = headChunk;
+        cHead = 0;
+        cTail = 0;
+        headOff = 0;
+        tailOff = 0;
         count = 0;
-        first = consumed;
         return;
       }
-      for (let i = 0; i < drop; i++) buf[(head + i) & mask] = undefined;
-      head = (head + drop) & mask;
       count -= drop;
-      first = consumed;
-      if (buf.length > 256 && count <= buf.length >>> 2) {
-        let nextCap = 128;
-        while (nextCap < count * 2) nextCap <<= 1;
-        reallocate(nextCap);
+      const nextOff = headOff + drop;
+      const fullChunks = nextOff >>> CHUNK_SHIFT;
+      if (fullChunks > 0) {
+        for (let i = 0; i < fullChunks; i++) {
+          chunks[cHead] = undefined;
+          cHead = (cHead + 1) & cMask;
+        }
+        headChunk = chunks[cHead];
+        headOff = nextOff & CHUNK_MASK;
+        for (let i = 0; i < headOff; i++) headChunk[i] = undefined;
+        const activeChunks = ((cTail - cHead) & cMask) + 1;
+        if (chunks.length > 32 && activeChunks <= chunks.length >>> 2) {
+          let nextCap = 16;
+          while (nextCap < activeChunks * 2) nextCap <<= 1;
+          const next = new Array(nextCap);
+          for (let i = 0; i < activeChunks; i++) next[i] = chunks[(cHead + i) & cMask];
+          chunks = next;
+          cMask = nextCap - 1;
+          cHead = 0;
+          cTail = activeChunks - 1;
+        }
+      } else {
+        for (let i = headOff; i < nextOff; i++) headChunk[i] = undefined;
+        headOff = nextOff;
       }
     },
   };

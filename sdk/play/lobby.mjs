@@ -48,7 +48,28 @@ export function relaxPeerPace(peer, frame, at, adaptive = true) {
     peer.calmSince = at;
   }
 }
+const TEXT_ENCODER = new TextEncoder();
+const HEX_BYTE = Array.from({ length: 256 }, (_, i) => i.toString(16).padStart(2, '0'));
+
+function isHex64(s) {
+  if (typeof s !== 'string' || s.length !== 64) return false;
+  for (let i = 0; i < 64; i++) {
+    const c = s.charCodeAt(i);
+    if (!((c >= 48 && c <= 57) || (c >= 97 && c <= 102))) return false;
+  }
+  return true;
+}
+
 export function blockingSeat(peers, frame, adaptive = true) {
+  if (Array.isArray(peers)) {
+    for (let i = 0; i < peers.length; i++) {
+      const peer = peers[i];
+      if (!peer.connected) continue;
+      const lead = frame - peer.ackFrame;
+      if (lead >= maxLead && (!adaptive || lead >= peerLeadBudget(peer, true))) return peer.number;
+    }
+    return undefined;
+  }
   for (const peer of peers) {
     if (!peer.connected) continue;
     const lead = frame - peer.ackFrame;
@@ -57,8 +78,13 @@ export function blockingSeat(peers, frame, adaptive = true) {
 }
 export function raceLobby(players) {
   const checked = new Set();
-  const loaded = new Map();
-  let expected = new Set(Array.from({ length: players }, (_, i) => i + 1));
+  const useLoadedMask = Number.isInteger(players) && players >= 0 && players <= 30;
+  let loadedMask = 0;
+  let loadedCount = 0;
+  const loadedSet = useLoadedMask ? null : new Set();
+  let firstDigest = null;
+  let expected = new Set();
+  for (let i = 1; i <= players; i++) expected.add(i);
   let phase = 'lobby';
   function check(seat, ok) {
     if (phase !== 'lobby' || !Number.isInteger(seat) || seat < 1 || seat > players) return;
@@ -79,21 +105,38 @@ export function raceLobby(players) {
     lock(seats) {
       if (phase !== 'lobby') return false;
       if (Array.isArray(seats)) {
-        const valid = [...new Set(seats)].filter((s) => Number.isInteger(s) && s >= 1 && s <= players);
-        if (!valid.length || !valid.includes(1)) return false;
-        expected = new Set(valid);
-      } else {
-        expected = new Set(Array.from({ length: players }, (_, i) => i + 1));
+        const nextExpected = new Set();
+        for (let i = 0; i < seats.length; i++) {
+          const s = seats[i];
+          if (Number.isInteger(s) && s >= 1 && s <= players) nextExpected.add(s);
+        }
+        if (!nextExpected.size || !nextExpected.has(1)) return false;
+        expected = nextExpected;
       }
       phase = 'loading';
       return true;
     },
     // Compare the frame-four RAM image on every machine before the race clock runs.
     loaded(seat, digest) {
-      if (phase !== 'loading' || loaded.has(seat) || !expected.has(seat)) return;
-      if (!/^[0-9a-f]{64}$/.test(digest) || (loaded.size && ![...loaded.values()].includes(digest))) return 'drift';
-      loaded.set(seat, digest);
-      if (loaded.size === expected.size) {
+      if (phase !== 'loading' || !expected.has(seat)) return;
+      if (useLoadedMask) {
+        const bit = 1 << seat;
+        if ((loadedMask & bit) !== 0) return;
+        if (!isHex64(digest) || (firstDigest !== null && digest !== firstDigest)) return 'drift';
+        if (firstDigest === null) firstDigest = digest;
+        loadedMask |= bit;
+        loadedCount++;
+        if (loadedCount === expected.size) {
+          phase = 'racing';
+          return 'go';
+        }
+        return 'waiting';
+      }
+      if (loadedSet.has(seat)) return;
+      if (!isHex64(digest) || (firstDigest !== null && digest !== firstDigest)) return 'drift';
+      if (firstDigest === null) firstDigest = digest;
+      loadedSet.add(seat);
+      if (loadedSet.size === expected.size) {
         phase = 'racing';
         return 'go';
       }
@@ -111,18 +154,26 @@ export function raceLobby(players) {
  * @param {readonly string[] | null} [cheatIds]
  */
 export async function startingDigest(memory, inputDelay = 2, cheatIds = null) {
-  if (!/^[0-9a-f]{64}$/.test(memory)) throw Error('Invalid memory digest');
+  if (!isHex64(memory)) throw Error('Invalid memory digest');
   const hasCheats = Array.isArray(cheatIds);
   if (inputDelay === 2 && !hasCheats) return memory;
   if (inputDelay !== 0 && inputDelay !== 2) throw Error('Unsupported controller timing');
   const parts = [];
   if (inputDelay === 0) parts.push('ordered-input-v1');
   if (hasCheats) {
-    const tag = [...new Set(cheatIds.filter((id) => typeof id === 'string' && id.length > 0))].sort().join(',');
+    const unique = new Set();
+    for (let i = 0; i < cheatIds.length; i++) {
+      const id = cheatIds[i];
+      if (typeof id === 'string' && id.length > 0) unique.add(id);
+    }
+    const tag = [...unique].sort().join(',');
     parts.push('cheats-v1:' + tag);
   }
   parts.push(memory);
-  const bytes = new TextEncoder().encode(parts.join('/'));
+  const bytes = TEXT_ENCODER.encode(parts.join('/'));
   const hash = await crypto.subtle.digest('SHA-256', bytes);
-  return Array.from(new Uint8Array(hash), (x) => x.toString(16).padStart(2, '0')).join('');
+  const view = new Uint8Array(hash);
+  let hex = '';
+  for (let i = 0; i < view.length; i++) hex += HEX_BYTE[view[i]];
+  return hex;
 }

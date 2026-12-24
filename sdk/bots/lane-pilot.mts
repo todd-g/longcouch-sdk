@@ -10,6 +10,7 @@ import {
   type PadInput,
   type Slot,
 } from './protocol.mts';
+import { freezeTrustedBotPad } from './protocol-internal.mts';
 
 export const LANE_PILOT_SCHEMA = 'track.player-view.v1';
 
@@ -77,13 +78,7 @@ export function decideLanePilotPad(observation: BotObservation, controls: Contro
   buttons = (buttons & controls.buttonMask) >>> 0;
 
   if (buttons === 0 && lx === 0) return NEUTRAL_PAD;
-  return Object.freeze({
-    buttons,
-    lx,
-    ly: 0,
-    cx: 0,
-    cy: 0,
-  });
+  return freezeTrustedBotPad(buttons, lx, 0, 0, 0);
 }
 
 export function createLanePilotHandler(send: (message: BotToHostMessage) => void, stop: () => void) {

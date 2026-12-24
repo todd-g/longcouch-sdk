@@ -17,11 +17,6 @@ const liveTrack = (stream, kind) =>
   stream?.getTracks?.().find((t) => t.kind === kind && t.readyState === 'live') ?? null;
 const maxSdp = 32768;
 const validSdp = (sdp) => validCallSdp(sdp, maxSdp);
-function addDelta(counters, last, key, n) {
-  if (!Number.isFinite(n)) return;
-  counters[key] = (counters[key] ?? 0) + Math.max(0, n - (last[key] ?? 0));
-  last[key] = n;
-}
 export function createGroupCall({
   seat,
   send,
@@ -157,24 +152,51 @@ export function createGroupCall({
     try {
       const report = await link.pc.getStats();
       if (p.link !== link) return;
-      const last = link.last;
-      let decodedVideoFrames;
+      link.decodedVideoFrames = undefined;
+      if (!link.onInboundVideo) {
+        const last = link.last;
+        link.onInboundVideo = (row) => {
+          const fd = row.framesDecoded;
+          link.decodedVideoFrames = fd;
+          if (Number.isFinite(fd)) {
+            const prev = last.callVideoFrames ?? 0;
+            counters.callVideoFrames = (counters.callVideoFrames ?? 0) + (fd > prev ? fd - prev : 0);
+            last.callVideoFrames = fd;
+          }
+          const dr = row.framesDropped;
+          if (Number.isFinite(dr)) {
+            const prev = last.callVideoDrops ?? 0;
+            counters.callVideoDrops = (counters.callVideoDrops ?? 0) + (dr > prev ? dr - prev : 0);
+            last.callVideoDrops = dr;
+          }
+          const fr = row.freezeCount;
+          if (Number.isFinite(fr)) {
+            const prev = last.callVideoFreezes ?? 0;
+            counters.callVideoFreezes = (counters.callVideoFreezes ?? 0) + (fr > prev ? fr - prev : 0);
+            last.callVideoFreezes = fr;
+          }
+        };
+        link.onInboundAudio = (row) => {
+          const sr = row.totalSamplesReceived;
+          if (Number.isFinite(sr)) {
+            const prev = last.callAudioSamples ?? 0;
+            counters.callAudioSamples = (counters.callAudioSamples ?? 0) + (sr > prev ? sr - prev : 0);
+            last.callAudioSamples = sr;
+          }
+          const cs = row.concealedSamples;
+          if (Number.isFinite(cs)) {
+            const prev = last.callAudioConcealed ?? 0;
+            counters.callAudioConcealed = (counters.callAudioConcealed ?? 0) + (cs > prev ? cs - prev : 0);
+            last.callAudioConcealed = cs;
+          }
+        };
+        link.playPeer = () => play(p);
+      }
       // Accumulate deltas to retain history when a player leaves or rejoins.
-      link.path = sampleCallReport(
-        report,
-        link.videoLink,
-        (row) => {
-          decodedVideoFrames = row.framesDecoded;
-          addDelta(counters, last, 'callVideoFrames', row.framesDecoded);
-          addDelta(counters, last, 'callVideoDrops', row.framesDropped);
-          addDelta(counters, last, 'callVideoFreezes', row.freezeCount);
-        },
-        (row) => {
-          addDelta(counters, last, 'callAudioSamples', row.totalSamplesReceived);
-          addDelta(counters, last, 'callAudioConcealed', row.concealedSamples);
-        },
-      );
-      if (watchRemoteVideo((link.videoWatch ??= {}), p.video, decodedVideoFrames, () => play(p), link.blocked)) {
+      link.path = sampleCallReport(report, link.videoLink, link.onInboundVideo, link.onInboundAudio);
+      if (
+        watchRemoteVideo((link.videoWatch ??= {}), p.video, link.decodedVideoFrames, link.playPeer, link.blocked)
+      ) {
         counters.callVideoRecoveries = (counters.callVideoRecoveries ?? 0) + 1;
       }
     } catch {

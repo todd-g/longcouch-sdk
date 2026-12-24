@@ -27,6 +27,10 @@ export const SCENARIO_NAMES = Object.freeze([
   "calls.groupCall.sample",
   "bots.tape.parseSerialize",
   "plugins.pictures.pixelHash",
+  "bots.recorder.4seatHeavy",
+  "bots.workerEndpoint.roundtrip",
+  "plugins.pictures.surfacesAndAsks",
+  "calls.lifecycle.churn",
 ]);
 
 export function parseOnlyFilter(onlyArg, knownNames = SCENARIO_NAMES) {
@@ -203,6 +207,9 @@ export function compareRunBatches(baseRuns, candRuns, requestedNames = null) {
       if (typeof r.gcMs !== "number" || !Number.isFinite(r.gcMs) || r.gcMs < 0) {
         throw new Error(`${label} scenario "${k}" has invalid gcMs: ${String(r.gcMs)}`);
       }
+      if (r.cpuMs !== undefined && (typeof r.cpuMs !== "number" || !Number.isFinite(r.cpuMs) || r.cpuMs < 0)) {
+        throw new Error(`${label} scenario "${k}" has invalid cpuMs: ${String(r.cpuMs)}`);
+      }
     }
     for (const k of keys) {
       if (!expectedSet.has(k)) {
@@ -243,13 +250,41 @@ export function compareRunBatches(baseRuns, candRuns, requestedNames = null) {
     const cGc = median(candRuns.map((r) => r[name].gcCount));
     const bGcMs = median(baseRuns.map((r) => r[name].gcMs));
     const cGcMs = median(candRuns.map((r) => r[name].gcMs));
+    const baseHasCpu = baseRuns.map((r) => r[name].cpuMs !== undefined);
+    const candHasCpu = candRuns.map((r) => r[name].cpuMs !== undefined);
+    const anyCpu = baseHasCpu.some(Boolean) || candHasCpu.some(Boolean);
+    const allCpu = baseHasCpu.every(Boolean) && candHasCpu.every(Boolean);
+    if (anyCpu && !allCpu) {
+      throw new Error(`Scenario "${name}" has inconsistently populated cpuMs across runs`);
+    }
+    const bCpu = allCpu ? median(baseRuns.map((r) => r[name].cpuMs)) : null;
+    const cCpu = allCpu ? median(candRuns.map((r) => r[name].cpuMs)) : null;
+    const cpuPct = bCpu !== null && cCpu !== null && bCpu > 0 ? ((cCpu - bCpu) / bCpu) * 100 : null;
     const baseHash = firstBase[name].hash;
     const allMatch =
       baseRuns.every((r) => r[name].hash === baseHash) && candRuns.every((r) => r[name].hash === baseHash);
     if (!allMatch) mismatch = true;
     let wins = 0;
     for (let i = 0; i < pairs; i++) if (cMs[i] < bMs[i]) wins++;
-    rows.push({ name, bMed, cMed, pct, bP95, cP95, p95Pct, bGc, cGc, bGcMs, cGcMs, allMatch, wins, pairs });
+    rows.push({
+      name,
+      bMed,
+      cMed,
+      pct,
+      bCpu,
+      cCpu,
+      cpuPct,
+      bP95,
+      cP95,
+      p95Pct,
+      bGc,
+      cGc,
+      bGcMs,
+      cGcMs,
+      allMatch,
+      wins,
+      pairs,
+    });
   }
   return { ok: !mismatch, rows };
 }
@@ -298,15 +333,16 @@ if (isMain && process.argv[2] === "--compare") {
   console.log(`  Baseline:  ${baseDir}`);
   console.log(`  Candidate: ${candDir}\n`);
   console.log(
-    `${"Scenario".padEnd(32)} ${"Base ms".padStart(8)} ${"Cand ms".padStart(8)} ${"Delta".padStart(8)} ${"Base p95".padStart(9)} ${"Cand p95".padStart(9)} ${"p95 Δ".padStart(8)} ${"GC cnt".padStart(9)} ${"GC ms".padStart(12)} ${"Chk".padStart(5)} ${"Wins".padStart(5)}`,
+    `${"Scenario".padEnd(34)} ${"Base ms".padStart(8)} ${"Cand ms".padStart(8)} ${"Delta".padStart(8)} ${"Base CPU".padStart(9)} ${"Cand CPU".padStart(9)} ${"CPU Δ".padStart(8)} ${"Base p95".padStart(9)} ${"Cand p95".padStart(9)} ${"p95 Δ".padStart(8)} ${"GC cnt".padStart(9)} ${"GC ms".padStart(12)} ${"Chk".padStart(5)} ${"Wins".padStart(5)}`,
   );
-  console.log("-".repeat(126));
+  console.log("-".repeat(156));
 
   for (const r of compared.rows) {
     const deltaStr = `${r.pct >= 0 ? "+" : ""}${r.pct.toFixed(1)}%`;
+    const cpuDeltaStr = r.cpuPct !== null ? `${r.cpuPct >= 0 ? "+" : ""}${r.cpuPct.toFixed(1)}%` : "-";
     const p95DeltaStr = r.p95Pct !== null ? `${r.p95Pct >= 0 ? "+" : ""}${r.p95Pct.toFixed(1)}%` : "-";
     console.log(
-      `${r.name.padEnd(32)} ${r.bMed.toFixed(2).padStart(8)} ${r.cMed.toFixed(2).padStart(8)} ${deltaStr.padStart(8)} ${(r.bP95 !== null ? r.bP95.toFixed(2) + "µ" : "-").padStart(9)} ${(r.cP95 !== null ? r.cP95.toFixed(2) + "µ" : "-").padStart(9)} ${p95DeltaStr.padStart(8)} ${(r.bGc + "→" + r.cGc).padStart(9)} ${(r.bGcMs.toFixed(1) + "→" + r.cGcMs.toFixed(1)).padStart(12)} ${(r.allMatch ? "OK" : "DIFF").padStart(5)} ${(r.wins + "/" + r.pairs).padStart(5)}`,
+      `${r.name.padEnd(34)} ${r.bMed.toFixed(2).padStart(8)} ${r.cMed.toFixed(2).padStart(8)} ${deltaStr.padStart(8)} ${(r.bCpu !== null ? r.bCpu.toFixed(2) : "-").padStart(9)} ${(r.cCpu !== null ? r.cCpu.toFixed(2) : "-").padStart(9)} ${cpuDeltaStr.padStart(8)} ${(r.bP95 !== null ? r.bP95.toFixed(2) + "µ" : "-").padStart(9)} ${(r.cP95 !== null ? r.cP95.toFixed(2) + "µ" : "-").padStart(9)} ${p95DeltaStr.padStart(8)} ${(r.bGc + "→" + r.cGc).padStart(9)} ${(r.bGcMs.toFixed(1) + "→" + r.cGcMs.toFixed(1)).padStart(12)} ${(r.allMatch ? "OK" : "DIFF").padStart(5)} ${(r.wins + "/" + r.pairs).padStart(5)}`,
     );
   }
   if (!compared.ok) {
@@ -334,11 +370,13 @@ async function runSingleBench() {
     metricsMod,
     routesMod,
     cameraMod,
+    guestClockMod,
     callsMod,
     eventsMod,
     pluginsMod,
     picturesMod,
     botsMod,
+    recorderCoreMod,
     padMod,
   ] = await Promise.all([
     imp('play/seats.mjs'),
@@ -346,11 +384,13 @@ async function runSingleBench() {
     imp('play/metrics.mjs'),
     imp('play/routes.mjs'),
     imp('play/camera.mjs'),
+    imp('play/guest-clock.mjs'),
     imp('calls.mjs'),
     imp('events.mjs'),
     imp('plugins.mjs'),
     imp('extensions/pictures.mjs'),
     imp('bots/index.mjs'),
+    imp('bots/recorder-core.mjs'),
     imp('pad.js'),
   ]);
 
@@ -1440,6 +1480,784 @@ const scenarios = {
     }
     return { hash: h.toString(16) };
   },
+
+  // 15. Heavy 4-seat recorder-core workload: mixed dense/sparse recording, gap fill, rollback re-records, partial exports, trusted path & tape roundtrip
+  'bots.recorder.4seatHeavy'(scale = 1) {
+    let h = fnvInit();
+    const recorder = botsMod.createInputRecorder();
+    const frames = Math.round(24000 * scale);
+    const padBuf = { buttons: 0, lx: 0, ly: 0, cx: 0, cy: 0 };
+    const neutral = botsMod.NEUTRAL_PAD;
+
+    for (let f = 0; f < frames; f++) {
+      // Seat 0: dense changes every 2 frames + periodic neutral-timeout fallback
+      if (f % 45 === 44) {
+        const rec = recorder.record({ seat: 0, frame: f, generation: 1, pad: neutral, source: 'neutral-timeout' });
+        h = fnvInt(h, rec.frame ^ rec.pad.buttons);
+      } else {
+        const k = f >> 1;
+        padBuf.buttons = (k * 3) & 15;
+        padBuf.lx = ((k * 13) % 160) - 80;
+        padBuf.ly = ((k * 7) % 120) - 60;
+        padBuf.cx = k % 9 === 0 ? 40 : 0;
+        padBuf.cy = 0;
+        const rec = recorder.record({ seat: 0, frame: f, generation: 1, pad: padBuf, source: 'bot' });
+        if ((f & 15) === 0) {
+          h = fnvInt(h, rec.pad.buttons ^ (rec.pad.lx << 8) ^ (rec.pad.ly << 16) ^ (rec.pad.cx << 24) ^ rec.pad.cy);
+        }
+      }
+
+      // Seat 1: moderate cadence with periodic 3-frame gaps to trigger neutral-missing fill
+      if ((f & 31) < 28) {
+        const k = Math.floor(f / 5);
+        padBuf.buttons = (k + 1) & 7;
+        padBuf.lx = ((k * 17) % 160) - 80;
+        padBuf.ly = 0;
+        padBuf.cx = 0;
+        padBuf.cy = 0;
+        recorder.record({ seat: 1, frame: f, generation: 1, pad: padBuf, source: 'bot' });
+      }
+
+      // Seat 2: long steady holds (heavy delta compaction) + generation bumps
+      const k2 = Math.floor(f / 24);
+      const gen2 = 1 + Math.floor(f / 4000);
+      padBuf.buttons = k2 & 3;
+      padBuf.lx = ((k2 * 19) % 120) - 60;
+      padBuf.ly = 0;
+      padBuf.cx = 0;
+      padBuf.cy = 0;
+      recorder.record({ seat: 2, frame: f, generation: gen2, pad: padBuf, source: 'bot' });
+
+      // Seat 3: mixed changes + idempotent committed re-records and padFor/has lookups
+      const k3 = Math.floor(f / 6);
+      padBuf.buttons = (k3 * 5) & 7;
+      padBuf.lx = ((k3 * 11) % 160) - 80;
+      padBuf.ly = ((k3 * 5) % 80) - 40;
+      padBuf.cx = 0;
+      padBuf.cy = 0;
+      const r3 = recorder.record({ seat: 3, frame: f, generation: 1, pad: padBuf, source: 'bot' });
+      if (f >= 4 && (f & 7) === 0) {
+        const back = f - 3;
+        if (recorder.has(3, back)) {
+          const prev = recorder.padFor(3, back);
+          if (prev) {
+            const again = recorder.record(prev);
+            h = fnvInt(h, again.pad.lx ^ again.frame);
+          }
+        }
+      } else if ((f & 31) === 1) {
+        h = fnvInt(h, r3.pad.lx ^ r3.pad.ly);
+      }
+
+      // Partial mid-match exportTape snapshots (immutability & copy cost)
+      if (f > 0 && f % 4000 === 0) {
+        const partial = recorder.exportTape();
+        for (let t = 0; t < partial.tracks.length; t++) {
+          const tr = partial.tracks[t];
+          h = fnvInt(h, tr.changes.length ^ tr.lastFrame);
+        }
+      }
+    }
+
+    const tape = recorder.exportTape();
+    const json = botsMod.serializeTape(tape);
+    const parsed = botsMod.parseTape(json);
+    h = fnvInt(h, json.length);
+    for (let t = 0; t < parsed.tracks.length; t++) {
+      const tr = parsed.tracks[t];
+      const ch = tr.changes;
+      h = fnvInt(h, tr.seat ^ (ch.length << 4) ^ tr.lastFrame);
+      // Sample changes across the entire parsed tape (first, stride, last) so pad axes, source, or generation regressions fail checksum.
+      const stride = Math.max(1, ch.length >> 7);
+      for (let ci = 0; ci < ch.length; ci += stride) {
+        const c = ch[ci];
+        const p = c.pad;
+        h = fnvInt(h, c.frame ^ (c.generation << 16) ^ p.buttons ^ (p.lx << 5) ^ (p.ly << 11) ^ (p.cx << 17) ^ (p.cy << 23));
+        h = fnvStr(h, c.source);
+      }
+      const last = ch[ch.length - 1];
+      if (last) {
+        const p = last.pad;
+        h = fnvInt(h, last.frame ^ (last.generation << 16) ^ p.buttons ^ (p.lx << 5) ^ (p.ly << 11) ^ (p.cx << 17) ^ (p.cy << 23));
+        h = fnvStr(h, last.source);
+      }
+    }
+
+    // Also exercise internal trusted recorder path (recordTrusted / hasTrusted / padForTrusted)
+    const trusted = recorderCoreMod.createInternalInputRecorder();
+    const trustedPads = Array.from({ length: 16 }, (_, idx) =>
+      Object.freeze({
+        buttons: idx & 7,
+        lx: ((idx * 17) % 160) - 80,
+        ly: ((idx * 9) % 120) - 60,
+        cx: (idx & 3) === 0 ? 40 : -20,
+        cy: (idx & 1) === 0 ? 15 : -15,
+      }),
+    );
+    const trustedFrames = Math.round(12000 * scale);
+    for (let f = 0; f < trustedFrames; f++) {
+      for (let s = 0; s < 4; s++) {
+        if (s === 1 && (f & 63) === 62) continue; // periodic gap
+        const pad = trustedPads[(Math.floor(f / (s + 2)) + s * 3) & 15];
+        const saved = trusted.recordTrusted(s, f, 1, pad, 'bot');
+        if ((f & 63) === 0) {
+          h = fnvInt(h, saved.buttons ^ (saved.lx << 4) ^ (saved.ly << 10) ^ (saved.cx << 16) ^ (saved.cy << 22));
+          if (f > 2 && trusted.hasTrusted(s, f - 2)) {
+            const prev = trusted.padForTrusted(s, f - 2);
+            if (prev) {
+              const again = trusted.recordTrusted(s, prev.frame, prev.generation, prev.pad, prev.source);
+              h = fnvInt(h, again.lx ^ (again.cx << 8) ^ (again.cy << 16));
+            }
+          }
+        }
+      }
+    }
+    const trustedTape = trusted.exportTape();
+    for (let t = 0; t < trustedTape.tracks.length; t++) {
+      const tr = trustedTape.tracks[t];
+      const ch = tr.changes;
+      const last = ch[ch.length - 1];
+      h = fnvInt(h, ch.length ^ (last ? last.pad.cx ^ (last.pad.cy << 8) : 0));
+    }
+    return { hash: h.toString(16), extra: { jsonKiB: +(json.length / 1024).toFixed(1) } };
+  },
+
+  // 16. Worker endpoint message framing, clone/validation, listener dispatch & error isolation
+  async 'bots.workerEndpoint.roundtrip'(scale = 1) {
+    let h = fnvInit();
+    const limits = botsMod.DEFAULT_CONTROL_LIMITS;
+    const iters = Math.round(4000 * scale);
+
+    // 1. Memory endpoint with clone: true (structuredClone both directions + envelope/pad validation)
+    const memCloned = botsMod.createMemoryEndpoint(
+      (msg, ctx) => {
+        if (msg.kind === 'bot.step') {
+          ctx.reply({
+            version: 1,
+            kind: 'bot.input',
+            seat: msg.seat,
+            generation: msg.generation,
+            targetFrame: msg.targetFrame,
+            pad: {
+              buttons: (msg.targetFrame & 3) | 1,
+              lx: ((msg.targetFrame * 7) % 160) - 80,
+              ly: 0,
+              cx: 0,
+              cy: 0,
+            },
+          });
+        }
+      },
+      { clone: true },
+    );
+    const unsubCloned = memCloned.endpoint.onMessage((raw) => {
+      const env = botsMod.parseBotEnvelope(raw);
+      if (env.ok && env.kind === 'bot.input') {
+        const pv = botsMod.validatePadInput(env.rawPad, limits);
+        if (pv.ok) h = fnvInt(h, pv.value.buttons ^ (pv.value.lx << 4));
+      }
+    });
+    const cloneIters = Math.max(100, Math.round(1200 * scale));
+    const stepTemplate = {
+      version: 1,
+      kind: 'bot.step',
+      seat: 0,
+      generation: 1,
+      sourceFrame: 0,
+      targetFrame: 0,
+      deadlineMs: 12,
+      controls: limits,
+      observation: {
+        schema: botsMod.LANE_PILOT_SCHEMA,
+        view: 'player',
+        fields: { lateralOffset: 0.25, headingError: -0.1, upcomingCurve: 0.4, speedRatio: 0.8, obstacleSide: 0, offTrack: false },
+      },
+    };
+    for (let f = 0; f < cloneIters; f++) {
+      stepTemplate.sourceFrame = f;
+      stepTemplate.targetFrame = f;
+      memCloned.endpoint.postMessage(stepTemplate);
+    }
+    memCloned.received.length = 0;
+    unsubCloned();
+    await memCloned.endpoint.terminate();
+
+    // 2. WebWorker-like synthetic port: multi-listener fanout, dynamic subscribe/unsubscribe, error isolation, backpressure queue
+    const webListeners = { message: new Set(), messageerror: new Set(), error: new Set() };
+    const queue = [];
+    const fakeWebPort = {
+      postMessage(msg) {
+        queue.push({
+          data: {
+            version: 1,
+            kind: 'bot.input',
+            seat: msg.seat,
+            generation: msg.generation,
+            targetFrame: msg.targetFrame,
+            pad: {
+              buttons: msg.targetFrame & 7,
+              lx: ((msg.targetFrame * 11) % 160) - 80,
+              ly: 0,
+              cx: 0,
+              cy: 0,
+            },
+          },
+        });
+      },
+      addEventListener(type, fn) {
+        webListeners[type]?.add(fn);
+      },
+      removeEventListener(type, fn) {
+        webListeners[type]?.delete(fn);
+      },
+      start() {},
+      close() {
+        webListeners.message.clear();
+        webListeners.messageerror.clear();
+        webListeners.error.clear();
+      },
+    };
+    const webEp = botsMod.createWebWorkerEndpoint(fakeWebPort);
+    let webDelivered = 0;
+    let isolatedErrors = 0;
+    let preventedErrors = 0;
+    const unsubWeb1 = webEp.onMessage((raw) => {
+      webDelivered++;
+      const env = botsMod.parseBotEnvelope(raw);
+      if (env.ok && env.kind === 'bot.input') {
+        const pv = botsMod.validatePadInput(env.rawPad, limits);
+        if (pv.ok) h = fnvInt(h, pv.value.buttons ^ pv.value.lx);
+      }
+    });
+    const unsubWebErr = webEp.onError((ev) => {
+      h = fnvInt(h, ev ? 7 : 3);
+    });
+
+    // Single-listener bursts with backpressure queueing
+    for (let f = 0; f < iters; f++) {
+      stepTemplate.sourceFrame = f;
+      stepTemplate.targetFrame = f;
+      webEp.postMessage(stepTemplate);
+      if (queue.length >= 16 || f === iters - 1) {
+        for (let q = 0; q < queue.length; q++) {
+          const ev = queue[q];
+          for (const fn of webListeners.message) fn(ev);
+        }
+        queue.length = 0;
+      }
+    }
+
+    // Multi-listener fanout with throwing subscriber + mid-stream subscribe/unsubscribe churn
+    let fanoutCount = 0;
+    const unsubWeb2 = webEp.onMessage((raw) => {
+      fanoutCount++;
+      if ((fanoutCount & 7) === 0) throw new Error('isolated-listener-fault');
+      h = fnvInt(h, raw && typeof raw === 'object' ? 13 : 1);
+    });
+    const unsubWeb3 = webEp.onMessage((raw) => {
+      // Must still run even when listener 2 throws!
+      if (raw && typeof raw === 'object' && 'targetFrame' in raw) {
+        h = fnvInt(h, raw.targetFrame);
+      }
+    });
+    const fanoutIters = Math.round(1500 * scale);
+    for (let f = 0; f < fanoutIters; f++) {
+      let tempUnsub = null;
+      if ((f & 15) === 0) {
+        tempUnsub = webEp.onMessage(() => {
+          h = fnvInt(h, f & 0xff);
+        });
+      }
+      stepTemplate.targetFrame = f;
+      webEp.postMessage(stepTemplate);
+      const ev = queue.pop();
+      for (const fn of webListeners.message) {
+        try {
+          fn(ev);
+        } catch {
+          isolatedErrors++;
+        }
+      }
+      if (tempUnsub) tempUnsub();
+      if ((f & 63) === 0) {
+        const errEv = {
+          preventDefault() {
+            preventedErrors++;
+          },
+        };
+        for (const fn of webListeners.error) fn(errEv);
+      }
+    }
+    unsubWeb1();
+    unsubWeb2();
+    unsubWeb3();
+    unsubWebErr();
+    await webEp.terminate();
+
+    // 3. NodeWorker-like synthetic emitter roundtrip
+    const nodeListeners = { message: new Set(), messageerror: new Set(), error: new Set(), exit: new Set() };
+    const fakeNodeWorker = {
+      threadId: 7,
+      postMessage(msg) {
+        const reply = {
+          version: 1,
+          kind: 'bot.input',
+          seat: msg.seat,
+          generation: msg.generation,
+          targetFrame: msg.targetFrame,
+          pad: { buttons: (msg.targetFrame & 1) + 2, lx: ((msg.targetFrame * 5) % 160) - 80, ly: 0, cx: 0, cy: 0 },
+        };
+        for (const fn of nodeListeners.message) fn(reply);
+      },
+      on(ev, fn) {
+        nodeListeners[ev]?.add(fn);
+      },
+      off(ev, fn) {
+        nodeListeners[ev]?.delete(fn);
+      },
+      async terminate() {
+        this.threadId = -1;
+        return 0;
+      },
+    };
+    const nodeEp = botsMod.createNodeWorkerEndpoint(fakeNodeWorker);
+    const unsubNode = nodeEp.onMessage((raw) => {
+      const env = botsMod.parseBotEnvelope(raw);
+      if (env.ok && env.kind === 'bot.input') {
+        const pv = botsMod.validatePadInput(env.rawPad, limits);
+        if (pv.ok) h = fnvInt(h, pv.value.buttons ^ pv.value.lx);
+      }
+    });
+    for (let f = 0; f < iters; f++) {
+      stepTemplate.targetFrame = f;
+      nodeEp.postMessage(stepTemplate);
+    }
+    unsubNode();
+    await nodeEp.terminate();
+
+    h = fnvInt(h, webDelivered);
+    h = fnvInt(h, isolatedErrors);
+    h = fnvInt(h, preventedErrors);
+    return { hash: h.toString(16), extra: { webDelivered, isolatedErrors, preventedErrors } };
+  },
+
+  // 17. Picture surfaces, cleanPictureAsks, pictureExtent, validPictureSurface & aligned/clamped pixelHash
+  'plugins.pictures.surfacesAndAsks'(scale = 1) {
+    let h = fnvInit();
+    const listed = picturesMod.pictureSurfaces();
+    const lookupPairs = [
+      ['mk64.portraits', 'mk64'],
+      ['dkr.portraits', 'dkr'],
+      ['mk64.results', 'mk64'],
+      ['mk64.signs', 'mk64'],
+      ['mk64.portraits', 'dkr'],
+      ['unknown.surface', 'mk64'],
+    ];
+    const validAskInputs = [
+      [{ surface: 'mk64.results', show: 'video' }],
+      [
+        { surface: 'mk64.portraits', show: 'face', who: 'each' },
+        { surface: 'mk64.signs', show: 'video' },
+      ],
+      [
+        { surface: 'dkr.portraits', show: 'video', who: 'each' },
+        { surface: 'mk64.results', show: 'face' },
+        { surface: 'mk64.signs', show: 'video' },
+        { surface: 'custom.slot-4', show: 'face', who: 'each' },
+      ],
+    ];
+    const invalidAskInputs = [
+      [],
+      [{ surface: 'mk64.results', show: 'video' }, { surface: 'mk64.results', show: 'face' }], // duplicate
+      [{ surface: 'BAD_ID!', show: 'video' }],
+      [{ surface: 'mk64.results', show: 'invalid' }],
+      [{ surface: 'mk64.results', show: 'video', who: 'all' }],
+      [
+        { surface: 'a1', show: 'video' },
+        { surface: 'a2', show: 'video' },
+        { surface: 'a3', show: 'video' },
+        { surface: 'a4', show: 'video' },
+        { surface: 'a5', show: 'video' },
+      ],
+    ];
+    const signLists = Object.values(picturesMod.pictureSurface('mk64.signs', 'mk64').textures);
+    const quadList = [
+      { pixels: '11223344', size: [32, 32], at: [0, 0] },
+      { pixels: '55667788', size: [32, 32], at: [32, 0] },
+      { pixels: '99aabbcc', size: [32, 32], at: [0, 32] },
+      { pixels: 'ddeeff00', size: [32, 32], at: [32, 32] },
+    ];
+    const invalidSurface = {
+      id: 'mk64.bad',
+      game: 'mk64',
+      per: 'leader',
+      paint: [64, 64],
+      keep: 0,
+      textures: {
+        dup: [
+          { pixels: 'aaaaaaaa', size: [32, 32], at: [0, 0] },
+          { pixels: 'aaaaaaaa', size: [32, 32], at: [32, 0] },
+        ],
+      },
+    };
+
+    const metaIters = Math.round(12000 * scale);
+    for (let i = 0; i < metaIters; i++) {
+      const [id, game] = lookupPairs[i % lookupPairs.length];
+      const surf = picturesMod.pictureSurface(id, game);
+      if (surf) h = fnvInt(h, surf.paint[0] + surf.keep);
+
+      const cleaned = picturesMod.cleanPictureAsks(validAskInputs[i % validAskInputs.length]);
+      if (!cleaned) throw new Error('expected valid picture asks to be accepted');
+      for (let k = 0; k < cleaned.length; k++) {
+        const ask = cleaned[k];
+        h = fnvStr(h, ask.surface);
+        h = fnvInt(
+          h,
+          (ask.show === 'face' ? 0x1000 : 0x2000) ^ (ask.who === 'each' ? 0x4000 : 0x8000),
+        );
+      }
+
+      const bad = picturesMod.cleanPictureAsks(invalidAskInputs[i % invalidAskInputs.length]);
+      if (bad !== null) throw new Error('expected invalid picture asks to be rejected');
+
+      const ext = picturesMod.pictureExtent(i % 5 === 0 ? quadList : signLists[i % signLists.length]);
+      h = fnvInt(h, (ext[0] << 8) | ext[1]);
+
+      if ((i & 3) === 0) {
+        // Use period 20 (coprime to listed.length=4 after >>2) so every listed surface including mk64.signs AND invalidSurface is validated.
+        const targetSurf = i % 20 === 16 ? invalidSurface : listed[(i >> 2) % listed.length];
+        h = fnvInt(h, picturesMod.validPictureSurface(targetSurf) ? 1 : 0);
+      }
+    }
+
+    // Aligned Uint8Array & Uint8ClampedArray RGBA8 textures + unaligned subarray + odd tail
+    const alignedU8 = new Uint8Array(64 * 64 * 4);
+    const alignedClamped = new Uint8ClampedArray(64 * 64 * 4);
+    for (let i = 0; i < alignedU8.length; i++) {
+      alignedU8[i] = (i * 29 + 7) & 0xff;
+      alignedClamped[i] = (i * 41 + 19) & 0xff;
+    }
+    const unalignedView = alignedU8.subarray(1, alignedU8.length - 2);
+    const hashIters = Math.round(800 * scale);
+    for (let i = 0; i < hashIters; i++) {
+      alignedU8[i & 16383] = i & 0xff;
+      alignedClamped[(i * 7) & 16383] = (i * 3) & 0xff;
+      h = fnvStr(h, picturesMod.pixelHash(alignedU8));
+      h = fnvStr(h, picturesMod.pixelHash(alignedClamped));
+      if ((i & 15) === 0) h = fnvStr(h, picturesMod.pixelHash(unalignedView));
+    }
+    return { hash: h.toString(16) };
+  },
+
+  // 18. Call lifecycle & ICE/route churn + guest-clock wake/schedule + lobby pacing/state transitions
+  async 'calls.lifecycle.churn'(scale = 1) {
+    let h = fnvInit();
+    const sdp = 'v=0\r\nm=audio 9 UDP/TLS/RTP/SAVPF 97\r\nm=video 9 UDP/TLS/RTP/SAVPF 96\r\n';
+    class FakeStream {
+      constructor(tracks = []) {
+        this.tracks = tracks;
+      }
+      addTrack(t) {
+        this.tracks.push(t);
+      }
+      getTracks() {
+        return this.tracks;
+      }
+      getAudioTracks() {
+        return this.tracks.filter((t) => t.kind === 'audio');
+      }
+      getVideoTracks() {
+        return this.tracks.filter((t) => t.kind === 'video');
+      }
+    }
+    const freshStream = () =>
+      new FakeStream([
+        { kind: 'audio', enabled: true, readyState: 'live', stop() { this.readyState = 'ended'; } },
+        {
+          kind: 'video',
+          enabled: true,
+          readyState: 'live',
+          getSettings: () => ({ height: 180 }),
+          getConstraints: () => ({}),
+          async applyConstraints() {},
+          stop() { this.readyState = 'ended'; },
+        },
+      ]);
+    const fakeVideo = () => ({ srcObject: null, paused: false, async play() {} });
+
+    const origSetInterval = globalThis.setInterval;
+    const origClearInterval = globalThis.clearInterval;
+    const origSetTimeout = globalThis.setTimeout;
+    const origClearTimeout = globalThis.clearTimeout;
+    const intervals = new Map();
+    let nextTimerId = 1;
+    globalThis.setInterval = (fn) => {
+      const id = nextTimerId++;
+      intervals.set(id, fn);
+      return id;
+    };
+    globalThis.clearInterval = (id) => {
+      intervals.delete(id);
+    };
+    globalThis.setTimeout = () => nextTimerId++;
+    globalThis.clearTimeout = () => {};
+
+    // Prebuilt route report templates for ICE candidate churn (direct, relay, multi-transport, nominated, unknown)
+    const reportTemplates = [
+      makeFakeStatsReport(1, 0.022, false, 10, 12000, 10, 0, 48),
+      (() => {
+        const m = makeFakeStatsReport(1, 0.095, false, 10, 12000, 10, 0, 48);
+        m.get('remote-0').candidateType = 'relay';
+        return m;
+      })(),
+      (() => {
+        const m = makeFakeStatsReport(1, 0.045, false, 10, 12000, 10, 0, 48);
+        m.delete('transport-0');
+        return m;
+      })(),
+      (() => {
+        const m = makeFakeStatsReport(1, 0.035, false, 10, 12000, 10, 0, 48);
+        m.delete('transport-0');
+        m.get('pair-active').selected = false;
+        return m;
+      })(),
+      (() => {
+        const m = makeFakeStatsReport(1, 0.14, true, 10, 12000, 10, 2, 48);
+        m.delete('remote-0');
+        return m;
+      })(),
+    ];
+    let activeReportIdx = 0;
+
+    class FakePeer {
+      iceGatheringState = 'complete';
+      addTrack() {
+        return { getParameters: () => ({ encodings: [{}] }), async setParameters() {} };
+      }
+      async setLocalDescription() {
+        this.localDescription = { sdp };
+        if (this.remote) this.state('connected');
+      }
+      async setRemoteDescription(desc) {
+        this.remote = desc;
+        for (const t of freshStream().getTracks()) this.ontrack({ track: t });
+        if (desc.type === 'answer') this.state('connected');
+      }
+      async getStats() {
+        return reportTemplates[activeReportIdx];
+      }
+      state(name) {
+        this.connectionState = name;
+        this.onconnectionstatechange?.();
+      }
+      close() {
+        this.state('closed');
+      }
+    }
+
+    const prevRTC = globalThis.RTCPeerConnection;
+    const prevMS = globalThis.MediaStream;
+    const prevMD = navigator.mediaDevices;
+    globalThis.RTCPeerConnection = FakePeer;
+    globalThis.MediaStream = FakeStream;
+    Object.defineProperty(navigator, 'mediaDevices', {
+      configurable: true,
+      writable: true,
+      value: { async getUserMedia() { return freshStream(); } },
+    });
+
+    let hostCall = null;
+    let guestCall = null;
+    try {
+      const hostSide = { local: fakeVideo(), remote: fakeVideo() };
+      const guestSide = { local: fakeVideo(), remote: fakeVideo() };
+      hostCall = callsMod.createCall({
+        guest: false,
+        localVideo: hostSide.local,
+        remoteVideo: hostSide.remote,
+        onState(st) {
+          h = fnvStr(h, st.phase);
+        },
+        send(payload) {
+          queueMicrotask(() => guestCall.receive(payload));
+          return true;
+        },
+      });
+      guestCall = callsMod.createCall({
+        guest: true,
+        localVideo: guestSide.local,
+        remoteVideo: guestSide.remote,
+        onState(st) {
+          h = fnvStr(h, st.phase);
+        },
+        send(payload) {
+          queueMicrotask(() => hostCall.receive(payload));
+          return true;
+        },
+      });
+
+      const drainMicrotasks = async () => {
+        for (let k = 0; k < 6; k++) await Promise.resolve();
+      };
+
+      // Part A: Call reconnect & ICE/route churn
+      const sessions = Math.max(2, Math.round(40 * scale));
+      for (let s = 0; s < sessions; s++) {
+        await Promise.all([hostCall.join(), guestCall.join()]);
+        await drainMicrotasks();
+        for (let t = 0; t < 15; t++) {
+          activeReportIdx = (s + t) % reportTemplates.length;
+          const rep = reportTemplates[activeReportIdx];
+          const outV = rep.get('out-video');
+          outV.timestamp = (s * 20 + t + 1) * 1000;
+          outV.framesEncoded = (s * 20 + t + 1) * 8;
+          outV.bytesSent = (s * 20 + t + 1) * 10000;
+          const inV = rep.get('in-video');
+          inV.framesDecoded = (s * 20 + t + 1) * 8;
+          const inA = rep.get('in-audio');
+          inA.totalSamplesReceived = (s * 20 + t + 1) * 48000;
+          inA.concealedSamples = (s * 20 + t + 1) * 12;
+          for (const fn of intervals.values()) fn();
+          await drainMicrotasks();
+          hostCall.observe({ phase: 'play', steps: 60, p95: t > 8 ? 16.5 : 7.0, overBudget: t > 8 ? 3 : 0, gap: 18 }, 1000);
+          if ((t & 3) === 0) {
+            hostCall.mute((t & 4) !== 0);
+            const media = hostCall.media();
+            h = fnvInt(h, media.participants.length);
+          }
+          const st = hostCall.stats();
+          h = fnvInt(
+            h,
+            (st.callVideoFrames || 0) +
+              (st.callAudioSamples || 0) +
+              (st.callAudioConcealed || 0) * 5 +
+              (st.callDirect || 0) * 3 +
+              (st.callRelay || 0) * 7 +
+              (st.callTier || 0),
+          );
+        }
+        if ((s & 1) === 0) hostCall.leave();
+        else guestCall.leave();
+        await drainMicrotasks();
+      }
+      hostCall.close();
+      guestCall.close();
+
+      // Heavy route classification + routeCounts + routeLabel churn
+      const routeIters = Math.round(6000 * scale);
+      const pathScratch = ['direct', 'relay', 'unknown'];
+      for (let i = 0; i < routeIters; i++) {
+        const r = routesMod.selectedRoute(reportTemplates[i % reportTemplates.length]);
+        pathScratch[i % 3] = r;
+        const counts = routesMod.routeCounts('call', pathScratch);
+        const lbl = routesMod.routeLabel(counts, 'call');
+        h = fnvStr(h, lbl);
+      }
+
+      // Part B: guest-clock wake / schedule / coalesce churn (MessageChannel + fallback modes)
+      const clockIters = Math.round(15000 * scale);
+      for (const useChannel of [true, false]) {
+        const timers = new Map();
+        const jobs = [];
+        let tid = 0;
+        let ticks = 0;
+        class FakeChan {
+          port1 = { close() {} };
+          port2 = {
+            postMessage: () => jobs.push(this.port1.onmessage),
+            close() {},
+          };
+        }
+        const clk = guestClockMod.guestClock(
+          () => {
+            ticks++;
+          },
+          {
+            MessageChannel: useChannel ? FakeChan : null,
+            setTimeout(fn, ms) {
+              timers.set(++tid, { fn, ms });
+              return tid;
+            },
+            clearTimeout(id) {
+              timers.delete(id);
+            },
+          },
+        );
+        for (let i = 0; i < clockIters; i++) {
+          clk.schedule(false, (i & 7) === 0);
+          clk.wake();
+          clk.wake(); // coalesced
+          clk.schedule(true, false);
+          if (useChannel) {
+            while (jobs.length) jobs.pop()();
+          } else {
+            for (const [k, entry] of timers) {
+              timers.delete(k);
+              entry.fn();
+            }
+          }
+        }
+        clk.close();
+        h = fnvInt(h, ticks);
+      }
+
+      // Part C: lobby seat state transitions & adaptive pacing / drift estimation
+      const digestA = 'a'.repeat(64);
+      const digestB = 'b'.repeat(64);
+      const lobbyCycles = Math.round(1500 * scale);
+      for (let i = 0; i < lobbyCycles; i++) {
+        const room = lobbyMod.raceLobby(4);
+        for (let s = 1; s <= 4; s++) room.check(s, true);
+        room.check(2, false);
+        room.check(2, true);
+        const partial = (i & 3) === 0;
+        room.lock(partial ? [1, 2, 3] : undefined);
+        const seatsToLoad = partial ? [1, 2, 3] : [1, 2, 3, 4];
+        for (let j = 0; j < seatsToLoad.length; j++) {
+          const seat = seatsToLoad[j];
+          if (j === 1 && (i & 7) === 0) {
+            const drift = room.loaded(seat, digestB);
+            h = fnvStr(h, drift ?? '');
+          }
+          const res = room.loaded(seat, digestA);
+          h = fnvStr(h, res ?? '');
+        }
+        h = fnvInt(h, room.expected().length ^ (room.phase === 'racing' ? 1 : 0));
+      }
+
+      const pacePeers = [2, 3, 4].map((n) => ({ ...seatsMod.seatState(n), connected: true, ackFrame: 0, rttMs: 20 }));
+      const paceIters = Math.round(20000 * scale);
+      for (let f = 1; f <= paceIters; f++) {
+        const now = f * 16.6667;
+        for (let i = 0; i < pacePeers.length; i++) {
+          const p = pacePeers[i];
+          p.ackFrame = f - ((f + i * 3) % 14);
+          if ((f & 15) === 0) lobbyMod.observePeerRtt(p, 18 + ((f + i * 29) % 140));
+          if ((f & 31) === 0) lobbyMod.observePeerWait(p, i === 0 ? 45 : 250, now);
+          if ((f & 7) === 0) lobbyMod.relaxPeerPace(p, f, now, true);
+        }
+        const blk = lobbyMod.blockingSeat(pacePeers, f, true);
+        if (blk !== undefined) h = fnvInt(h, blk);
+      }
+      const d0 = await lobbyMod.startingDigest(digestA, 0, ['cheat-b', 'cheat-a', 'cheat-a']);
+      const d2 = await lobbyMod.startingDigest(digestA, 2, null);
+      h = fnvStr(h, d0);
+      h = fnvStr(h, d2);
+
+      return { hash: h.toString(16) };
+    } finally {
+      hostCall?.close();
+      guestCall?.close();
+      globalThis.setInterval = origSetInterval;
+      globalThis.clearInterval = origClearInterval;
+      globalThis.setTimeout = origSetTimeout;
+      globalThis.clearTimeout = origClearTimeout;
+      globalThis.RTCPeerConnection = prevRTC;
+      globalThis.MediaStream = prevMS;
+      Object.defineProperty(navigator, 'mediaDevices', { configurable: true, writable: true, value: prevMD });
+    }
+  },
 };
 
   const results = {};
@@ -1467,10 +2285,13 @@ const scenarios = {
     await flushGc();
     gcEntries.length = 0;
     const heapBefore = v8.getHeapStatistics().used_heap_size;
+    const cpu0 = process.cpuUsage();
     const t0 = performance.now();
     const out = await scenarios[name](1);
     const t1 = performance.now();
+    const cpuDelta = process.cpuUsage(cpu0);
     const ms = t1 - t0;
+    const cpuMs = (cpuDelta.user + cpuDelta.system) / 1000;
     const heapAfterBeforeGc = v8.getHeapStatistics().used_heap_size;
     await flushGc();
     const { gcCount: runGcCount, gcMs: runGcMs } = sumGcInWindow(gcEntries, t0, t1);
@@ -1479,6 +2300,7 @@ const scenarios = {
     const heapAfterGc = v8.getHeapStatistics().used_heap_size;
     results[name] = {
       ms: +ms.toFixed(3),
+      cpuMs: +cpuMs.toFixed(3),
       gcCount: runGcCount,
       gcMs: runGcMs,
       // End-of-run pre-GC heap delta (NOT true in-run peak if minor/major GCs ran during the scenario).
@@ -1504,7 +2326,7 @@ const scenarios = {
       if (r.msgUs) extras.push(`msg p95=${r.msgUs.p95}µs`);
       if (r.sampleUs) extras.push(`sample p95=${r.sampleUs.p95}µs`);
       console.log(
-        `  ${name.padEnd(34)} ${String(r.ms).padStart(8)} ms | GC ${String(r.gcCount).padStart(2)} (${String(r.gcMs).padStart(5)}ms) | hash=${r.hash} ${extras.join(' | ')}`,
+        `  ${name.padEnd(34)} ${String(r.ms).padStart(8)} ms | cpu ${String(r.cpuMs).padStart(7)} ms | GC ${String(r.gcCount).padStart(2)} (${String(r.gcMs).padStart(5)}ms) | hash=${r.hash} ${extras.join(' | ')}`,
       );
     }
   }

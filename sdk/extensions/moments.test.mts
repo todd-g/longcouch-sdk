@@ -220,3 +220,34 @@ test('history plugins can wrap context methods without leaking them to other del
   assert.deepEqual(retired, []);
   assert.deepEqual(results, [false, false, false, false]);
 });
+
+test('cleanText ASCII whitespace fold and frozenCopyEvent match regex/deep-copy semantics on edge cases', () => {
+  const banners: string[] = [];
+  const bus = createMomentPlugins({
+    matchId: 'm-clean',
+    game: 'arena',
+    onBanner: (r) => banners.push(r.text),
+  });
+  bus.register({
+    id: 'p1',
+    onMoment(m, ctx) {
+      if (m.seq === 1) ctx.banner('  Jo   tagged\t\r\nSam!  ');
+      else if (m.seq === 2) ctx.banner('\u00a0nbsp\u00a0\u00a0fold\u00a0');
+      else if (m.seq === 3) ctx.banner('   \t\v\f\r\n  ');
+    },
+  });
+
+  const e1 = bus.receive({ seq: 1, frame: 1, roundStart: 0, event: { kind: 'kill', by: 0, on: 1, n: 5 } });
+  assert.ok(e1);
+  assert.equal(Object.isFrozen(e1.event), true);
+  assert.deepEqual(e1.event, { kind: 'kill', by: 0, on: 1, n: 5 });
+
+  // Non-finite number in 4-key event still normalizes to null via deep frozenCopy fallback.
+  const e2 = bus.receive({ seq: 2, frame: 2, roundStart: 0, event: { kind: 'kill', by: 0, on: 1, n: Number.NaN } });
+  assert.ok(e2);
+  assert.equal(e2.event.n, null);
+
+  bus.receive({ seq: 3, frame: 3, roundStart: 0, event: { kind: 'kill', by: 0, on: 1, n: null } });
+  assert.deepEqual(banners, ['Jo tagged Sam!', 'nbsp fold']);
+  bus.close();
+});

@@ -9,7 +9,8 @@ import {
   type PadInput,
   type Slot,
 } from './protocol.mts';
-import type { BotInputRecorder, BotInputTape, InputSource, RecordedInput } from './replay.mts';
+import type { BotInputRecorder, BotInputTape, InputSource, RecordedInput, SeatInputTrack } from './replay.mts';
+import { freezePadValues } from './inspect-internal.mts';
 
 export const VALID_SOURCES: ReadonlySet<string> = new Set<InputSource>([
   'bot',
@@ -52,6 +53,9 @@ export function lookupChange(track: IndexedTrack, frame: number): RecordedInput 
       track.hint = idx + 1;
       return changes[idx + 1]!;
     }
+  } else if (idx > 0 && changes[idx - 1]!.frame <= frame) {
+    track.hint = idx - 1;
+    return changes[idx - 1]!;
   }
   let lo = 0;
   let hi = len - 1;
@@ -85,13 +89,7 @@ export function lookupTrack(track: IndexedTrack, frame: number): RecordedInput |
 
 function freezePad(pad: Readonly<PadInput>): Readonly<PadInput> {
   if (pad === NEUTRAL_PAD) return NEUTRAL_PAD;
-  return Object.freeze({
-    buttons: pad.buttons,
-    lx: pad.lx,
-    ly: pad.ly,
-    cx: pad.cx,
-    cy: pad.cy,
-  });
+  return freezePadValues(pad.buttons, pad.lx, pad.ly, pad.cx, pad.cy);
 }
 
 function freezeEntry(entry: RecordedInput, reusedPad?: Readonly<PadInput>): RecordedInput {
@@ -206,9 +204,10 @@ export function createInternalInputRecorder(): InternalBotInputRecorder {
         throw new RangeError(`Invalid generation: ${String(generation)}`);
       }
       const source = entry.source;
+      const pad = entry.pad;
       if (source !== 'bot') {
         if (!VALID_SOURCES.has(source)) throw new RangeError(`Invalid input source: ${String(source)}`);
-        if (!padEquals(entry.pad, NEUTRAL_PAD)) {
+        if (!padEquals(pad, NEUTRAL_PAD)) {
           throw new RangeError('Fallback input must be neutral');
         }
       }
@@ -226,37 +225,42 @@ export function createInternalInputRecorder(): InternalBotInputRecorder {
       }
 
       if (frame <= existingTrack.lastFrame) {
-        const committed = lookupTrack(existingTrack, frame);
+        const committed = lookupChange(existingTrack, frame);
         if (!committed) {
           throw new RangeError(`Cannot record frame ${frame} before track start ${existingTrack.firstFrame}`);
         }
-        if (!padEquals(committed.pad, entry.pad) || committed.source !== source || committed.generation !== generation) {
+        if (!padEquals(committed.pad, pad) || committed.source !== source || committed.generation !== generation) {
           throw new Error(`Committed input mismatch at seat ${seat} frame ${frame}`);
         }
-        return committed;
+        return committed.frame === frame
+          ? committed
+          : Object.freeze({
+              seat: committed.seat,
+              frame,
+              generation: committed.generation,
+              pad: committed.pad,
+              source: committed.source,
+            });
       }
 
       if (frame > existingTrack.lastFrame + 1) {
         const prior = existingTrack.changes[existingTrack.changes.length - 1]!;
         if (prior.source !== 'neutral-missing') {
           existingTrack.changes.push(
-            freezeEntry(
-              {
-                seat,
-                frame: existingTrack.lastFrame + 1,
-                generation: prior.generation,
-                pad: NEUTRAL_PAD,
-                source: 'neutral-missing',
-              },
-              NEUTRAL_PAD,
-            ),
+            Object.freeze({
+              seat,
+              frame: existingTrack.lastFrame + 1,
+              generation: prior.generation,
+              pad: NEUTRAL_PAD,
+              source: 'neutral-missing',
+            }),
           );
         }
       }
       const lastChange = existingTrack.changes[existingTrack.changes.length - 1]!;
       existingTrack.lastFrame = frame;
       if (
-        !padEquals(lastChange.pad, entry.pad) ||
+        !padEquals(lastChange.pad, pad) ||
         lastChange.source !== source ||
         lastChange.generation !== generation
       ) {
@@ -279,7 +283,7 @@ export function createInternalInputRecorder(): InternalBotInputRecorder {
     },
 
     exportTape(): BotInputTape {
-      const sorted = [];
+      const sorted: SeatInputTrack[] = [];
       for (let s = 0; s < 4; s++) {
         const track = tracks[s]!;
         if (track !== null) {

@@ -16,7 +16,7 @@ import type { NoteState } from './note.ts';
 import { forgetNow } from './kept.ts';
 import { createMem, Unreadable, type Mem, type Read32 } from './memory.ts';
 import { TIMELINE_MAX } from './reading.ts';
-import type { GameReader, Moment, Observation, ResultEvent } from './types.ts';
+import type { GameReader, Moment, MomentDraft, Observation, ResultEvent } from './types.ts';
 
 /** About 1.5 s. Every results screen we checked holds for far longer. */
 export const SETTLE_FRAMES = 90;
@@ -68,8 +68,10 @@ export interface LightObserverSnapshot {
   readonly pendingKey: string | null;
   readonly pendingFrame: number;
   readonly memo: ReadonlyMap<string, number> | null;
+  readonly memoVersion: number;
   readonly startFrame: number;
   readonly seen: ReadonlyMap<string, number>;
+  readonly seenVersion: number;
   readonly timelineEpoch: number;
   readonly timelineRef: readonly Moment[];
   readonly timelineLen: number;
@@ -95,6 +97,70 @@ function mapsEqual(a: Map<string, number>, b: ReadonlyMap<string, number>): bool
   return true;
 }
 
+let nextMapVersion = 1;
+
+/**
+ * Map subclass that assigns a globally unique monotonic version only when entries
+ * or insertion order actually change. Allows O(1) zero-allocation snapshot/restore
+ * equality checks while preserving exact Map insertion-order semantics (LLP 0001 D1).
+ */
+class TrackedMap extends Map<string, number> {
+  version = 0;
+
+  override set(key: string, value: number): this {
+    const prev = super.get(key);
+    if ((prev !== undefined || super.has(key)) && Object.is(prev, value)) {
+      return this;
+    }
+    this.version = nextMapVersion++;
+    return super.set(key, value);
+  }
+
+  getOrInsert(key: string, defaultValue: number): number {
+    if (super.has(key)) return super.get(key)!;
+    this.set(key, defaultValue);
+    return defaultValue;
+  }
+
+  getOrInsertComputed(key: string, callback: (key: string) => number): number {
+    if (super.has(key)) return super.get(key)!;
+    const value = callback(key);
+    this.set(key, value);
+    return value;
+  }
+
+  override delete(key: string): boolean {
+    if (super.delete(key)) {
+      this.version = this.size === 0 ? 0 : nextMapVersion++;
+      return true;
+    }
+    return false;
+  }
+
+  override clear(): void {
+    if (this.size > 0) {
+      super.clear();
+      this.version = 0;
+    }
+  }
+
+  restoreFrom(source: ReadonlyMap<string, number>, version: number): void {
+    if (this.version === version) return;
+    super.clear();
+    for (const [k, v] of source) super.set(k, v);
+    this.version = version;
+  }
+
+  restoreEntries(entries: readonly [string, number][]): void {
+    super.clear();
+    for (let i = 0; i < entries.length; i++) {
+      const e = entries[i]!;
+      super.set(e[0], e[1]);
+    }
+    this.version = this.size === 0 ? 0 : nextMapVersion++;
+  }
+}
+
 export const createInternalResultsObserver = (
   reader: GameReader,
   emit: (event: ResultEvent) => void,
@@ -103,10 +169,10 @@ export const createInternalResultsObserver = (
   let armed = false;
   let pendingKey: string | null = null;
   let pendingFrame = 0;
-  const memo = new Map<string, number>();
+  const memo = new TrackedMap();
   // The match being watched: when it started, what the reader saw last, and what happened.
   let startFrame = 0;
-  const seen = new Map<string, number>();
+  const seen = new TrackedMap();
   let timeline: Moment[] = [];
   let timelineEpoch = 0;
   let nextTimelineEpoch = 1;
@@ -130,18 +196,20 @@ export const createInternalResultsObserver = (
     kept = 0;
     cut = false;
   };
+  let currentOffset = 0;
+  const emitMoment = (m: MomentDraft): void => {
+    if (isPassing(m.kind)) {
+      if (timeline.length < 2 * TIMELINE_MAX) timeline.push({ f: currentOffset, ...m });
+    } else if (kept < TIMELINE_MAX) {
+      timeline.push({ f: currentOffset, ...m });
+      kept++;
+    } else cut = true;
+  };
   const watch = (mem: Mem, frame: number, again = true): void => {
     if (!reader.watch) return;
-    const f = frame - startFrame;
+    currentOffset = frame - startFrame;
     try {
-      const said = reader.watch(mem, seen, (m) => {
-        if (isPassing(m.kind)) {
-          if (timeline.length < 2 * TIMELINE_MAX) timeline.push({ f, ...m });
-        } else if (kept < TIMELINE_MAX) {
-          timeline.push({ f, ...m });
-          kept++;
-        } else cut = true;
-      });
+      const said = reader.watch(mem, seen, emitMoment);
       if (said === 'restart' && again) {
         // A new match began before the last one finished: start its timeline over.
         start(frame);
@@ -215,11 +283,9 @@ export const createInternalResultsObserver = (
       armed = state.armed;
       pendingKey = state.pendingKey;
       pendingFrame = state.pendingFrame;
-      memo.clear();
-      for (const [k, v] of state.memo) memo.set(k, v);
+      memo.restoreEntries(state.memo);
       startFrame = state.startFrame;
-      seen.clear();
-      for (const [k, v] of state.seen) seen.set(k, v);
+      seen.restoreEntries(state.seen);
       timeline = state.timeline.map((m) => ({ ...m }));
       timelineEpoch = nextTimelineEpoch++;
       kept = countKept(timeline);
@@ -227,17 +293,59 @@ export const createInternalResultsObserver = (
       lastPlay = Number.NEGATIVE_INFINITY;
     },
     snapshotLight: (prev?: LightObserverSnapshot): LightObserverSnapshot => {
-      const seenSnap =
-        seen.size === 0 ? EMPTY_SEEN : prev && mapsEqual(seen, prev.seen) ? prev.seen : new Map(seen);
-      const memoSnap =
-        memo.size === 0 ? null : prev?.memo && mapsEqual(memo, prev.memo) ? prev.memo : new Map(memo);
+      let seenVersion = seen.version;
+      let seenSnap: ReadonlyMap<string, number>;
+      if (seenVersion === 0) {
+        seenSnap = EMPTY_SEEN;
+      } else if (prev !== undefined && prev.seenVersion === seenVersion) {
+        seenSnap = prev.seen;
+      } else if (prev !== undefined && mapsEqual(seen, prev.seen)) {
+        // Re-sync version when a reader (e.g., keepRace) deletes and re-inserts identical entries in order.
+        seenSnap = prev.seen;
+        seenVersion = prev.seenVersion;
+        seen.version = seenVersion;
+      } else {
+        seenSnap = new Map(seen);
+      }
+
+      let memoVersion = memo.version;
+      let memoSnap: ReadonlyMap<string, number> | null;
+      if (memoVersion === 0) {
+        memoSnap = null;
+      } else if (prev !== undefined && prev.memoVersion === memoVersion) {
+        memoSnap = prev.memo;
+      } else if (prev !== undefined && prev.memo !== null && mapsEqual(memo, prev.memo)) {
+        memoSnap = prev.memo;
+        memoVersion = prev.memoVersion;
+        memo.version = memoVersion;
+      } else {
+        memoSnap = new Map(memo);
+      }
+
+      if (
+        prev !== undefined &&
+        prev.armed === armed &&
+        prev.pendingKey === pendingKey &&
+        prev.pendingFrame === pendingFrame &&
+        prev.memoVersion === memoVersion &&
+        prev.startFrame === startFrame &&
+        prev.seenVersion === seenVersion &&
+        prev.timelineEpoch === timelineEpoch &&
+        prev.timelineLen === timeline.length &&
+        prev.kept === kept &&
+        prev.cut === cut
+      ) {
+        return prev;
+      }
       return {
         armed,
         pendingKey,
         pendingFrame,
         memo: memoSnap,
+        memoVersion,
         startFrame,
         seen: seenSnap,
+        seenVersion,
         timelineEpoch,
         timelineRef: timeline,
         timelineLen: timeline.length,
@@ -250,16 +358,12 @@ export const createInternalResultsObserver = (
       pendingKey = state.pendingKey;
       pendingFrame = state.pendingFrame;
       if (state.memo === null) {
-        if (memo.size > 0) memo.clear();
-      } else if (!mapsEqual(memo, state.memo)) {
         memo.clear();
-        for (const [k, v] of state.memo) memo.set(k, v);
+      } else {
+        memo.restoreFrom(state.memo, state.memoVersion);
       }
       startFrame = state.startFrame;
-      if (!mapsEqual(seen, state.seen)) {
-        seen.clear();
-        for (const [k, v] of state.seen) seen.set(k, v);
-      }
+      seen.restoreFrom(state.seen, state.seenVersion);
       if (timelineEpoch === state.timelineEpoch) {
         timeline.length = state.timelineLen;
       } else {

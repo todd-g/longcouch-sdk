@@ -144,3 +144,27 @@ test('seeded differential oracle: selectedRoute and sampleCallReport match multi
     assert.equal(sampleCallReport(rep, null, () => {}, () => {}), expected, `sampleCallReport trial=${trial}`);
   }
 });
+
+test('routeCounts and routeLabel handle call, game, custom keys, non-array iterables, and all mixed combinations', () => {
+  assert.deepEqual(routeCounts('call', ['direct', 'relay', 'unknown', 'direct']), {
+    callDirect: 2,
+    callRelay: 1,
+    callUnknown: 1,
+  });
+  assert.deepEqual(routeCounts('custom', new Set(['relay', 'direct'])), {
+    customDirect: 1,
+    customRelay: 1,
+    customUnknown: 0,
+  });
+  for (const key of ['call', 'game', 'custom']) {
+    assert.equal(routeLabel({}, key), '—');
+    assert.equal(routeLabel({ [key + 'Direct']: 2 }, key), 'Direct');
+    assert.equal(routeLabel({ [key + 'Relay']: 3 }, key), 'TURN');
+    assert.equal(routeLabel({ [key + 'Unknown']: 1 }, key), '1 unknown');
+    assert.equal(routeLabel({ [key + 'Direct']: 1, [key + 'Relay']: 2 }, key), '1 direct · 2 TURN');
+    assert.equal(
+      routeLabel({ [key + 'Direct']: 1, [key + 'Relay']: 2, [key + 'Unknown']: 3 }, key),
+      '1 direct · 2 TURN · 3 unknown',
+    );
+  }
+});

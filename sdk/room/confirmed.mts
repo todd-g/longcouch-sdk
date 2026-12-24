@@ -58,48 +58,61 @@ export function confirmedReader(
     let seq = resume?.seq ?? 0;
     let head = through;
     let correctedPolls = 0;
-    const pending = new Map<number, { state: LightObserverSnapshot; results: readonly ResultEvent[] }>();
+    // Bounded 4-slot ring queue (max 4 speculative polls) — zero Map/iterator/entry allocations.
+    const pFrames = [0, 0, 0, 0];
+    const pStates: (LightObserverSnapshot | undefined)[] = [undefined, undefined, undefined, undefined];
+    const pResults: (readonly ResultEvent[] | undefined)[] = [undefined, undefined, undefined, undefined];
+    let pHead = 0;
+    let pLen = 0;
     return {
       step(frame: number, read: Read32) {
         if (!Number.isSafeInteger(frame) || frame > head + 1 || frame <= through)
           throw Error('Discontinuous reader step ' + frame);
-        if (frame <= head && pending.size > 0) {
+        if (frame <= head && pLen > 0) {
           // Between two polls the observer has no new state to undo.
-          let lastState = committed;
           let removed = false;
-          for (const [f, entry] of pending) {
-            if (f >= frame) {
-              pending.delete(f);
-              correctedPolls++;
-              removed = true;
-            } else {
-              lastState = entry.state;
-            }
+          while (pLen > 0) {
+            const idx = (pHead + pLen - 1) & 3;
+            if (pFrames[idx]! < frame) break;
+            pLen--;
+            pStates[idx] = undefined;
+            pResults[idx] = undefined;
+            correctedPolls++;
+            removed = true;
           }
           if (removed) {
+            const lastState = pLen > 0 ? pStates[(pHead + pLen - 1) & 3]! : committed;
             observer.restoreLight(lastState);
             lastSnap = lastState;
           }
         }
         head = frame;
         if (frame % RESULTS_EVERY_FRAMES !== 0) return;
-        if (pending.size >= 4) throw Error('Observation history exhausted');
+        if (pLen >= 4) throw Error('Observation history exhausted');
         results = EMPTY_RESULTS;
         observer.observe(frame, read);
         const state = observer.snapshotLight(lastSnap);
         lastSnap = state;
-        pending.set(frame, { state, results });
+        const idx = (pHead + pLen) & 3;
+        pFrames[idx] = frame;
+        pStates[idx] = state;
+        pResults[idx] = results;
+        pLen++;
       },
       confirm(frame: number) {
         if (!Number.isSafeInteger(frame) || frame < through || frame > head)
           throw Error('Invalid confirmation ' + frame);
         through = frame;
-        if (pending.size === 0) return;
-        for (const [f, { state, results: pollResults }] of pending) {
-          if (f > through) break;
+        while (pLen > 0 && pFrames[pHead]! <= through) {
+          const idx = pHead;
+          pHead = (pHead + 1) & 3;
+          pLen--;
+          const state = pStates[idx]!;
+          const pollResults = pResults[idx]!;
+          pStates[idx] = undefined;
+          pResults[idx] = undefined;
           const first = state.startFrame === committed.startFrame ? committed.timelineLen : 0;
           committed = state;
-          pending.delete(f);
           const hasMoments = first < state.timelineLen;
           const hasResults = pollResults.length > 0;
           if (!hasMoments && !hasResults) continue;
@@ -148,7 +161,7 @@ export function confirmedReader(
         }
       },
       checkpoint(): ReaderCheckpoint {
-        if (head !== through || pending.size) throw Error('Cannot transfer speculative observations');
+        if (head !== through || pLen > 0) throw Error('Cannot transfer speculative observations');
         return { game: reader.game, through, seq, state: observer.snapshot() };
       },
       /**
@@ -165,7 +178,7 @@ export function confirmedReader(
           return null;
         }
       },
-      status: () => ({ through, correctedPolls, armed: committed.armed, pending: pending.size }),
+      status: () => ({ through, correctedPolls, armed: committed.armed, pending: pLen }),
     };
   }
 

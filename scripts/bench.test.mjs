@@ -79,6 +79,30 @@ test('compareRunBatches fails closed on missing/extra scenarios, missing hashes,
   // Intra-baseline non-determinism also returns ok: false
   const flaky = compareRunBatches([mk({ hash: '11111111' }), mk({ hash: '33333333' })], [mk({ hash: '11111111' }), mk({ hash: '11111111' })], ['a']);
   assert.equal(flaky.ok, false);
+
+  // Legacy batches without cpuMs stay accepted with null CPU fields
+  assert.equal(good.rows[0].bCpu, null);
+  assert.equal(good.rows[0].cCpu, null);
+  assert.equal(good.rows[0].cpuPct, null);
+
+  // Valid cpuMs across all runs is aggregated
+  const withCpu = compareRunBatches([mk({ cpuMs: 20 })], [mk({ cpuMs: 15 })], ['a']);
+  assert.equal(withCpu.rows[0].bCpu, 20);
+  assert.equal(withCpu.rows[0].cCpu, 15);
+  assert.equal(withCpu.rows[0].cpuPct, -25);
+
+  // Negative, non-finite, or non-numeric cpuMs fails closed
+  for (const badCpu of [-0.1, -5, Number.NaN, Number.POSITIVE_INFINITY, '12', null]) {
+    assert.throws(() => compareRunBatches([mk({ cpuMs: badCpu })], [mk({ cpuMs: 10 })], ['a']), /invalid cpuMs/);
+    assert.throws(() => compareRunBatches([mk({ cpuMs: 10 })], [mk({ cpuMs: badCpu })], ['a']), /invalid cpuMs/);
+  }
+  // Inconsistently populated cpuMs across baseline/candidate or runs fails closed
+  assert.throws(() => compareRunBatches([mk({ cpuMs: 10 })], [mk()], ['a']), /inconsistently populated cpuMs/);
+  assert.throws(() => compareRunBatches([mk()], [mk({ cpuMs: 10 })], ['a']), /inconsistently populated cpuMs/);
+  assert.throws(
+    () => compareRunBatches([mk({ cpuMs: 10 }), mk()], [mk({ cpuMs: 10 }), mk({ cpuMs: 10 })], ['a']),
+    /inconsistently populated cpuMs/,
+  );
 });
 
 test('sumGcInWindow excludes pre-run and post-run manual GC events outside [t0, t1]', () => {
@@ -232,5 +256,42 @@ test('e2e.match4seat60hz workload oracle fails closed on negative controls when 
       pattern,
       `expected oracle to fail closed for negative control "${fault}"`,
     );
+  }
+});
+
+test('new Round-2 benchmark scenarios execute deterministically with valid hashes and CPU timings', () => {
+  const round2 = [
+    'bots.recorder.4seatHeavy',
+    'bots.workerEndpoint.roundtrip',
+    'plugins.pictures.surfacesAndAsks',
+    'calls.lifecycle.churn',
+  ];
+  for (const name of round2) {
+    assert.ok(SCENARIO_NAMES.includes(name), `missing scenario ${name} in SCENARIO_NAMES`);
+  }
+  const onlyArg = `--only=${round2.join(',')}`;
+  const runA = spawnSync(process.execPath, ['--expose-gc', 'scripts/bench.mjs', './dist', onlyArg, '--json'], {
+    encoding: 'utf8',
+  });
+  assert.equal(runA.status, 0, `bench run A failed: ${runA.stderr}`);
+  const runB = spawnSync(process.execPath, ['--expose-gc', 'scripts/bench.mjs', './dist', onlyArg, '--json'], {
+    encoding: 'utf8',
+  });
+  assert.equal(runB.status, 0, `bench run B failed: ${runB.stderr}`);
+  const resA = JSON.parse(runA.stdout.trim()).results;
+  const resB = JSON.parse(runB.stdout.trim()).results;
+  for (const name of round2) {
+    assert.equal(typeof resA[name].hash, 'string');
+    assert.ok(resA[name].hash.length > 0);
+    assert.equal(resA[name].hash, resB[name].hash, `nondeterministic hash for ${name}`);
+    assert.equal(typeof resA[name].cpuMs, 'number');
+    assert.ok(Number.isFinite(resA[name].cpuMs) && resA[name].cpuMs >= 0);
+  }
+  const cmp = compareRunBatches([resA], [resB], round2);
+  assert.equal(cmp.ok, true);
+  assert.equal(cmp.rows.length, round2.length);
+  for (const row of cmp.rows) {
+    assert.equal(typeof row.bCpu, 'number');
+    assert.equal(typeof row.cCpu, 'number');
   }
 });

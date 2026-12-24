@@ -4,18 +4,18 @@
 // Endpoints isolate scheduling/crashes, not permissions or untrusted code.
 import type { Slot } from '../pad.ts';
 import type { PadInput } from '../pad.ts';
+import {
+  CAN_FAST_INSPECT,
+  NEUTRAL_PAD,
+  freezePadValues,
+  isProxyFn,
+  lookupGetterFn,
+} from './inspect-internal.mts';
 
 export type { PadInput, Slot };
+export { NEUTRAL_PAD };
 
 export const PROTOCOL_VERSION = 1 as const;
-
-export const NEUTRAL_PAD: Readonly<PadInput> = Object.freeze({
-  buttons: 0,
-  lx: 0,
-  ly: 0,
-  cx: 0,
-  cy: 0,
-});
 
 export interface ControlLimits {
   /** Unsigned 32-bit bitmask of legal button bits. */
@@ -163,12 +163,12 @@ export const isGeneration = (value: UntrustedPayload): value is number =>
   typeof value === 'number' && Number.isSafeInteger(value) && value >= 1;
 
 export const padEquals = (a: Readonly<PadInput>, b: Readonly<PadInput>): boolean =>
-  a.buttons === b.buttons && a.lx === b.lx && a.ly === b.ly && a.cx === b.cx && a.cy === b.cy;
+  a === b || (a.buttons === b.buttons && a.lx === b.lx && a.ly === b.ly && a.cx === b.cx && a.cy === b.cy);
 
 function isForbiddenKey(key: string): boolean {
-  const c = key.charCodeAt(0);
-  if (c !== 95 && c !== 99 && c !== 112) return false;
-  return key === '__proto__' || key === 'constructor' || key === 'prototype';
+  const n = key.length;
+  if (n !== 9 && n !== 11) return false;
+  return key === '__proto__' || key === 'prototype' || key === 'constructor';
 }
 
 function isPlainObject(value: UntrustedPayload): value is object {
@@ -254,13 +254,58 @@ interface ObservationWalkState {
   failMessage: string;
   failAbsolute: boolean;
   failSegments: (string | number)[] | null;
-  ancestors: object[] | null;
-  readonly rawFields: object;
-  readonly maxDepth: number;
-  readonly maxKeysPerObject: number;
-  readonly maxArrayLength: number;
-  readonly maxStringLength: number;
-  readonly maxNodes: number;
+  readonly ancestors: (object | undefined)[];
+  ancestorLen: number;
+  rawFields: object;
+  maxDepth: number;
+  maxKeysPerObject: number;
+  maxArrayLength: number;
+  maxStringLength: number;
+  maxNodes: number;
+}
+
+const SHARED_WALK_STATE: ObservationWalkState = {
+  nodes: 0,
+  upperBoundBytes: 0,
+  failMessage: '',
+  failAbsolute: false,
+  failSegments: null,
+  // Pre-populated via Array.from (CreateDataProperty) so Array.prototype[idx] accessors can never interfere.
+  ancestors: Array.from({ length: 8 }),
+  ancestorLen: 0,
+  rawFields: NEUTRAL_PAD,
+  maxDepth: 0,
+  maxKeysPerObject: 0,
+  maxArrayLength: 0,
+  maxStringLength: 0,
+  maxNodes: 0,
+};
+let sharedWalkInUse = false;
+
+function pushAncestor(st: ObservationWalkState, obj: object): void {
+  const idx = st.ancestorLen;
+  if (idx < st.ancestors.length) {
+    st.ancestors[idx] = obj;
+  } else {
+    // Define own data property directly so an Array.prototype[idx] accessor cannot throw or intercept.
+    Object.defineProperty(st.ancestors, idx, { value: obj, writable: true, enumerable: true, configurable: true });
+  }
+  st.ancestorLen = idx + 1;
+}
+
+function popAncestor(st: ObservationWalkState): void {
+  const idx = st.ancestorLen - 1;
+  st.ancestorLen = idx;
+  st.ancestors[idx] = undefined;
+}
+
+function hasAncestor(st: ObservationWalkState, obj: object): boolean {
+  const len = st.ancestorLen;
+  const arr = st.ancestors;
+  for (let i = 0; i < len; i++) {
+    if (arr[i] === obj) return true;
+  }
+  return false;
 }
 
 function failAt(st: ObservationWalkState, message: string, segment?: string | number): typeof VALIDATE_FAIL {
@@ -290,6 +335,55 @@ function formatWalkFailure(st: ObservationWalkState, topKey: string): string {
   return `${path} ${st.failMessage}`;
 }
 
+function clonePlainObjectBody(
+  obj: object,
+  keys: readonly string[],
+  depth: number,
+  st: ObservationWalkState,
+): ObservationRecord | typeof VALIDATE_FAIL {
+  const len = keys.length;
+  const out: Record<string, ObservationValue> = {};
+  for (let i = 0; i < len; i++) {
+    const key = keys[i]!;
+    if (isForbiddenKey(key)) return failAt(st, 'is forbidden', key);
+    if (key.length > st.maxStringLength) return failAt(st, 'key exceeds maxStringLength');
+    const desc = Object.getOwnPropertyDescriptor(obj, key);
+    if (!desc || !('value' in desc)) return failAt(st, 'must be a data property', key);
+    st.upperBoundBytes += 4 + key.length * 6; // "key":,
+    const v = desc.value;
+    const t = typeof v;
+    if (t === 'number') {
+      if (++st.nodes > st.maxNodes) return failAbsolute(st, `observation exceeds maxNodes (${st.maxNodes})`);
+      if (!Number.isFinite(v as number)) return failAt(st, 'must be a finite number', key);
+      st.upperBoundBytes += 26;
+      out[key] = v === 0 ? 0 : (v as number);
+    } else if (t === 'boolean') {
+      if (++st.nodes > st.maxNodes) return failAbsolute(st, `observation exceeds maxNodes (${st.maxNodes})`);
+      st.upperBoundBytes += v ? 4 : 5;
+      out[key] = v as boolean;
+    } else if (t === 'string') {
+      if (++st.nodes > st.maxNodes) return failAbsolute(st, `observation exceeds maxNodes (${st.maxNodes})`);
+      if ((v as string).length > st.maxStringLength) {
+        return failAt(st, `exceeds maxStringLength (${st.maxStringLength})`, key);
+      }
+      st.upperBoundBytes += 2 + (v as string).length * 6;
+      out[key] = v as string;
+    } else if (v === null) {
+      if (++st.nodes > st.maxNodes) return failAbsolute(st, `observation exceeds maxNodes (${st.maxNodes})`);
+      st.upperBoundBytes += 4;
+      out[key] = null;
+    } else {
+      const entry = cloneObservationValue(v, depth + 1, st);
+      if (entry === VALIDATE_FAIL) {
+        if (st.failSegments !== null) st.failSegments.push(key);
+        return VALIDATE_FAIL;
+      }
+      out[key] = entry;
+    }
+  }
+  return Object.freeze(out);
+}
+
 function clonePlainObject(
   obj: object,
   depth: number,
@@ -300,75 +394,107 @@ function clonePlainObject(
     return failAbsolute(st, `observation exceeds maxNodes (${st.maxNodes})`);
   }
   const keys = Object.keys(obj);
-  const len = keys.length;
-  if (len > st.maxKeysPerObject) {
+  if (keys.length > st.maxKeysPerObject) {
     return failAt(st, `exceeds maxKeysPerObject (${st.maxKeysPerObject})`);
   }
-  if (depth > 0) {
-    if (st.ancestors === null) st.ancestors = [st.rawFields];
-    st.ancestors.push(obj);
-  }
   st.upperBoundBytes += 2; // {}
-  try {
-    const out: Record<string, ObservationValue> = {};
-    for (let i = 0; i < len; i++) {
-      const key = keys[i]!;
-      if (isForbiddenKey(key)) {
-        return failAt(st, 'is forbidden', key);
+  pushAncestor(st, obj);
+  const res = clonePlainObjectBody(obj, keys, depth, st);
+  popAncestor(st);
+  return res;
+}
+
+function cloneArrayFast(
+  obj: readonly UntrustedPayload[],
+  len: number,
+  depth: number,
+  st: ObservationWalkState,
+): readonly ObservationValue[] | typeof VALIDATE_FAIL {
+  const out = new Array<ObservationValue>(len);
+  for (let i = 0; i < len; i++) {
+    if (!Object.hasOwn(obj, i)) return failAt(st, 'must not be sparse', i);
+    if (lookupGetterFn!.call(obj, i) !== undefined) return failAt(st, 'must be a data property', i);
+    const v = obj[i];
+    const vt = typeof v;
+    if (vt === 'number') {
+      if (++st.nodes > st.maxNodes) return failAbsolute(st, `observation exceeds maxNodes (${st.maxNodes})`);
+      if (!Number.isFinite(v as number)) return failAt(st, 'must be a finite number', i);
+      st.upperBoundBytes += 26;
+      out[i] = v === 0 ? 0 : (v as number);
+    } else if (vt === 'boolean') {
+      if (++st.nodes > st.maxNodes) return failAbsolute(st, `observation exceeds maxNodes (${st.maxNodes})`);
+      st.upperBoundBytes += v ? 4 : 5;
+      out[i] = v as boolean;
+    } else if (vt === 'string') {
+      if (++st.nodes > st.maxNodes) return failAbsolute(st, `observation exceeds maxNodes (${st.maxNodes})`);
+      if ((v as string).length > st.maxStringLength) {
+        return failAt(st, `exceeds maxStringLength (${st.maxStringLength})`, i);
       }
-      if (key.length > st.maxStringLength) {
-        return failAt(st, 'key exceeds maxStringLength');
+      st.upperBoundBytes += 2 + (v as string).length * 6;
+      out[i] = v as string;
+    } else if (v === null) {
+      if (++st.nodes > st.maxNodes) return failAbsolute(st, `observation exceeds maxNodes (${st.maxNodes})`);
+      st.upperBoundBytes += 4;
+      out[i] = null;
+    } else {
+      if (v === undefined) {
+        const desc = Object.getOwnPropertyDescriptor(obj, i);
+        if (desc?.get || desc?.set) return failAt(st, 'must be a data property', i);
       }
-      const desc = Object.getOwnPropertyDescriptor(obj, key);
-      if (!desc || !('value' in desc)) {
-        return failAt(st, 'must be a data property', key);
+      const item = cloneObservationValue(v, depth + 1, st);
+      if (item === VALIDATE_FAIL) {
+        if (st.failSegments !== null) st.failSegments.push(i);
+        return VALIDATE_FAIL;
       }
-      st.upperBoundBytes += 4 + key.length * 6; // "key":,
-      const v = desc.value;
-      const t = typeof v;
-      if (t === 'number') {
-        if (++st.nodes > st.maxNodes) {
-          return failAbsolute(st, `observation exceeds maxNodes (${st.maxNodes})`);
-        }
-        if (!Number.isFinite(v as number)) {
-          return failAt(st, 'must be a finite number', key);
-        }
-        st.upperBoundBytes += 26;
-        out[key] = v === 0 ? 0 : (v as number);
-      } else if (t === 'boolean') {
-        if (++st.nodes > st.maxNodes) {
-          return failAbsolute(st, `observation exceeds maxNodes (${st.maxNodes})`);
-        }
-        st.upperBoundBytes += v ? 4 : 5;
-        out[key] = v as boolean;
-      } else if (t === 'string') {
-        if (++st.nodes > st.maxNodes) {
-          return failAbsolute(st, `observation exceeds maxNodes (${st.maxNodes})`);
-        }
-        if ((v as string).length > st.maxStringLength) {
-          return failAt(st, `exceeds maxStringLength (${st.maxStringLength})`, key);
-        }
-        st.upperBoundBytes += 2 + (v as string).length * 6;
-        out[key] = v as string;
-      } else if (v === null) {
-        if (++st.nodes > st.maxNodes) {
-          return failAbsolute(st, `observation exceeds maxNodes (${st.maxNodes})`);
-        }
-        st.upperBoundBytes += 4;
-        out[key] = null;
-      } else {
-        const entry = cloneObservationValue(v, depth + 1, st);
-        if (entry === VALIDATE_FAIL) {
-          if (st.failSegments !== null) st.failSegments.push(key);
-          return VALIDATE_FAIL;
-        }
-        out[key] = entry;
-      }
+      out[i] = item;
     }
-    return Object.freeze(out);
-  } finally {
-    if (depth > 0 && st.ancestors !== null) st.ancestors.pop();
   }
+  return Object.freeze(out);
+}
+
+function cloneArraySlow(
+  obj: readonly UntrustedPayload[],
+  len: number,
+  depth: number,
+  st: ObservationWalkState,
+): readonly ObservationValue[] | typeof VALIDATE_FAIL {
+  const out = new Array<ObservationValue>(len);
+  for (let i = 0; i < len; i++) {
+    const desc = Object.getOwnPropertyDescriptor(obj, i);
+    if (!desc) return failAt(st, 'must not be sparse', i);
+    if (desc.get || desc.set) return failAt(st, 'must be a data property', i);
+    const v = desc.value;
+    const vt = typeof v;
+    if (vt === 'number') {
+      if (++st.nodes > st.maxNodes) return failAbsolute(st, `observation exceeds maxNodes (${st.maxNodes})`);
+      if (!Number.isFinite(v as number)) return failAt(st, 'must be a finite number', i);
+      st.upperBoundBytes += 26;
+      out[i] = v === 0 ? 0 : (v as number);
+    } else if (vt === 'boolean') {
+      if (++st.nodes > st.maxNodes) return failAbsolute(st, `observation exceeds maxNodes (${st.maxNodes})`);
+      st.upperBoundBytes += v ? 4 : 5;
+      out[i] = v as boolean;
+    } else if (vt === 'string') {
+      if (++st.nodes > st.maxNodes) return failAbsolute(st, `observation exceeds maxNodes (${st.maxNodes})`);
+      if ((v as string).length > st.maxStringLength) {
+        return failAt(st, `exceeds maxStringLength (${st.maxStringLength})`, i);
+      }
+      st.upperBoundBytes += 2 + (v as string).length * 6;
+      out[i] = v as string;
+    } else if (v === null) {
+      if (++st.nodes > st.maxNodes) return failAbsolute(st, `observation exceeds maxNodes (${st.maxNodes})`);
+      st.upperBoundBytes += 4;
+      out[i] = null;
+    } else {
+      const item = cloneObservationValue(v, depth + 1, st);
+      if (item === VALIDATE_FAIL) {
+        if (st.failSegments !== null) st.failSegments.push(i);
+        return VALIDATE_FAIL;
+      }
+      out[i] = item;
+    }
+  }
+  return Object.freeze(out);
 }
 
 function cloneObservationValue(
@@ -424,7 +550,7 @@ function cloneObservationValue(
     if (depth >= st.maxDepth) {
       return failAt(st, `exceeds maxDepth (${st.maxDepth})`);
     }
-    if (st.ancestors !== null && st.ancestors.includes(obj)) {
+    if (hasAncestor(st, obj)) {
       return failAt(st, 'contains a circular reference');
     }
     if (++st.nodes > st.maxNodes) {
@@ -434,64 +560,15 @@ function cloneObservationValue(
     if (len > st.maxArrayLength) {
       return failAt(st, `exceeds maxArrayLength (${st.maxArrayLength})`);
     }
-    if (st.ancestors === null) st.ancestors = [st.rawFields];
-    st.ancestors.push(obj);
+    pushAncestor(st, obj);
     st.upperBoundBytes += 2 + len; // [] + commas
-    try {
-      const out = new Array<ObservationValue>(len);
-      for (let i = 0; i < len; i++) {
-        const desc = Object.getOwnPropertyDescriptor(obj, i);
-        if (!desc) {
-          return failAt(st, 'must not be sparse', i);
-        }
-        if (desc.get || desc.set) {
-          return failAt(st, 'must be a data property', i);
-        }
-        const v = desc.value;
-        const vt = typeof v;
-        if (vt === 'number') {
-          if (++st.nodes > st.maxNodes) {
-            return failAbsolute(st, `observation exceeds maxNodes (${st.maxNodes})`);
-          }
-          if (!Number.isFinite(v as number)) {
-            return failAt(st, 'must be a finite number', i);
-          }
-          st.upperBoundBytes += 26;
-          out[i] = v === 0 ? 0 : (v as number);
-        } else if (vt === 'boolean') {
-          if (++st.nodes > st.maxNodes) {
-            return failAbsolute(st, `observation exceeds maxNodes (${st.maxNodes})`);
-          }
-          st.upperBoundBytes += v ? 4 : 5;
-          out[i] = v as boolean;
-        } else if (vt === 'string') {
-          if (++st.nodes > st.maxNodes) {
-            return failAbsolute(st, `observation exceeds maxNodes (${st.maxNodes})`);
-          }
-          if ((v as string).length > st.maxStringLength) {
-            return failAt(st, `exceeds maxStringLength (${st.maxStringLength})`, i);
-          }
-          st.upperBoundBytes += 2 + (v as string).length * 6;
-          out[i] = v as string;
-        } else if (v === null) {
-          if (++st.nodes > st.maxNodes) {
-            return failAbsolute(st, `observation exceeds maxNodes (${st.maxNodes})`);
-          }
-          st.upperBoundBytes += 4;
-          out[i] = null;
-        } else {
-          const item = cloneObservationValue(v, depth + 1, st);
-          if (item === VALIDATE_FAIL) {
-            if (st.failSegments !== null) st.failSegments.push(i);
-            return VALIDATE_FAIL;
-          }
-          out[i] = item;
-        }
-      }
-      return Object.freeze(out);
-    } finally {
-      st.ancestors.pop();
-    }
+    const arr = obj as readonly UntrustedPayload[];
+    const res =
+      CAN_FAST_INSPECT && !isProxyFn!(obj) && Object.getPrototypeOf(obj) === Array.prototype
+        ? cloneArrayFast(arr, len, depth, st)
+        : cloneArraySlow(arr, len, depth, st);
+    popAncestor(st);
+    return res;
   }
 
   const proto = Object.getPrototypeOf(obj);
@@ -511,7 +588,7 @@ function cloneObservationValue(
   if (depth >= st.maxDepth) {
     return failAt(st, `exceeds maxDepth (${st.maxDepth})`);
   }
-  if (obj === st.rawFields || (st.ancestors !== null && st.ancestors.includes(obj))) {
+  if (obj === st.rawFields || hasAncestor(st, obj)) {
     return failAt(st, 'contains a circular reference');
   }
 
@@ -566,62 +643,94 @@ export function validateObservation(
 
   let upperBoundBytes = 35 + schema.length + view.length; // 33 + 2 for fields `{}`
   let st: ObservationWalkState | null = null;
+  let usingShared = false;
   const out: Record<string, ObservationValue> = {};
 
-  for (let i = 0; i < len; i++) {
-    const key = keys[i]!;
-    if (isForbiddenKey(key)) return { ok: false, reason: `fields.${key} is forbidden` };
-    if (key.length > maxStringLength) return { ok: false, reason: 'fields key exceeds maxStringLength' };
-    const desc = Object.getOwnPropertyDescriptor(rawFields, key);
-    if (!desc || !('value' in desc)) return { ok: false, reason: `fields.${key} must be a data property` };
-    upperBoundBytes += 4 + key.length * 6; // "key":,
-    const v = desc.value;
-    const t = typeof v;
-    if (t === 'number') {
-      if (++nodes > maxNodes) return { ok: false, reason: `observation exceeds maxNodes (${maxNodes})` };
-      if (!Number.isFinite(v as number)) return { ok: false, reason: `fields.${key} must be a finite number` };
-      upperBoundBytes += 26;
-      out[key] = v === 0 ? 0 : (v as number);
-    } else if (t === 'boolean') {
-      if (++nodes > maxNodes) return { ok: false, reason: `observation exceeds maxNodes (${maxNodes})` };
-      upperBoundBytes += v ? 4 : 5;
-      out[key] = v as boolean;
-    } else if (t === 'string') {
-      if (++nodes > maxNodes) return { ok: false, reason: `observation exceeds maxNodes (${maxNodes})` };
-      if ((v as string).length > maxStringLength) {
-        return { ok: false, reason: `fields.${key} exceeds maxStringLength (${maxStringLength})` };
-      }
-      upperBoundBytes += 2 + (v as string).length * 6;
-      out[key] = v as string;
-    } else if (v === null) {
-      if (++nodes > maxNodes) return { ok: false, reason: `observation exceeds maxNodes (${maxNodes})` };
-      upperBoundBytes += 4;
-      out[key] = null;
-    } else {
-      if (st === null) {
-        st = {
-          nodes,
-          upperBoundBytes,
-          failMessage: '',
-          failAbsolute: false,
-          failSegments: null,
-          ancestors: null,
-          rawFields,
-          maxDepth,
-          maxKeysPerObject,
-          maxArrayLength,
-          maxStringLength,
-          maxNodes,
-        };
+  try {
+    for (let i = 0; i < len; i++) {
+      const key = keys[i]!;
+      if (isForbiddenKey(key)) return { ok: false, reason: `fields.${key} is forbidden` };
+      if (key.length > maxStringLength) return { ok: false, reason: 'fields key exceeds maxStringLength' };
+      const desc = Object.getOwnPropertyDescriptor(rawFields, key);
+      if (!desc || !('value' in desc)) return { ok: false, reason: `fields.${key} must be a data property` };
+      upperBoundBytes += 4 + key.length * 6; // "key":,
+      const v = desc.value;
+      const t = typeof v;
+      if (t === 'number') {
+        if (++nodes > maxNodes) return { ok: false, reason: `observation exceeds maxNodes (${maxNodes})` };
+        if (!Number.isFinite(v as number)) return { ok: false, reason: `fields.${key} must be a finite number` };
+        upperBoundBytes += 26;
+        out[key] = v === 0 ? 0 : (v as number);
+      } else if (t === 'boolean') {
+        if (++nodes > maxNodes) return { ok: false, reason: `observation exceeds maxNodes (${maxNodes})` };
+        upperBoundBytes += v ? 4 : 5;
+        out[key] = v as boolean;
+      } else if (t === 'string') {
+        if (++nodes > maxNodes) return { ok: false, reason: `observation exceeds maxNodes (${maxNodes})` };
+        if ((v as string).length > maxStringLength) {
+          return { ok: false, reason: `fields.${key} exceeds maxStringLength (${maxStringLength})` };
+        }
+        upperBoundBytes += 2 + (v as string).length * 6;
+        out[key] = v as string;
+      } else if (v === null) {
+        if (++nodes > maxNodes) return { ok: false, reason: `observation exceeds maxNodes (${maxNodes})` };
+        upperBoundBytes += 4;
+        out[key] = null;
       } else {
-        st.nodes = nodes;
-        st.upperBoundBytes = upperBoundBytes;
+        if (st === null) {
+          if (!sharedWalkInUse) {
+            sharedWalkInUse = true;
+            usingShared = true;
+            st = SHARED_WALK_STATE;
+            st.nodes = nodes;
+            st.upperBoundBytes = upperBoundBytes;
+            st.failMessage = '';
+            st.failAbsolute = false;
+            st.failSegments = null;
+            st.ancestors[0] = rawFields;
+            st.ancestorLen = 1;
+            st.rawFields = rawFields;
+            st.maxDepth = maxDepth;
+            st.maxKeysPerObject = maxKeysPerObject;
+            st.maxArrayLength = maxArrayLength;
+            st.maxStringLength = maxStringLength;
+            st.maxNodes = maxNodes;
+          } else {
+            st = {
+              nodes,
+              upperBoundBytes,
+              failMessage: '',
+              failAbsolute: false,
+              failSegments: null,
+              ancestors: [rawFields],
+              ancestorLen: 1,
+              rawFields,
+              maxDepth,
+              maxKeysPerObject,
+              maxArrayLength,
+              maxStringLength,
+              maxNodes,
+            };
+          }
+        } else {
+          st.nodes = nodes;
+          st.upperBoundBytes = upperBoundBytes;
+        }
+        const entry = cloneObservationValue(v, 1, st);
+        if (entry === VALIDATE_FAIL) return { ok: false, reason: formatWalkFailure(st, key) };
+        nodes = st.nodes;
+        upperBoundBytes = st.upperBoundBytes;
+        out[key] = entry;
       }
-      const entry = cloneObservationValue(v, 1, st);
-      if (entry === VALIDATE_FAIL) return { ok: false, reason: formatWalkFailure(st, key) };
-      nodes = st.nodes;
-      upperBoundBytes = st.upperBoundBytes;
-      out[key] = entry;
+    }
+  } finally {
+    if (usingShared) {
+      const prevLen = SHARED_WALK_STATE.ancestorLen;
+      SHARED_WALK_STATE.ancestorLen = 0;
+      SHARED_WALK_STATE.rawFields = NEUTRAL_PAD;
+      SHARED_WALK_STATE.failSegments = null;
+      sharedWalkInUse = false;
+      for (let i = 0; i < prevLen; i++) SHARED_WALK_STATE.ancestors[i] = undefined;
     }
   }
 
@@ -640,6 +749,7 @@ export function validateObservation(
 }
 
 export function validatePadInput(raw: UntrustedPayload, controls: ControlLimits): ValidationResult<Readonly<PadInput>> {
+  if (raw === NEUTRAL_PAD) return { ok: true, value: NEUTRAL_PAD };
   if (!isPlainObject(raw)) return { ok: false, reason: 'pad must be a plain object' };
   const keys = Object.keys(raw);
   if (keys.length !== 5) return { ok: false, reason: 'pad must contain exactly buttons, lx, ly, cx, cy' };
@@ -684,16 +794,24 @@ export function validatePadInput(raw: UntrustedPayload, controls: ControlLimits)
     return { ok: false, reason: 'pad fields must be numbers' };
   }
   if (
-    !Number.isInteger(buttons) ||
-    !Number.isInteger(lx) ||
-    !Number.isInteger(ly) ||
-    !Number.isInteger(cx) ||
-    !Number.isInteger(cy)
+    (buttons >>> 0) !== buttons ||
+    (lx | 0) !== lx ||
+    (ly | 0) !== ly ||
+    (cx | 0) !== cx ||
+    (cy | 0) !== cy
   ) {
-    return { ok: false, reason: 'pad fields must be finite integers' };
-  }
-  if (buttons < 0 || buttons > 0xffffffff) {
-    return { ok: false, reason: 'buttons out of unsigned 32-bit range' };
+    if (
+      !Number.isInteger(buttons) ||
+      !Number.isInteger(lx) ||
+      !Number.isInteger(ly) ||
+      !Number.isInteger(cx) ||
+      !Number.isInteger(cy)
+    ) {
+      return { ok: false, reason: 'pad fields must be finite integers' };
+    }
+    if (buttons < 0 || buttons > 0xffffffff) {
+      return { ok: false, reason: 'buttons out of unsigned 32-bit range' };
+    }
   }
   if ((buttons & controls.buttonMask) >>> 0 !== buttons >>> 0) {
     return { ok: false, reason: 'buttons includes disallowed bits outside buttonMask' };
@@ -704,18 +822,9 @@ export function validatePadInput(raw: UntrustedPayload, controls: ControlLimits)
   if (cx < controls.cStickMin || cx > controls.cStickMax || cy < controls.cStickMin || cy > controls.cStickMax) {
     return { ok: false, reason: 'c-stick axis out of legal range' };
   }
-  if (buttons === 0 && lx === 0 && ly === 0 && cx === 0 && cy === 0) {
-    return { ok: true, value: NEUTRAL_PAD };
-  }
   return {
     ok: true,
-    value: Object.freeze({
-      buttons: buttons === 0 ? 0 : buttons,
-      lx: lx === 0 ? 0 : lx,
-      ly: ly === 0 ? 0 : ly,
-      cx: cx === 0 ? 0 : cx,
-      cy: cy === 0 ? 0 : cy,
-    }),
+    value: freezePadValues(buttons, lx, ly, cx, cy),
   };
 }
 
