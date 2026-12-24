@@ -53,6 +53,7 @@ export interface HapticRequest {
   readonly pluginId: string;
   readonly kind: string;
   readonly frame: number;
+  readonly seat?: number;
 }
 
 /**
@@ -98,7 +99,7 @@ export interface MomentPluginContext {
   banner(text: string, kind?: string): boolean;
   clipMark(label: string, kind?: string): boolean;
   sound(cue?: string): boolean;
-  haptic(kind?: string): boolean;
+  haptic(kind?: string, seat?: number | null): boolean;
   card(ask: CardAsk): boolean;
 }
 
@@ -648,14 +649,22 @@ export function createMomentPlugins(options: MomentPluginHostOptions) {
           }
           return true;
         },
-        haptic(kind) {
+        haptic(kind, seat) {
           if ((flags & 17) !== 1 || closed || !entry.alive) return false;
           flags |= 16;
           actions++;
           if (onHaptic) {
             const cleanKind = kind === undefined ? 'moment' : (cleanText(kind) ?? 'moment');
+            const cleanSeat =
+              typeof seat === 'number' && Number.isSafeInteger(seat) && seat >= 0 && seat <= 15
+                ? seat
+                : undefined;
+            const req: HapticRequest =
+              cleanSeat === undefined
+                ? Object.freeze({ pluginId: entry.id, kind: cleanKind, frame: envelope.frame })
+                : Object.freeze({ pluginId: entry.id, kind: cleanKind, frame: envelope.frame, seat: cleanSeat });
             try {
-              onHaptic({ pluginId: entry.id, kind: cleanKind, frame: envelope.frame });
+              onHaptic(req);
             } catch {}
           }
           return true;

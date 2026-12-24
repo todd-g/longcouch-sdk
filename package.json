@@ -20,6 +20,7 @@
   "exports": {
     "./events": "./dist/events.mjs",
     "./plugins": "./dist/plugins.mjs",
+    "./haptics": "./dist/haptics.mjs",
     "./calls": "./dist/calls.mjs",
     "./bots": "./dist/bots/index.mjs",
     "./netplay": "./dist/netplay.mjs"
