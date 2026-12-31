@@ -101,15 +101,6 @@ export function validatePadDirect(rawPad: unknown, controls: ControlLimits): Rea
   if (rawPad === NEUTRAL_PAD) return NEUTRAL_PAD;
   if (typeof rawPad === 'object' && rawPad !== null && TRUSTED_FROZEN_PADS.has(rawPad as Readonly<PadInput>)) {
     const p = rawPad as Readonly<PadInput>;
-    if (
-      (p.buttons >>> 0) !== p.buttons ||
-      (p.lx | 0) !== p.lx ||
-      (p.ly | 0) !== p.ly ||
-      (p.cx | 0) !== p.cx ||
-      (p.cy | 0) !== p.cy
-    ) {
-      return null;
-    }
     if (((p.buttons & controls.buttonMask) >>> 0) !== p.buttons) return null;
     if (
       !(
