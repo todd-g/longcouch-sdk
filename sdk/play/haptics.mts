@@ -597,7 +597,8 @@ export function createGamepadHaptics(options: GamepadHapticsOptions = {}): Gamep
 
   interface DispatchDedup {
     readonly actuators: Map<GamepadVibrationActuatorLike, boolean>;
-    vibrated: boolean;
+    vibratedAttempted: boolean;
+    vibratedOk: boolean;
   }
 
   function dispatchSinglePadPulse(
@@ -645,10 +646,11 @@ export function createGamepadHaptics(options: GamepadHapticsOptions = {}): Gamep
       return false;
     }
 
-    if (dedup && dedup.vibrated) return true;
+    if (dedup && dedup.vibratedAttempted) return dedup.vibratedOk;
+    if (dedup) dedup.vibratedAttempted = true;
     try {
       vibrateFallback(durationMs);
-      if (dedup) dedup.vibrated = true;
+      if (dedup) dedup.vibratedOk = true;
       vibrateSeats.add(seat);
       pulsesSent++;
       recordPulseTimestamp();
@@ -683,7 +685,9 @@ export function createGamepadHaptics(options: GamepadHapticsOptions = {}): Gamep
     let sawUnsupportedPad = false;
     const dedup =
       dispatchedActuators ??
-      (pads.length > 1 ? { actuators: new Map<GamepadVibrationActuatorLike, boolean>(), vibrated: false } : null);
+      (pads.length > 1
+        ? { actuators: new Map<GamepadVibrationActuatorLike, boolean>(), vibratedAttempted: false, vibratedOk: false }
+        : null);
 
     for (let i = 0; i < pads.length; i++) {
       if (closed || !enabled || intensity <= 0) return sent;
@@ -723,10 +727,11 @@ export function createGamepadHaptics(options: GamepadHapticsOptions = {}): Gamep
     if (!sent) {
       if (closed || !enabled || intensity <= 0) return false;
       if (vibrateFallback) {
-        if (dedup && dedup.vibrated) return true;
+        if (dedup && dedup.vibratedAttempted) return dedup.vibratedOk;
+        if (dedup) dedup.vibratedAttempted = true;
         try {
           vibrateFallback(pulse.durationMs);
-          if (dedup) dedup.vibrated = true;
+          if (dedup) dedup.vibratedOk = true;
           vibrateSeats.add(seat);
           pulsesSent++;
           recordPulseTimestamp();
@@ -868,7 +873,8 @@ export function createGamepadHaptics(options: GamepadHapticsOptions = {}): Gamep
 
     const dispatchedActuators: DispatchDedup = {
       actuators: new Map<GamepadVibrationActuatorLike, boolean>(),
-      vibrated: false,
+      vibratedAttempted: false,
+      vibratedOk: false,
     };
     let any = false;
     for (let i = 0; i < seats.length; i++) {

@@ -971,6 +971,13 @@ export function createBotControllerProvider(options: BotProviderOptions = {}): B
       if (state.endpoint !== endpoint || state.generation !== boundGeneration) {
         return { ok: false, seat, reason: 'unassigned' };
       }
+      if (
+        internalRecorder !== null
+          ? internalRecorder.hasTrusted(seat, targetFrame)
+          : recorder.has(seat, targetFrame)
+      ) {
+        return { ok: false, seat, reason: 'already-recorded' };
+      }
       if (state.pending !== null) {
         return { ok: false, seat, reason: 'pending-exists' };
       }
