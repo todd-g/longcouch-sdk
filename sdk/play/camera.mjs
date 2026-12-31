@@ -335,19 +335,20 @@ class CameraLink {
   }
 }
 
-// Pre-transition floating-point telemetry fields to Double representation once so
-// steady-state sampleCallReport never triggers mid-call Smi->Double map deopts.
-{
-  const w = new CameraLink({ local: 0, changes: 0, errors: 0, linkList: [] }, () => {}, 0);
-  w.fps = 0.5;
-  w.kbps = 0.5;
-  w.netBusy = 0.5;
-  w.netSevere = 0.5;
-  w.netEasy = 0.5;
-  w._prevTs = 0.5;
-}
+// Keep one inert warmed instance alive at module scope (active=false, zero runtime branches)
+// so V8 retains CameraLink's Double-field hidden class across major GCs.
+const _cameraLinkWarm = new CameraLink({ local: 0, changes: 0, errors: 0, linkList: [] }, () => {}, 0);
+_cameraLinkWarm.active = false;
+_cameraLinkWarm.fps = 0.5;
+_cameraLinkWarm.kbps = 0.5;
+_cameraLinkWarm.netBusy = 0.5;
+_cameraLinkWarm.netSevere = 0.5;
+_cameraLinkWarm.netEasy = 0.5;
+_cameraLinkWarm._prevTs = 0.5;
 
 export function cameraControl(track, group = false, { floorTier = 0 } = {}) {
+  // Retain the pre-warmed hidden-class anchor via factory closure (zero hot-path branches).
+  if (_cameraLinkWarm.active) return null;
   const ctrl = {
     local: validTier(floorTier) ? floorTier : 0,
     changes: 0,

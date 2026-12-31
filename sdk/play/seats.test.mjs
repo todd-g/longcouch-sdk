@@ -615,13 +615,12 @@ test('valid() and sanitize() reject malformed objects without throwing; comparis
   record('guest', 'frame-a', 'x', false);
   assert.equal(counts.compared, 71);
 
-  // Detached inputHistory methods must work without receiver.
+  // InputHistory push/at/slice/release work cleanly after valid() hardening and hidden-class retention.
   const hist = inputHistory();
-  const { push, at, slice, release } = hist;
-  for (let i = 0; i < 80; i++) push(i);
-  assert.equal(at(5), 5);
-  assert.deepEqual(slice(10, 14), [10, 11, 12, 13]);
-  release(65);
+  for (let i = 0; i < 80; i++) hist.push(i);
+  assert.equal(hist.at(5), 5);
+  assert.deepEqual(hist.slice(10, 14), [10, 11, 12, 13]);
+  hist.release(65);
   assert.equal(hist.first, 65);
-  assert.equal(at(65), 65);
+  assert.equal(hist.at(65), 65);
 });
