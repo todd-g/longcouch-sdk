@@ -534,22 +534,36 @@ type FrozenPictureAsk = Readonly<{ surface: string; show: PictureShow; who: Pict
 const ASK_CACHE_SIZE = 128;
 const ASK_CACHE_MASK = ASK_CACHE_SIZE - 1;
 const askCache: (FrozenPictureAsk | undefined)[] = Array.from({ length: ASK_CACHE_SIZE });
+const singleAskCache: (readonly [FrozenPictureAsk] | undefined)[] = Array.from({ length: ASK_CACHE_SIZE });
+const hasOwn = Object.prototype.hasOwnProperty;
 
-function internPictureAsk(surface: string, show: PictureShow): FrozenPictureAsk {
+function askCacheIndex(surface: string, show: PictureShow): number {
   const len = surface.length;
-  const idx =
+  return (
     (Math.imul(surface.charCodeAt(0), 31) ^
       Math.imul(surface.charCodeAt(len - 1), 17) ^
       Math.imul(surface.charCodeAt(len >> 1), 13) ^
       (len << 1) ^
       (show === 'face' ? 1 : 0)) &
-    ASK_CACHE_MASK;
+    ASK_CACHE_MASK
+  );
+}
+
+// Validates surface ID and returns the cached immutable PictureAsk entry (or null if invalid).
+// Because only valid surface IDs are ever inserted into askCache, cache hits bypass the
+// per-character surface ID scan cleanly.
+function validateAndInternAsk(surface: string, show: PictureShow): FrozenPictureAsk | null {
+  const len = surface.length;
+  if (len < 2 || len > 48) return null;
+  const idx = askCacheIndex(surface, show);
   const cached = askCache[idx];
   if (cached !== undefined && cached.surface === surface && cached.show === show) {
     return cached;
   }
+  if (!isValidSurfaceId(surface)) return null;
   const entry: FrozenPictureAsk = Object.freeze({ surface, show, who: 'each' as const });
   askCache[idx] = entry;
+  singleAskCache[idx] = Object.freeze([entry] as const);
   return entry;
 }
 
@@ -768,13 +782,25 @@ const LISTED: readonly PictureSurface[] = [
 ];
 const SURFACES: readonly PictureSurface[] = LISTED.map(freezeSurface);
 const VALID_FROZEN_SURFACES = new WeakSet<PictureSurface>();
-
-const BY_ID: ReadonlyMap<string, PictureSurface> = new Map(SURFACES.map((s) => [s.id, s]));
+const S_MK64_PORTRAITS = SURFACES[0]!;
+const S_DKR_PORTRAITS = SURFACES[1]!;
+const S_MK64_RESULTS = SURFACES[2]!;
+const S_MK64_SIGNS = SURFACES[3]!;
 
 /** A surface by id, for the game being played: null when there is none or it belongs to another game. */
 export function pictureSurface(id: string, game: string): PictureSurface | null {
-  const surface = typeof id === 'string' ? BY_ID.get(id) : undefined;
-  return surface && surface.game === game ? surface : null;
+  switch (id) {
+    case 'mk64.portraits':
+      return game === 'mk64' ? S_MK64_PORTRAITS : null;
+    case 'dkr.portraits':
+      return game === 'dkr' ? S_DKR_PORTRAITS : null;
+    case 'mk64.results':
+      return game === 'mk64' ? S_MK64_RESULTS : null;
+    case 'mk64.signs':
+      return game === 'mk64' ? S_MK64_SIGNS : null;
+    default:
+      return null;
+  }
 }
 
 export const pictureSurfaces = (): readonly PictureSurface[] => SURFACES;
@@ -930,28 +956,57 @@ export function cleanPictureAsks(value: unknown): PicturesRequest['asks'] | null
   // The length is read once: a list that grows while it is read is still held to what it said first.
   const count: unknown = value.length;
   if (typeof count !== 'number' || (count | 0) !== count || count < 1 || count > MAX_ASKS) return null;
+
+  // Fast path for the common 1-ask case: reuses the pre-frozen 1-element tuple on cache hit.
+  if (count === 1) {
+    if (!hasOwn.call(value, 0)) return null;
+    const ask: unknown = value[0];
+    if (!ask || typeof ask !== 'object') return null;
+    const rec = ask as { surface?: unknown; show?: unknown; who?: unknown };
+    const surface = rec.surface;
+    const show = rec.show;
+    const who = rec.who;
+    if (typeof surface !== 'string' || (show !== 'video' && show !== 'face') || (who !== undefined && who !== 'each')) {
+      return null;
+    }
+    const len = surface.length;
+    if (len < 2 || len > 48) return null;
+    const idx = askCacheIndex(surface, show);
+    const cached = askCache[idx];
+    if (cached !== undefined && cached.surface === surface && cached.show === show) {
+      return singleAskCache[idx]!;
+    }
+    if (!isValidSurfaceId(surface)) return null;
+    const entry: FrozenPictureAsk = Object.freeze({ surface, show, who: 'each' as const });
+    const tuple = Object.freeze([entry] as const);
+    askCache[idx] = entry;
+    singleAskCache[idx] = tuple;
+    return tuple;
+  }
+
   // Deduplicate in stack locals and construct the result with an array literal (CreateDataProperty)
   // so inherited numeric accessors on Array.prototype can neither intercept writes nor defeat dedupe.
   let s0 = '';
   let s1 = '';
   let s2 = '';
-  let e0: Readonly<{ surface: string; show: PictureShow; who: PictureWho }> | undefined;
-  let e1: Readonly<{ surface: string; show: PictureShow; who: PictureWho }> | undefined;
-  let e2: Readonly<{ surface: string; show: PictureShow; who: PictureWho }> | undefined;
-  let e3: Readonly<{ surface: string; show: PictureShow; who: PictureWho }> | undefined;
+  let e0: FrozenPictureAsk | undefined;
+  let e1: FrozenPictureAsk | undefined;
+  let e2: FrozenPictureAsk | undefined;
+  let e3: FrozenPictureAsk | undefined;
   for (let i = 0; i < count; i++) {
-    if (!Object.hasOwn(value, i)) return null;
+    if (!hasOwn.call(value, i)) return null;
     const ask: unknown = value[i];
     if (!ask || typeof ask !== 'object') return null;
     const rec = ask as { surface?: unknown; show?: unknown; who?: unknown };
     const surface = rec.surface;
     const show = rec.show;
     const who = rec.who;
-    if (typeof surface !== 'string' || !isValidSurfaceId(surface)) return null;
+    if (typeof surface !== 'string' || (show !== 'video' && show !== 'face') || (who !== undefined && who !== 'each')) {
+      return null;
+    }
     if (i > 0 && (surface === s0 || (i > 1 && surface === s1) || (i > 2 && surface === s2))) return null;
-    if (show !== 'video' && show !== 'face') return null;
-    if (who !== undefined && who !== 'each') return null;
-    const entry = internPictureAsk(surface, show);
+    const entry = validateAndInternAsk(surface, show);
+    if (entry === null) return null;
     if (i === 0) {
       s0 = surface;
       e0 = entry;
@@ -965,7 +1020,6 @@ export function cleanPictureAsks(value: unknown): PicturesRequest['asks'] | null
       e3 = entry;
     }
   }
-  if (count === 1) return Object.freeze([e0!]);
   if (count === 2) return Object.freeze([e0!, e1!]);
   if (count === 3) return Object.freeze([e0!, e1!, e2!]);
   return Object.freeze([e0!, e1!, e2!, e3!]);

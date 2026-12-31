@@ -8,7 +8,6 @@ import {
   PROTOCOL_VERSION,
   isFrameIndex,
   isSlot,
-  padEquals,
   type ControlLimits,
   type PadInput,
   type Slot,
@@ -20,7 +19,7 @@ import {
   lookupTrack,
   type IndexedTrack,
 } from './recorder-core.mts';
-import { freezePadValues } from './inspect-internal.mts';
+import { freezeIntPadValues, freezePadValues } from './inspect-internal.mts';
 
 export type InputSource =
   | 'bot'
@@ -94,6 +93,236 @@ export function serializeTape(tape: BotInputTape): string {
 }
 
 const MAX_TAPE_JSON_BYTES = 16 * 1024 * 1024;
+const MAX_SAFE_INT = 9007199254740991;
+const BAD_AXIS = 0x7fffffff;
+const SEAT_ENTRY_HEADS = [
+  '{"seat":0,"frame":',
+  '{"seat":1,"frame":',
+  '{"seat":2,"frame":',
+  '{"seat":3,"frame":',
+] as const;
+
+let scanPos = 0;
+
+function scanUint(s: string, len: number): number {
+  let p = scanPos;
+  const c = s.charCodeAt(p);
+  if (c === 48) {
+    scanPos = p + 1;
+    return 0;
+  }
+  if (c < 49 || c > 57) return -1;
+  let v = c - 48;
+  p++;
+  while (p < len) {
+    const d = s.charCodeAt(p) - 48;
+    if (d < 0 || d > 9) break;
+    v = v * 10 + d;
+    if (v > MAX_SAFE_INT) return -1;
+    p++;
+  }
+  scanPos = p;
+  return v;
+}
+
+function scanAxis(s: string, len: number): number {
+  let p = scanPos;
+  let c = s.charCodeAt(p);
+  if (c === 45 /* '-' */) {
+    p++;
+    c = s.charCodeAt(p);
+    if (c < 49 || c > 57) return BAD_AXIS; // rejects -0 and non-digits
+    let v = c - 48;
+    p++;
+    while (p < len) {
+      const d = s.charCodeAt(p) - 48;
+      if (d < 0 || d > 9) break;
+      v = v * 10 + d;
+      if (v > 32768) return BAD_AXIS;
+      p++;
+    }
+    scanPos = p;
+    return -v;
+  }
+  if (c === 48) {
+    scanPos = p + 1;
+    return 0;
+  }
+  if (c < 49 || c > 57) return BAD_AXIS;
+  let v = c - 48;
+  p++;
+  while (p < len) {
+    const d = s.charCodeAt(p) - 48;
+    if (d < 0 || d > 9) break;
+    v = v * 10 + d;
+    if (v > 32767) return BAD_AXIS;
+    p++;
+  }
+  scanPos = p;
+  return v;
+}
+
+function scanNeutralSource(s: string, p: number): InputSource | null {
+  if (!s.startsWith('neutral-', p)) return null;
+  const p8 = p + 8;
+  if (s.startsWith('timeout"}', p8)) {
+    scanPos = p8 + 9;
+    return 'neutral-timeout';
+  }
+  if (s.startsWith('missing"}', p8)) {
+    scanPos = p8 + 9;
+    return 'neutral-missing';
+  }
+  if (s.startsWith('invalid"}', p8)) {
+    scanPos = p8 + 9;
+    return 'neutral-invalid';
+  }
+  if (s.startsWith('disabled"}', p8)) {
+    scanPos = p8 + 10;
+    return 'neutral-disabled';
+  }
+  if (s.startsWith('crashed"}', p8)) {
+    scanPos = p8 + 9;
+    return 'neutral-crashed';
+  }
+  if (s.startsWith('unassigned"}', p8)) {
+    scanPos = p8 + 12;
+    return 'neutral-unassigned';
+  }
+  return null;
+}
+
+// Fast single-pass strict scanner for canonical serialized tapes produced by serializeTape().
+// Enforces exact JSON grammar, canonical key order, no leading zeros / -0 / floats / extra keys,
+// strict seat/frame/generation/pad/source/neutral invariants, and control limits.
+// Returns null on ANY non-canonical syntax or validation mismatch so parseTape() falls back to
+// JSON.parse() + the full validator for exact error classes, messages, and reordered/pretty JSON.
+function parseTapeFast(json: string, controls: ControlLimits): BotInputTape | null {
+  const len = json.length;
+  if (!json.startsWith('{"version":1,"tracks":[')) return null;
+  scanPos = 23;
+  const buttonMask = controls.buttonMask;
+  const stickMin = controls.stickMin;
+  const stickMax = controls.stickMax;
+  const cStickMin = controls.cStickMin;
+  const cStickMax = controls.cStickMax;
+
+  let seenSeatMask = 0;
+  let prevSeat = -1;
+  let sorted = true;
+  const tracks: SeatInputTrack[] = [];
+
+  if (scanPos < len && json.charCodeAt(scanPos) !== 93 /* ']' */) {
+    while (true) {
+      if (!json.startsWith('{"seat":', scanPos)) return null;
+      scanPos += 8;
+      const seatCode = json.charCodeAt(scanPos++) - 48;
+      if (seatCode < 0 || seatCode > 3 || (seenSeatMask & (1 << seatCode)) !== 0) return null;
+      const seat = seatCode as Slot;
+      seenSeatMask |= 1 << seat;
+      if (seat < prevSeat) sorted = false;
+      prevSeat = seat;
+
+      if (!json.startsWith(',"firstFrame":', scanPos)) return null;
+      scanPos += 14;
+      const firstFrame = scanUint(json, len);
+      if (firstFrame < 0 || !json.startsWith(',"lastFrame":', scanPos)) return null;
+      scanPos += 13;
+      const lastFrame = scanUint(json, len);
+      if (lastFrame < firstFrame || !json.startsWith(',"changes":[', scanPos)) return null;
+      scanPos += 12;
+      if (scanPos >= len || json.charCodeAt(scanPos) === 93) return null;
+
+      const changes: RecordedInput[] = [];
+      let prevFrame = -1;
+      const entryHead = SEAT_ENTRY_HEADS[seat];
+
+      while (true) {
+        if (!json.startsWith(entryHead, scanPos)) return null;
+        scanPos += 18;
+        const frame = scanUint(json, len);
+        if (frame <= prevFrame || frame < firstFrame || frame > lastFrame) return null;
+        if (changes.length === 0 && frame !== firstFrame) return null;
+        if (!json.startsWith(',"generation":', scanPos)) return null;
+        scanPos += 14;
+        const generation = scanUint(json, len);
+        if (generation < 0 || !json.startsWith(',"pad":{"buttons":', scanPos)) return null;
+        scanPos += 18;
+        const buttons = scanUint(json, len);
+        if (buttons < 0 || buttons > 0xffffffff || ((buttons & buttonMask) >>> 0) !== (buttons >>> 0)) return null;
+        if (!json.startsWith(',"lx":', scanPos)) return null;
+        scanPos += 6;
+        const lx = scanAxis(json, len);
+        if (lx < stickMin || lx > stickMax) return null;
+
+        let ly = 0;
+        let cx = 0;
+        let cy = 0;
+        if (json.startsWith(',"ly":0,"cx":0,"cy":0},"source":"', scanPos)) {
+          scanPos += 33;
+        } else {
+          if (!json.startsWith(',"ly":', scanPos)) return null;
+          scanPos += 6;
+          ly = scanAxis(json, len);
+          if (ly < stickMin || ly > stickMax) return null;
+          if (json.startsWith(',"cx":0,"cy":0},"source":"', scanPos)) {
+            scanPos += 26;
+          } else {
+            if (!json.startsWith(',"cx":', scanPos)) return null;
+            scanPos += 6;
+            cx = scanAxis(json, len);
+            if (cx < cStickMin || cx > cStickMax) return null;
+            if (json.startsWith(',"cy":0},"source":"', scanPos)) {
+              scanPos += 19;
+            } else {
+              if (!json.startsWith(',"cy":', scanPos)) return null;
+              scanPos += 6;
+              cy = scanAxis(json, len);
+              if (cy < cStickMin || cy > cStickMax) return null;
+              if (!json.startsWith('},"source":"', scanPos)) return null;
+              scanPos += 12;
+            }
+          }
+        }
+
+        let source: InputSource;
+        if (json.startsWith('bot"}', scanPos)) {
+          source = 'bot';
+          scanPos += 5;
+        } else {
+          if (buttons !== 0 || lx !== 0 || ly !== 0 || cx !== 0 || cy !== 0) return null;
+          const neutralSource = scanNeutralSource(json, scanPos);
+          if (neutralSource === null) return null;
+          source = neutralSource;
+        }
+
+        const pad = freezeIntPadValues(buttons, lx, ly, cx, cy);
+        prevFrame = frame;
+        changes.push(Object.freeze({ seat, frame, generation, pad, source }));
+
+        const sep = json.charCodeAt(scanPos++);
+        if (sep === 44 /* ',' */) continue;
+        if (sep === 93 /* ']' */) break;
+        return null;
+      }
+
+      if (json.charCodeAt(scanPos++) !== 125 /* '}' */) return null;
+      tracks.push(Object.freeze({ seat, firstFrame, lastFrame, changes: Object.freeze(changes) }));
+
+      const tsep = json.charCodeAt(scanPos);
+      if (tsep === 44 /* ',' */) {
+        scanPos += 1;
+        continue;
+      }
+      if (tsep === 93 /* ']' */) break;
+      return null;
+    }
+  }
+
+  if (scanPos + 2 !== len || json.charCodeAt(scanPos) !== 93 || json.charCodeAt(scanPos + 1) !== 125) return null;
+  if (!sorted) tracks.sort((a, b) => a.seat - b.seat);
+  return Object.freeze({ version: PROTOCOL_VERSION, tracks: Object.freeze(tracks) });
+}
 
 // Fast validator for freshly JSON.parse()'d pad objects (guaranteed plain own data properties).
 function validateParsedPad(raw: unknown, controls: ControlLimits): Readonly<PadInput> {
@@ -106,13 +335,17 @@ function validateParsedPad(raw: unknown, controls: ControlLimits): Readonly<PadI
   const ly = rec.ly;
   const cx = rec.cx;
   const cy = rec.cy;
+  let keyCount = 0;
+  for (const k in rec) {
+    if (Object.hasOwn(rec, k)) keyCount++;
+  }
   if (
+    keyCount !== 5 ||
     !Object.hasOwn(rec, 'buttons') ||
     !Object.hasOwn(rec, 'lx') ||
     !Object.hasOwn(rec, 'ly') ||
     !Object.hasOwn(rec, 'cx') ||
-    !Object.hasOwn(rec, 'cy') ||
-    Object.keys(rec).length !== 5
+    !Object.hasOwn(rec, 'cy')
   ) {
     throw new RangeError('Invalid recorded pad: pad must contain exactly buttons, lx, ly, cx, cy');
   }
@@ -161,6 +394,8 @@ export function parseTape(json: string, controls: ControlLimits = TAPE_LIMITS): 
   if (typeof json !== 'string' || json.length === 0 || json.length > MAX_TAPE_JSON_BYTES) {
     throw new RangeError('Invalid tape JSON size');
   }
+  const fast = parseTapeFast(json, controls);
+  if (fast !== null) return fast;
   const raw: unknown = JSON.parse(json);
   if (typeof raw !== 'object' || raw === null || Array.isArray(raw)) {
     throw new TypeError('Tape must be an object');
@@ -306,7 +541,7 @@ export function createReplayController(tape: BotInputTape): ReplayController {
       return lookupChange(track, frame)?.pad ?? NEUTRAL_PAD;
     },
     padsForFrame(frame: number): Partial<Record<Slot, Readonly<PadInput>>> {
-      if (!isFrameIndex(frame)) return {};
+      if (!((frame | 0) === frame ? frame >= 0 : isFrameIndex(frame))) return {};
       if (hasAllFour) {
         const e0 =
           frame >= t0.curFrame && frame < t0.nextFrame && frame <= t0.lastFrame ? t0.curEntry : lookupChange(t0, frame);

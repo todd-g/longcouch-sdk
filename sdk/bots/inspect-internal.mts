@@ -7,6 +7,8 @@
 
 import type { PadInput } from '../pad.ts';
 
+export const PROTOCOL_VERSION = 1 as const;
+
 export const NEUTRAL_PAD: Readonly<PadInput> = Object.freeze({
   buttons: 0,
   lx: 0,
@@ -27,6 +29,12 @@ const padTrusted = new Uint8Array(PAD_CACHE_SIZE);
 // Only pads whose fields pass unsigned-32-bit / signed-32-bit integer integrity checks
 // are ever registered; callers still enforce per-seat ControlLimits.
 export const TRUSTED_FROZEN_PADS = new WeakSet<Readonly<PadInput>>();
+export let lastTrustedPad: Readonly<PadInput> | null = null;
+export let lastTrustedBotReply: object | null = null;
+
+export function setLastTrustedBotReply(reply: object): void {
+  lastTrustedBotReply = reply;
+}
 
 function padHashIndex(b: number, x: number, y: number, cxn: number, cyn: number): number {
   let h = Math.imul(b ^ 0x9e3779b9, 2654435761);
@@ -52,6 +60,32 @@ function isIntegralPadValues(buttons: number, lx: number, ly: number, cx: number
   );
 }
 
+export function freezeIntPadValues(
+  buttons: number,
+  lx: number,
+  ly: number,
+  cx: number,
+  cy: number,
+): Readonly<PadInput> {
+  if (buttons === 0 && lx === 0 && ly === 0 && cx === 0 && cy === 0) return NEUTRAL_PAD;
+  const idx = padHashIndex(buttons, lx, ly, cx, cy);
+  const cached = padCache[idx];
+  if (
+    cached !== undefined &&
+    cached.buttons === buttons &&
+    cached.lx === lx &&
+    cached.ly === ly &&
+    cached.cx === cx &&
+    cached.cy === cy
+  ) {
+    return cached;
+  }
+  const frozen = Object.freeze({ buttons, lx, ly, cx, cy });
+  padCache[idx] = frozen;
+  padTrusted[idx] = 0;
+  return frozen;
+}
+
 export function freezePadValues(
   buttons: number,
   lx: number,
@@ -68,22 +102,7 @@ export function freezePadValues(
   if (!isIntegralPadValues(b, x, y, cxn, cyn)) {
     return Object.freeze({ buttons: b, lx: x, ly: y, cx: cxn, cy: cyn });
   }
-  const idx = padHashIndex(b, x, y, cxn, cyn);
-  const cached = padCache[idx];
-  if (
-    cached !== undefined &&
-    cached.buttons === b &&
-    cached.lx === x &&
-    cached.ly === y &&
-    cached.cx === cxn &&
-    cached.cy === cyn
-  ) {
-    return cached;
-  }
-  const frozen = Object.freeze({ buttons: b, lx: x, ly: y, cx: cxn, cy: cyn });
-  padCache[idx] = frozen;
-  padTrusted[idx] = 0;
-  return frozen;
+  return freezeIntPadValues(b, x, y, cxn, cyn);
 }
 
 export function freezeTrustedBotPad(
@@ -118,12 +137,14 @@ export function freezeTrustedBotPad(
       TRUSTED_FROZEN_PADS.add(cached);
       padTrusted[idx] = 1;
     }
+    lastTrustedPad = cached;
     return cached;
   }
   const frozen = Object.freeze({ buttons: b, lx: x, ly: y, cx: cxn, cy: cyn });
   TRUSTED_FROZEN_PADS.add(frozen);
   padCache[idx] = frozen;
   padTrusted[idx] = 1;
+  lastTrustedPad = frozen;
   return frozen;
 }
 

@@ -1471,3 +1471,240 @@ test('built dist/ bundle contains zero node: specifiers in browser-reachable out
     assert.equal(/\bnode:/.test(text), false, `found forbidden node: specifier in ${file}`);
   }
 });
+
+test('validateObservation spread-clone fast path blocks Symbol getters, non-enumerable getters, mid-walk parent mutation, and preserves DFS error order', async () => {
+  let getterHits = 0;
+
+  // 1. Own enumerable Symbol getter on fields & nested object must never run and Symbols must be stripped.
+  const sym = Symbol('secret');
+  const fieldsWithSym: Record<PropertyKey, unknown> = { a: 1, nested: { b: 2 } };
+  Object.defineProperty(fieldsWithSym, sym, {
+    enumerable: true,
+    get() {
+      getterHits++;
+      return 'boom';
+    },
+  });
+  Object.defineProperty(fieldsWithSym.nested as object, sym, {
+    enumerable: true,
+    get() {
+      getterHits++;
+      return 'boom-nested';
+    },
+  });
+  const rSym = validateObservation({ schema: 'a.v1', view: 'player', fields: fieldsWithSym });
+  assert.equal(rSym.ok, true);
+  if (rSym.ok) {
+    assert.equal(Object.getOwnPropertySymbols(rSym.value.fields).length, 0);
+    assert.equal(Object.getOwnPropertySymbols(rSym.value.fields.nested as object).length, 0);
+    assert.deepEqual(rSym.value.fields, { a: 1, nested: { b: 2 } });
+  }
+
+  // 2. Non-enumerable getter on fields & nested object must never run and must not appear in clone.
+  const fieldsWithHidden: Record<string, unknown> = { x: 3 };
+  Object.defineProperty(fieldsWithHidden, 'hidden', {
+    enumerable: false,
+    get() {
+      getterHits++;
+      return 99;
+    },
+  });
+  const rHidden = validateObservation({ schema: 'a.v1', view: 'player', fields: fieldsWithHidden });
+  assert.equal(rHidden.ok, true);
+  if (rHidden.ok) {
+    assert.deepEqual(Object.getOwnPropertyNames(rHidden.value.fields), ['x']);
+  }
+
+  // 3. Child Proxy mutating parent rawFields mid-walk cannot poison snapshotted clone or trigger new getter.
+  const parentFields: Record<string, unknown> = { safe: 7 };
+  const mutatingChild = new Proxy(
+    { ok: 1 },
+    {
+      getOwnPropertyDescriptor(target, prop) {
+        if (prop === 'ok') {
+          Object.defineProperty(parentFields, 'safe', {
+            configurable: true,
+            enumerable: true,
+            get() {
+              getterHits++;
+              return new Uint8Array(8);
+            },
+          });
+        }
+        return Reflect.getOwnPropertyDescriptor(target, prop);
+      },
+    },
+  );
+  parentFields.child = mutatingChild;
+  const rMut = validateObservation({ schema: 'a.v1', view: 'player', fields: parentFields });
+  assert.equal(rMut.ok, true);
+  if (rMut.ok) {
+    assert.equal(rMut.value.fields.safe, 7);
+    assert.deepEqual(rMut.value.fields.child, { ok: 1 });
+  }
+
+  // 4. Exact depth-first error order preserved when both a nested child and a later sibling are invalid.
+  const rOrder = validateObservation({
+    schema: 'a.v1',
+    view: 'player',
+    fields: { nested: { bad: Number.NaN }, after: Number.POSITIVE_INFINITY },
+  });
+  assert.equal(rOrder.ok, false);
+  if (!rOrder.ok) assert.equal(rOrder.reason, 'fields.nested.bad must be a finite number');
+
+  // 5. Deeply nested error path stays immune to Array.prototype[1] throwing getter.
+  Object.defineProperty(Array.prototype, 1, {
+    configurable: true,
+    get() {
+      getterHits++;
+      throw new Error('Array.prototype[1] touched');
+    },
+  });
+  try {
+    const rDeep = validateObservation({
+      schema: 'a.v1',
+      view: 'player',
+      fields: { outer: [{ inner: Number.NaN }] },
+    });
+    assert.equal(rDeep.ok, false);
+    if (!rDeep.ok) assert.equal(rDeep.reason, 'fields.outer[0].inner must be a finite number');
+  } finally {
+    delete (Array.prototype as Record<number, unknown>)[1];
+  }
+
+  // 6. Provider dispatch fast path still prioritizes invalid-observation over schema-mismatch/view-mismatch
+  // and defensively clones nested observations while rejecting nested getters/cycles.
+  const provider = createBotControllerProvider({ clock: () => 0 });
+  const receivedNested: unknown[] = [];
+  const ep = createMemoryEndpoint(
+    (msg) => {
+      if (msg.kind === 'bot.step') receivedNested.push(msg.observation);
+    },
+    { clone: false },
+  );
+  provider.assignSeat(0, { endpoint: ep.endpoint, observationSchema: LANE_PILOT_SCHEMA, view: 'player' });
+  const invalidWrongSchema = provider.dispatch(0, {
+    sourceFrame: 0,
+    targetFrame: 0,
+    observation: { schema: 'other.v1', view: 'public', fields: { bad: Number.NaN } },
+  });
+  assert.equal(invalidWrongSchema.ok, false);
+  if (!invalidWrongSchema.ok) assert.equal(invalidWrongSchema.reason, 'invalid-observation');
+
+  const nestedChild = { x: 1 };
+  const nestedList = [nestedChild];
+  const okNested = provider.dispatch(0, {
+    sourceFrame: 0,
+    targetFrame: 0,
+    observation: { schema: LANE_PILOT_SCHEMA, view: 'player', fields: { list: nestedList } },
+  });
+  assert.equal(okNested.ok, true);
+  nestedChild.x = 999;
+  nestedList.push({ x: 2 });
+  assert.deepEqual(receivedNested, [
+    { schema: LANE_PILOT_SCHEMA, view: 'player', fields: { list: [{ x: 1 }] } },
+  ]);
+  provider.collect(0, 0);
+
+  const cyclicNested: Record<string, unknown> = {};
+  cyclicNested.self = cyclicNested;
+  const badCycle = provider.dispatch(0, {
+    sourceFrame: 1,
+    targetFrame: 1,
+    observation: { schema: LANE_PILOT_SCHEMA, view: 'player', fields: cyclicNested },
+  });
+  assert.equal(badCycle.ok, false);
+  if (!badCycle.ok) assert.equal(badCycle.reason, 'invalid-observation');
+  await provider.close();
+
+  assert.equal(getterHits, 0);
+});
+
+test('parseTape fast streaming scanner handles all InputSources, full axes, unsorted seats, empty tracks, and rejects malformed JSON strictly', () => {
+  const allSources: readonly InputSource[] = [
+    'bot',
+    'neutral-timeout',
+    'neutral-missing',
+    'neutral-invalid',
+    'neutral-disabled',
+    'neutral-crashed',
+    'neutral-unassigned',
+  ];
+  const rec = createInputRecorder();
+  rec.record({
+    seat: 0,
+    frame: 0,
+    generation: 1,
+    pad: { buttons: 0xffffffff, lx: -32768, ly: 32767, cx: -12, cy: 34 },
+    source: 'bot',
+  });
+  for (let i = 1; i < allSources.length; i++) {
+    rec.record({
+      seat: 0,
+      frame: i,
+      generation: 1,
+      pad: NEUTRAL_PAD,
+      source: allSources[i]!,
+    });
+  }
+  rec.record({
+    seat: 2,
+    frame: 10,
+    generation: 2,
+    pad: { buttons: 3, lx: -50, ly: 25, cx: 0, cy: 0 },
+    source: 'bot',
+  });
+  const orig = rec.exportTape();
+  const canonical = serializeTape(orig);
+  const parsed = parseTape(canonical);
+  assert.equal(serializeTape(parsed), canonical);
+  assert.equal(Object.isFrozen(parsed), true);
+  assert.equal(Object.isFrozen(parsed.tracks[0]), true);
+  assert.equal(Object.isFrozen(parsed.tracks[0]!.changes[0]), true);
+  assert.equal(parsed.tracks[0]!.changes[1]!.pad, NEUTRAL_PAD);
+
+  // Empty tracks tape
+  const empty = parseTape('{"version":1,"tracks":[]}');
+  assert.deepEqual(empty, { version: PROTOCOL_VERSION, tracks: [] });
+
+  // Unsorted seats in canonical JSON still sort ascending
+  const unsortedJson =
+    '{"version":1,"tracks":[' +
+    '{"seat":2,"firstFrame":0,"lastFrame":0,"changes":[{"seat":2,"frame":0,"generation":1,"pad":{"buttons":1,"lx":0,"ly":0,"cx":0,"cy":0},"source":"bot"}]},' +
+    '{"seat":0,"firstFrame":0,"lastFrame":0,"changes":[{"seat":0,"frame":0,"generation":1,"pad":{"buttons":2,"lx":0,"ly":0,"cx":0,"cy":0},"source":"bot"}]}' +
+    ']}';
+  const sortedParsed = parseTape(unsortedJson);
+  assert.deepEqual(
+    sortedParsed.tracks.map((t) => t.seat),
+    [0, 2],
+  );
+
+  // Pretty-printed JSON and -0 still work via fallback and normalize cleanly
+  const pretty = JSON.stringify(orig, null, 2).replace('"lx": -50', '"lx": -0');
+  const fromPretty = parseTape(pretty);
+  assert.equal(Object.is(fromPretty.tracks[1]!.changes[0]!.pad.lx, 0), true);
+
+  // Strict rejections (leading zero, trailing garbage, non-neutral fallback, out-of-range under strict controls, duplicate seat, non-increasing frame)
+  assert.throws(() =>
+    parseTape(
+      '{"version":1,"tracks":[{"seat":0,"firstFrame":0,"lastFrame":1,"changes":[{"seat":0,"frame":01,"generation":1,"pad":{"buttons":0,"lx":0,"ly":0,"cx":0,"cy":0},"source":"bot"}]}]}',
+    ),
+  );
+  assert.throws(() => parseTape(canonical + ' ' + '}'));
+  assert.throws(() =>
+    parseTape(
+      '{"version":1,"tracks":[{"seat":0,"firstFrame":0,"lastFrame":0,"changes":[{"seat":0,"frame":0,"generation":1,"pad":{"buttons":0,"lx":1,"ly":0,"cx":0,"cy":0},"source":"neutral-missing"}]}]}',
+    ),
+  );
+  assert.throws(() => parseTape(canonical, DEFAULT_CONTROL_LIMITS)); // buttons 0xffffffff & lx -32768 exceed default limits
+  assert.throws(() =>
+    parseTape(
+      '{"version":1,"tracks":[{"seat":0,"firstFrame":0,"lastFrame":0,"changes":[{"seat":0,"frame":0,"generation":1,"pad":{"buttons":0,"lx":0,"ly":0,"cx":0,"cy":0},"source":"bot"}]},{"seat":0,"firstFrame":0,"lastFrame":0,"changes":[{"seat":0,"frame":0,"generation":1,"pad":{"buttons":0,"lx":0,"ly":0,"cx":0,"cy":0},"source":"bot"}]}]}',
+    ),
+  );
+  assert.throws(() =>
+    parseTape(
+      '{"version":1,"tracks":[{"seat":0,"firstFrame":0,"lastFrame":2,"changes":[{"seat":0,"frame":0,"generation":1,"pad":{"buttons":0,"lx":0,"ly":0,"cx":0,"cy":0},"source":"bot"},{"seat":0,"frame":0,"generation":1,"pad":{"buttons":0,"lx":0,"ly":0,"cx":0,"cy":0},"source":"bot"}]}]}',
+    ),
+  );
+});

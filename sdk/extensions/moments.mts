@@ -211,17 +211,12 @@ function cleanText(value: unknown): string | null {
     const last = value.charCodeAt(len - 1);
     if (first > 0x20 && first <= 0x7e && last > 0x20 && last <= 0x7e) {
       let clean = true;
-      let prevSpace = false;
       for (let i = 1; i < len - 1; i++) {
         const c = value.charCodeAt(i);
-        if (c > 0x20 && c <= 0x7e) {
-          prevSpace = false;
-        } else if (c === 0x20 && !prevSpace) {
-          prevSpace = true;
-        } else {
-          clean = false;
-          break;
-        }
+        if (c > 0x20 && c <= 0x7e) continue;
+        if (c === 0x20 && value.charCodeAt(i - 1) !== 0x20) continue;
+        clean = false;
+        break;
       }
       if (clean) return value;
     }
@@ -375,7 +370,10 @@ export function cleanCardAsk(
     const length: unknown = rawShow.length;
     if (typeof length !== 'number' || (length | 0) !== length || length < 1 || length > CARD_MAX_FACES) return null;
     let seatMask = 0;
-    const show: Array<Readonly<{ seat: number; source: 'snap'; label: string | null }>> = new Array(length);
+    let f0: Readonly<{ seat: number; source: 'snap'; label: string | null }> | undefined;
+    let f1: Readonly<{ seat: number; source: 'snap'; label: string | null }> | undefined;
+    let f2: Readonly<{ seat: number; source: 'snap'; label: string | null }> | undefined;
+    let f3: Readonly<{ seat: number; source: 'snap'; label: string | null }> | undefined;
     for (let i = 0; i < length; i++) {
       const face: unknown = rawShow[i];
       if (!isRecord(face)) return null;
@@ -396,8 +394,20 @@ export function cleanCardAsk(
         label = clean.length <= CARD_LABEL_LEN ? clean : cutText(clean, CARD_LABEL_LEN).trimEnd();
         if (!label) return null;
       }
-      show[i] = Object.freeze({ seat, source: 'snap' as const, label });
+      const frozenFace = Object.freeze({ seat, source: 'snap' as const, label });
+      if (i === 0) f0 = frozenFace;
+      else if (i === 1) f1 = frozenFace;
+      else if (i === 2) f2 = frozenFace;
+      else f3 = frozenFace;
     }
+    const show =
+      length === 1
+        ? Object.freeze([f0!])
+        : length === 2
+          ? Object.freeze([f0!, f1!])
+          : length === 3
+            ? Object.freeze([f0!, f1!, f2!])
+            : Object.freeze([f0!, f1!, f2!, f3!]);
 
     let words = '';
     if (rawWords !== undefined) {
@@ -425,7 +435,7 @@ export function cleanCardAsk(
     }
     return {
       over,
-      show: Object.freeze(show),
+      show,
       words,
       missing: 'black',
       until,
@@ -461,10 +471,9 @@ export function createMomentPlugins(options: MomentPluginHostOptions) {
   } = options;
 
   const plugins = new Map<string, PluginEntry>();
-  // Immutable snapshot rebuilt only when plugins are registered or retired,
-  // preserving iteration-snapshot semantics with zero per-moment array copies.
+  // Immutable snapshot rebuilt eagerly on register/retire (rare),
+  // preserving iteration-snapshot semantics with zero per-moment checks or copies.
   let pluginSnapshot: readonly PluginEntry[] = [];
-  let snapshotDirty = false;
   let closed = false;
   let lastSeq = 0;
   let roundStart = -1;
@@ -472,14 +481,6 @@ export function createMomentPlugins(options: MomentPluginHostOptions) {
   let faults = 0;
   let delivered = 0;
   let actions = 0;
-
-  function getPluginSnapshot(): readonly PluginEntry[] {
-    if (snapshotDirty) {
-      pluginSnapshot = Array.from(plugins.values());
-      snapshotDirty = false;
-    }
-    return pluginSnapshot;
-  }
 
   function resolveLabel(port: number | null, frame: number): string | null {
     if (port === null) return null;
@@ -496,7 +497,7 @@ export function createMomentPlugins(options: MomentPluginHostOptions) {
     if (!entry) return;
     entry.alive = false;
     plugins.delete(id);
-    snapshotDirty = true;
+    pluginSnapshot = Array.from(plugins.values());
     safeCall(() => entry.plugin.close?.());
     safeCall(() => onRetire?.(id));
   }
@@ -509,7 +510,7 @@ export function createMomentPlugins(options: MomentPluginHostOptions) {
     if (plugins.has(plugin.id)) retire(plugin.id);
     const entry: PluginEntry = { id: plugin.id, plugin, alive: true };
     plugins.set(plugin.id, entry);
-    snapshotDirty = true;
+    pluginSnapshot = Array.from(plugins.values());
     if (roundStart >= 0 && plugin.onRoundStart) {
       try {
         plugin.onRoundStart(roundStart);
@@ -563,7 +564,7 @@ export function createMomentPlugins(options: MomentPluginHostOptions) {
     if (msgRoundStart > roundStart) {
       roundStart = msgRoundStart;
       roundIdStr = String(roundStart);
-      const entries = getPluginSnapshot();
+      const entries = pluginSnapshot;
       for (let i = 0; i < entries.length; i++) {
         const entry = entries[i]!;
         if (!entry.plugin.onRoundStart) continue;
@@ -611,7 +612,7 @@ export function createMomentPlugins(options: MomentPluginHostOptions) {
       } catch {}
     }
 
-    const entries = getPluginSnapshot();
+    const entries = pluginSnapshot;
     if (!live) {
       for (let i = 0; i < entries.length; i++) {
         const entry = entries[i]!;

@@ -221,9 +221,7 @@ export function createInternalInputRecorder(): InternalBotInputRecorder {
   }
 
   return {
-    recordTrusted(seat, frame, generation, pad, source) {
-      return appendTrusted(seat, frame, generation, pad, source);
-    },
+    recordTrusted: appendTrusted,
 
     hasTrusted(seat, frame) {
       const track = tracks[seat]!;
@@ -239,9 +237,9 @@ export function createInternalInputRecorder(): InternalBotInputRecorder {
 
     record(entry: RecordedInput): RecordedInput {
       const seat = entry.seat;
-      if (!isSlot(seat)) throw new RangeError(`Invalid seat: ${String(seat)}`);
+      if (seat !== 0 && seat !== 1 && seat !== 2 && seat !== 3) throw new RangeError(`Invalid seat: ${String(seat)}`);
       const frame = entry.frame;
-      if (!isFrameIndex(frame)) throw new RangeError(`Invalid frame: ${String(frame)}`);
+      if (!((frame | 0) === frame ? frame >= 0 : isFrameIndex(frame))) throw new RangeError(`Invalid frame: ${String(frame)}`);
       const generation = entry.generation;
       if (!((generation | 0) === generation ? generation >= 0 : Number.isSafeInteger(generation) && generation >= 0)) {
         throw new RangeError(`Invalid generation: ${String(generation)}`);

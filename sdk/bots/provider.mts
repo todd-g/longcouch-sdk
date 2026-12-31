@@ -41,8 +41,10 @@ import {
 import {
   UNMATCHED_BOT_INPUT,
   extractMatchingBotInputRawPad,
+  validateObservationDirect,
   validatePadDirect,
 } from './protocol-internal.mts';
+import { lastTrustedBotReply } from './inspect-internal.mts';
 import { createInternalInputRecorder, type InternalBotInputRecorder } from './recorder-core.mts';
 
 export type SeatStatus = 'unassigned' | 'active' | 'disabled' | 'crashed';
@@ -205,6 +207,7 @@ interface MutableSeatState {
   botMode: BotMode | null;
   playerViewOnly: boolean | null;
   pending: PendingDecision | null;
+  pendingPool: PendingDecision | null;
   consecutiveTimeouts: number;
   consecutiveInvalid: number;
   disabledReason: string | null;
@@ -297,6 +300,7 @@ export function createBotControllerProvider(options: BotProviderOptions = {}): B
       botMode: null,
       playerViewOnly: null,
       pending: null,
+      pendingPool: null,
       consecutiveTimeouts: 0,
       consecutiveInvalid: 0,
       disabledReason: null,
@@ -333,6 +337,25 @@ export function createBotControllerProvider(options: BotProviderOptions = {}): B
   }
 
   function collectSeatUnrecorded(seat: Slot, state: MutableSeatState, targetFrame: number): FrameDecision {
+    const pending = state.pending;
+    if (
+      state.status === 'active' &&
+      pending !== null &&
+      pending.targetFrame === targetFrame &&
+      pending.accepted !== null
+    ) {
+      const generation = state.generation;
+      const accepted = pending.accepted;
+      state.pending = null;
+      pending.accepted = null;
+      pending.rejectedReason = null;
+      state.pendingPool = pending;
+      state.consecutiveTimeouts = 0;
+      state.consecutiveInvalid = 0;
+      state.stats.accepted += 1;
+      if (state.waiters !== null && state.waiters.size > 0) notifyWaiters(state);
+      return commitDecision(seat, targetFrame, accepted, 'bot', generation);
+    }
     if (state.status !== 'active') {
       if (state.status === 'unassigned') {
         return commitDecision(seat, targetFrame, NEUTRAL_PAD, 'neutral-unassigned', state.generation);
@@ -343,7 +366,6 @@ export function createBotControllerProvider(options: BotProviderOptions = {}): B
       return commitDecision(seat, targetFrame, NEUTRAL_PAD, 'neutral-crashed', state.generation);
     }
 
-    const pending = state.pending;
     if (!pending || pending.targetFrame > targetFrame) {
       return commitDecision(seat, targetFrame, NEUTRAL_PAD, 'neutral-missing', state.generation);
     }
@@ -353,6 +375,9 @@ export function createBotControllerProvider(options: BotProviderOptions = {}): B
     const pendingAccepted = pending.accepted;
     const pendingRejectedReason = pending.rejectedReason;
     state.pending = null;
+    pending.accepted = null;
+    pending.rejectedReason = null;
+    state.pendingPool = pending;
     notifyWaiters(state);
 
     if (pendingTargetFrame < targetFrame) {
@@ -695,10 +720,26 @@ export function createBotControllerProvider(options: BotProviderOptions = {}): B
               if (pending !== null && pending.accepted === null && pending.rejectedReason === null && !pending.late) {
                 let rawPad: unknown = UNMATCHED_BOT_INPUT;
                 let readFailed = false;
-                try {
-                  rawPad = extractMatchingBotInputRawPad(message, state.seat, boundGeneration, pending.targetFrame);
-                } catch {
-                  readFailed = true;
+                if (message === lastTrustedBotReply && message !== null) {
+                  const r = message as {
+                    readonly seat: Slot;
+                    readonly generation: number;
+                    readonly targetFrame: number;
+                    readonly pad: Readonly<PadInput>;
+                  };
+                  if (
+                    r.seat === state.seat &&
+                    r.generation === boundGeneration &&
+                    r.targetFrame === pending.targetFrame
+                  ) {
+                    rawPad = r.pad;
+                  }
+                } else {
+                  try {
+                    rawPad = extractMatchingBotInputRawPad(message, state.seat, boundGeneration, pending.targetFrame);
+                  } catch {
+                    readFailed = true;
+                  }
                 }
                 if (readFailed) {
                   handleBotMessage(state, boundGeneration, boundEndpoint, {
@@ -810,11 +851,15 @@ export function createBotControllerProvider(options: BotProviderOptions = {}): B
       if (state.status !== 'active') {
         return { ok: false, seat, reason: state.status };
       }
-      if (
-        !isFrameIndex(request.sourceFrame) ||
-        !isFrameIndex(request.targetFrame) ||
-        request.targetFrame < request.sourceFrame
-      ) {
+      const sourceFrame = request.sourceFrame;
+      const targetFrame = request.targetFrame;
+      const validFrames =
+        typeof sourceFrame === 'number' &&
+        typeof targetFrame === 'number' &&
+        ((sourceFrame | 0) === sourceFrame ? sourceFrame >= 0 : isFrameIndex(sourceFrame)) &&
+        ((targetFrame | 0) === targetFrame ? targetFrame >= 0 : isFrameIndex(targetFrame)) &&
+        targetFrame >= sourceFrame;
+      if (!validFrames) {
         return { ok: false, seat, reason: 'invalid-frame' };
       }
 
@@ -825,8 +870,8 @@ export function createBotControllerProvider(options: BotProviderOptions = {}): B
 
       if (
         internalRecorder !== null
-          ? internalRecorder.hasTrusted(seat, request.targetFrame)
-          : recorder.has(seat, request.targetFrame)
+          ? internalRecorder.hasTrusted(seat, targetFrame)
+          : recorder.has(seat, targetFrame)
       ) {
         return { ok: false, seat, reason: 'already-recorded' };
       }
@@ -835,15 +880,22 @@ export function createBotControllerProvider(options: BotProviderOptions = {}): B
         return { ok: false, seat, reason: 'pending-exists' };
       }
 
-      const validated = validateObservation(request.observation, bounds);
-      if (!validated.ok) {
-        return { ok: false, seat, reason: 'invalid-observation', detail: validated.reason };
-      }
-      if (validated.value.schema !== state.observationSchema) {
-        return { ok: false, seat, reason: 'schema-mismatch' };
-      }
-      if (validated.value.view !== state.view) {
-        return { ok: false, seat, reason: 'view-mismatch' };
+      let obs =
+        state.observationSchema !== null
+          ? validateObservationDirect(request.observation, state.observationSchema, state.view, bounds)
+          : null;
+      if (obs === null) {
+        const validated = validateObservation(request.observation, bounds);
+        if (!validated.ok) {
+          return { ok: false, seat, reason: 'invalid-observation', detail: validated.reason };
+        }
+        if (validated.value.schema !== state.observationSchema) {
+          return { ok: false, seat, reason: 'schema-mismatch' };
+        }
+        if (validated.value.view !== state.view) {
+          return { ok: false, seat, reason: 'view-mismatch' };
+        }
+        obs = validated.value;
       }
 
       const endpoint = state.endpoint;
@@ -853,16 +905,30 @@ export function createBotControllerProvider(options: BotProviderOptions = {}): B
       const deadlineAt = sentAt + deadlineMs;
       const boundGeneration = state.generation;
       // A synchronous endpoint can reassign this seat while its reply is being decoded.
-      // Keep the old callback's decision separate from the next dispatch.
-      state.pending = {
-        sourceFrame: request.sourceFrame,
-        targetFrame: request.targetFrame,
-        sentAt,
-        deadlineAt,
-        accepted: null,
-        rejectedReason: null,
-        late: false,
-      };
+      // detachEndpoint drops state.pending without returning it to pendingPool so an old
+      // callback's decision always stays separate from the next generation's dispatch.
+      const pooled = state.pendingPool;
+      if (pooled !== null) {
+        state.pendingPool = null;
+        pooled.sourceFrame = sourceFrame;
+        pooled.targetFrame = targetFrame;
+        pooled.sentAt = sentAt;
+        pooled.deadlineAt = deadlineAt;
+        pooled.accepted = null;
+        pooled.rejectedReason = null;
+        pooled.late = false;
+        state.pending = pooled;
+      } else {
+        state.pending = {
+          sourceFrame,
+          targetFrame,
+          sentAt,
+          deadlineAt,
+          accepted: null,
+          rejectedReason: null,
+          late: false,
+        };
+      }
       state.stats.dispatched += 1;
 
       try {
@@ -871,11 +937,11 @@ export function createBotControllerProvider(options: BotProviderOptions = {}): B
           kind: 'bot.step',
           seat,
           generation: boundGeneration,
-          sourceFrame: request.sourceFrame,
-          targetFrame: request.targetFrame,
+          sourceFrame,
+          targetFrame,
           deadlineMs,
           controls: state.controls,
-          observation: validated.value,
+          observation: obs,
         });
       } catch {
         handleBotCrash(state, boundGeneration, endpoint, 'step-post-failed');
@@ -892,18 +958,51 @@ export function createBotControllerProvider(options: BotProviderOptions = {}): B
         ok: true,
         seat,
         generation: boundGeneration,
-        targetFrame: request.targetFrame,
+        targetFrame,
         deadlineAt,
       };
     },
 
     collect(seat: Slot, targetFrame: number): FrameDecision {
       const state = requireSeat(seat);
-      if (!isFrameIndex(targetFrame)) throw new RangeError(`Invalid targetFrame: ${String(targetFrame)}`);
+      if (!((targetFrame | 0) === targetFrame ? targetFrame >= 0 : isFrameIndex(targetFrame))) {
+        throw new RangeError(`Invalid targetFrame: ${String(targetFrame)}`);
+      }
       return collectSeat(seat, state, targetFrame);
     },
 
     collectFrame(targetFrame: number, targetSeats?: readonly Slot[]): CollectedFrame {
+      if (targetSeats === undefined && internalRecorder !== null) {
+        const validFrame =
+          typeof targetFrame === 'number' &&
+          ((targetFrame | 0) === targetFrame ? targetFrame >= 0 : isFrameIndex(targetFrame));
+        if (validFrame) {
+          const s0 = seats[0];
+          const s1 = seats[1];
+          const s2 = seats[2];
+          const s3 = seats[3];
+          if (
+            s0.status === 'active' &&
+            s1.status === 'active' &&
+            s2.status === 'active' &&
+            s3.status === 'active' &&
+            !internalRecorder.hasTrusted(0, targetFrame) &&
+            !internalRecorder.hasTrusted(1, targetFrame) &&
+            !internalRecorder.hasTrusted(2, targetFrame) &&
+            !internalRecorder.hasTrusted(3, targetFrame)
+          ) {
+            const d0 = collectSeatUnrecorded(0, s0, targetFrame);
+            const d1 = collectSeatUnrecorded(1, s1, targetFrame);
+            const d2 = collectSeatUnrecorded(2, s2, targetFrame);
+            const d3 = collectSeatUnrecorded(3, s3, targetFrame);
+            return Object.freeze({
+              frame: targetFrame,
+              pads: { 0: d0.pad, 1: d1.pad, 2: d2.pad, 3: d3.pad },
+              decisions: Object.freeze([d0, d1, d2, d3]),
+            });
+          }
+        }
+      }
       const pads: Partial<Record<Slot, Readonly<PadInput>>> = {};
       const decisions: FrameDecision[] = [];
       if (targetSeats) {

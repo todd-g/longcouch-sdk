@@ -222,3 +222,16 @@ test('validPictureSurface: malformed pieces.grid values return false without thr
   };
   assert.equal(validPictureSurface(badGrid), false);
 });
+
+test('cleanPictureAsks 1-ask tuple cache preserves immutability and rejects invalid show/who on cached surfaces', () => {
+  const first = cleanPictureAsks([{ surface: 'mk64.results', show: 'video' }]);
+  const second = cleanPictureAsks([{ surface: 'mk64.results', show: 'video', who: 'each' }]);
+  assert.ok(first && second);
+  assert.equal(Object.isFrozen(first), true);
+  assert.equal(Object.isFrozen(first[0]), true);
+  assert.deepEqual(first, second);
+  // Cached surface ID still rejects invalid show or who
+  assert.equal(cleanPictureAsks([{ surface: 'mk64.results', show: 'invalid' }]), null);
+  assert.equal(cleanPictureAsks([{ surface: 'mk64.results', show: 'video', who: 'leader' }]), null);
+  assert.equal(cleanPictureAsks([{ surface: 'MK64.RESULTS', show: 'video' }]), null);
+});
