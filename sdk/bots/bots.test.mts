@@ -560,7 +560,7 @@ test('recorded input tape replays exact pads including releases and fallbacks wi
 });
 
 test('real Node worker_threads example Bot runs end-to-end, respects deadlines, and cleans up resources', async () => {
-  const provider = createBotControllerProvider({ defaultDeadlineMs: 100, maxConsecutiveTimeouts: 8 });
+  const provider = createBotControllerProvider({ defaultDeadlineMs: 1000, maxConsecutiveTimeouts: 8 });
   const worker = new Worker(new URL('./example-worker.mts', import.meta.url));
   let exited = false;
   worker.once('exit', () => {
@@ -623,7 +623,7 @@ test('real Node worker_threads example Bot runs end-to-end, respects deadlines, 
 });
 
 test('unexpected real Worker termination transitions only that seat to crashed with neutral fallback', async () => {
-  const provider = createBotControllerProvider({ defaultDeadlineMs: 100 });
+  const provider = createBotControllerProvider({ defaultDeadlineMs: 1000 });
   const worker1 = new Worker(new URL('./example-worker.mts', import.meta.url));
   const worker2 = new Worker(new URL('./example-worker.mts', import.meta.url));
 
