@@ -65,8 +65,12 @@ export const DEFAULT_MOMENT_HAPTICS: Readonly<Record<string, MomentHapticSpec>> 
   firstDown: Object.freeze({ kind: 'tap', target: 'by' }),
 });
 
+const DEFAULT_HAPTIC_TABLE: ReadonlyMap<string, MomentHapticSpec | false> = new Map(
+  Object.entries(DEFAULT_MOMENT_HAPTICS),
+);
+
 function isValidSeat(value: unknown): value is number {
-  return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0 && value <= 15;
+  return typeof value === 'number' && (value | 0) === value && value >= 0 && value <= 15;
 }
 
 function resolveTargetSeat(target: MomentHapticTarget | number, moment: ConfirmedMoment): number | null {
@@ -78,28 +82,6 @@ function resolveTargetSeat(target: MomentHapticTarget | number, moment: Confirme
   return null;
 }
 
-function parseExplicitHint(raw: unknown): MomentHapticSpec | { kind: string; seat: number | null } | false | null {
-  if (raw === false) return false;
-  if (typeof raw === 'string') {
-    const trimmed = raw.trim();
-    return trimmed ? { kind: trimmed, target: 'on' } : null;
-  }
-  if (raw && typeof raw === 'object') {
-    const obj = raw as Record<string, unknown>;
-    if (typeof obj.kind !== 'string' || !obj.kind.trim()) return null;
-    const kind = obj.kind.trim();
-    const target = obj.target;
-    if (target === 'by' || target === 'on' || target === 'all') {
-      return { kind, target };
-    }
-    if (isValidSeat(target)) {
-      return { kind, seat: target };
-    }
-    return { kind, target: 'all' };
-  }
-  return null;
-}
-
 export function createMomentHapticsPlugin(options: MomentHapticsOptions = {}): MomentPlugin {
   const id = options.id ?? MOMENT_HAPTICS_META.id;
   const meta: ExtensionMeta =
@@ -107,24 +89,32 @@ export function createMomentHapticsPlugin(options: MomentHapticsOptions = {}): M
       ? MOMENT_HAPTICS_META
       : validateExtensionMeta(Object.freeze({ ...MOMENT_HAPTICS_META, id }));
 
-  const table = new Map<string, MomentHapticSpec | false>();
-  if (options.useDefaults !== false) {
-    for (const [k, v] of Object.entries(DEFAULT_MOMENT_HAPTICS)) {
-      table.set(k, v);
+  let table: ReadonlyMap<string, MomentHapticSpec | false>;
+  if (options.useDefaults !== false && (!options.map || typeof options.map !== 'object')) {
+    table = DEFAULT_HAPTIC_TABLE;
+  } else {
+    const custom = new Map<string, MomentHapticSpec | false>();
+    if (options.useDefaults !== false) {
+      for (const [k, v] of DEFAULT_HAPTIC_TABLE) custom.set(k, v);
     }
-  }
-  if (options.map && typeof options.map === 'object') {
-    for (const [k, v] of Object.entries(options.map)) {
-      if (v === false) {
-        table.set(k, false);
-      } else if (typeof v === 'string' && v.trim()) {
-        table.set(k, Object.freeze({ kind: v.trim(), target: 'all' }));
-      } else if (v && typeof v === 'object' && typeof v.kind === 'string' && v.kind.trim()) {
-        const target: MomentHapticTarget =
-          v.target === 'by' || v.target === 'on' || v.target === 'all' ? v.target : 'all';
-        table.set(k, Object.freeze({ kind: v.kind.trim(), target }));
+    if (options.map && typeof options.map === 'object') {
+      for (const [k, v] of Object.entries(options.map)) {
+        if (v === false) {
+          custom.set(k, false);
+        } else if (typeof v === 'string') {
+          const trimmed = v.trim();
+          if (trimmed) custom.set(k, Object.freeze({ kind: trimmed, target: 'all' }));
+        } else if (v && typeof v === 'object' && typeof v.kind === 'string') {
+          const trimmed = v.kind.trim();
+          if (trimmed) {
+            const target: MomentHapticTarget =
+              v.target === 'by' || v.target === 'on' || v.target === 'all' ? v.target : 'all';
+            custom.set(k, Object.freeze({ kind: trimmed, target }));
+          }
+        }
       }
     }
+    table = custom;
   }
 
   return {
@@ -136,21 +126,33 @@ export function createMomentHapticsPlugin(options: MomentHapticsOptions = {}): M
 
       const rawHint = (moment.event as Record<string, unknown>).haptic;
       if (rawHint !== undefined) {
-        const parsed = parseExplicitHint(rawHint);
-        if (parsed === false) return;
-        if (parsed !== null) {
-          if ('seat' in parsed) {
-            ctx.haptic(parsed.kind, parsed.seat);
-          } else {
+        if (rawHint === false) return;
+        if (typeof rawHint === 'string') {
+          const trimmed = rawHint.trim();
+          if (trimmed) {
             // For string hints (e.g. `{ kind: 'tackle', by: 1, on: 0, haptic: 'ko' }`),
             // prefer `on` if present, else `by`, else broadcast (`null`).
-            const seat =
-              typeof rawHint === 'string'
-                ? (moment.on ?? moment.by ?? null)
-                : resolveTargetSeat(parsed.target, moment);
-            ctx.haptic(parsed.kind, seat);
+            ctx.haptic(trimmed, moment.on ?? moment.by ?? null);
+            return;
           }
-          return;
+        } else if (rawHint && typeof rawHint === 'object') {
+          const obj = rawHint as Record<string, unknown>;
+          if (typeof obj.kind === 'string') {
+            const trimmed = obj.kind.trim();
+            if (trimmed) {
+              const target = obj.target;
+              const seat =
+                target === 'by'
+                  ? moment.by
+                  : target === 'on'
+                    ? moment.on
+                    : isValidSeat(target)
+                      ? target
+                      : null;
+              ctx.haptic(trimmed, seat);
+              return;
+            }
+          }
         }
       }
 

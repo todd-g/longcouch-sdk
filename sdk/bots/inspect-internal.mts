@@ -17,7 +17,7 @@ export const NEUTRAL_PAD: Readonly<PadInput> = Object.freeze({
 
 // Bounded direct-mapped cache of immutable frozen PadInput objects.
 // Pre-populated via Array.from (CreateDataProperty) so Array.prototype[idx] accessors can never intercept.
-const PAD_CACHE_SIZE = 512;
+const PAD_CACHE_SIZE = 4096;
 const PAD_CACHE_MASK = PAD_CACHE_SIZE - 1;
 const padCache: (Readonly<PadInput> | undefined)[] = Array.from({ length: PAD_CACHE_SIZE });
 const padTrusted = new Uint8Array(PAD_CACHE_SIZE);
@@ -27,6 +27,15 @@ const padTrusted = new Uint8Array(PAD_CACHE_SIZE);
 // Only pads whose fields pass unsigned-32-bit / signed-32-bit integer integrity checks
 // are ever registered; callers still enforce per-seat ControlLimits.
 export const TRUSTED_FROZEN_PADS = new WeakSet<Readonly<PadInput>>();
+
+function padHashIndex(b: number, x: number, y: number, cxn: number, cyn: number): number {
+  let h = Math.imul(b ^ 0x9e3779b9, 2654435761);
+  h = Math.imul(h ^ (x + 128), 2246822519);
+  h = Math.imul(h ^ (y + 128), 3266489917);
+  h = Math.imul(h ^ (cxn + 128), 668265263);
+  h = Math.imul(h ^ (cyn + 128), 374761393);
+  return ((h ^ (h >>> 15)) >>> 0) & PAD_CACHE_MASK;
+}
 
 function isIntegralPadValues(buttons: number, lx: number, ly: number, cx: number, cy: number): boolean {
   return (
@@ -59,7 +68,7 @@ export function freezePadValues(
   if (!isIntegralPadValues(b, x, y, cxn, cyn)) {
     return Object.freeze({ buttons: b, lx: x, ly: y, cx: cxn, cy: cyn });
   }
-  const idx = (Math.imul(b, 31) + Math.imul(x + 128, 17) + Math.imul(y + 128, 7) + cxn + cyn) & PAD_CACHE_MASK;
+  const idx = padHashIndex(b, x, y, cxn, cyn);
   const cached = padCache[idx];
   if (
     cached !== undefined &&
@@ -95,7 +104,7 @@ export function freezeTrustedBotPad(
   if (!isIntegralPadValues(b, x, y, cxn, cyn)) {
     return Object.freeze({ buttons: b, lx: x, ly: y, cx: cxn, cy: cyn });
   }
-  const idx = (Math.imul(b, 31) + Math.imul(x + 128, 17) + Math.imul(y + 128, 7) + cxn + cyn) & PAD_CACHE_MASK;
+  const idx = padHashIndex(b, x, y, cxn, cyn);
   const cached = padCache[idx];
   if (
     cached !== undefined &&

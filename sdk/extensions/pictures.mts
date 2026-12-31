@@ -113,59 +113,409 @@ export interface PictureSurface {
   readonly places?: Readonly<Record<number, ReadonlyArray<readonly [number, number]>>>;
 }
 
+const FNV_OFFSET_BASIS = 2166136261;
+const FNV_PRIME = 16777619;
+
+// Bit-sliced 128-byte parallel FNV-1a Wasm SIMD accelerator.
+// Exploits the exact algebraic identity (h ^ b) * P == (h + ((h & 0xff) ^ b) - (h & 0xff)) * P (mod 2^32):
+// the low-8-bit recurrence r_{k+1} = ((r_k ^ b_k) * 0x93) & 0xff has bit-plane j depending solely
+// on planes 0..j-1 plus a single linear XOR with r_{k,j}, allowing 128 bytes to be solved via
+// dual-i64 parallel prefix-XOR while NEON i32x4.mul accumulates the linear polynomial in P.
+// Produces bit-for-bit identical 32-bit FNV-1a digests; falls back cleanly to JS if Wasm SIMD is unavailable.
+interface WasmFnvKernel {
+  readonly mem: Uint8Array;
+  readonly hashChunk: (seed: number, len: number) => number;
+  readonly dataOffset: number;
+  readonly chunkSize: number;
+}
+
+function buildWasmFnvKernel(): WasmFnvKernel | null {
+  if (typeof WebAssembly !== 'object' || typeof WebAssembly.Module !== 'function') return null;
+  try {
+    const leb = (n: number): number[] => {
+      const out: number[] = [];
+      do {
+        let b = n & 0x7f;
+        n >>>= 7;
+        if (n !== 0) b |= 0x80;
+        out.push(b);
+      } while (n !== 0);
+      return out;
+    };
+    const sleb = (n: number): number[] => {
+      const out: number[] = [];
+      let more = true;
+      while (more) {
+        let b = n & 0x7f;
+        n >>= 7;
+        if ((n === 0 && (b & 0x40) === 0) || (n === -1 && (b & 0x40) !== 0)) more = false;
+        else b |= 0x80;
+        out.push(b);
+      }
+      return out;
+    };
+    const sec = (id: number, bytes: readonly number[]): number[] => [id, ...leb(bytes.length), ...bytes];
+
+    const P = FNV_PRIME | 0;
+    const Ppow = new Int32Array(129);
+    Ppow[0] = 1;
+    for (let k = 1; k <= 128; k++) Ppow[k] = Math.imul(Ppow[k - 1]!, P);
+    const P128 = Ppow[128]!;
+
+    const DATA_OFF = 1024;
+    const CHUNK_SIZE = 65536; // fits comfortably in 2 pages (128 KiB) starting at DATA_OFF
+
+    // params: 0 = $seed (i32), 1 = $len (i32)
+    // i32 locals (2..4): 2=$h, 3=$i, 4=$lim
+    const L_SEED = 0, L_LEN = 1, L_H = 2, L_I = 3, L_LIM = 4;
+    // i64 locals (5..32 = 28 locals; reuse dead X slots to avoid spills):
+    const RF = [5, 6, 7, 8, 9, 10, 11, 12];
+    const XL = [13, 14, 15, 16, 17, 14, 15, 13];
+    const XH = [18, 19, 20, 21, 22, 19, 20, 18];
+    const L_UL = 23, L_UH = 24, L_RNL = 25, L_RNH = 26, L_CAL = 27, L_CAH = 28;
+    const L_CBL = 29, L_CBH = 30, L_SAL = 31, L_SAH = 32;
+    // v128 locals (33..58 = 26 locals):
+    const B = [33, 34, 35, 36, 37, 38, 39, 40];
+    const R = [41, 42, 43, 44, 45, 46, 47, 48];
+    const L_ACC0 = 49, L_ACC1 = 50, L_T0 = 51, L_T1 = 52, L_T2 = 53, L_T3 = 54;
+    const L_M1 = 55, L_M2 = 56, L_M3 = 57, L_ZERO = 58;
+
+    const lg = (i: number) => [0x20, i];
+    const ls = (i: number) => [0x21, i];
+    const lt = (i: number) => [0x22, i];
+    const i32const = (n: number) => [0x41, ...sleb(n)];
+    const i64const = (n: number) => [0x42, ...sleb(n)];
+    const i32add = [0x6a], i32mul = [0x6c], i32and = [0x71], i32xor = [0x73], i32shru = [0x76];
+    const i64sub = [0x7d], i64and = [0x83], i64or = [0x84], i64xor = [0x85];
+    const i64shl = [0x86], i64shrs = [0x87], i64shru = [0x88];
+
+    const v128load = (off: number) => [0xfd, 0x00, 0x00, ...leb(off)];
+    const v128const = (bytes16: readonly number[]) => [0xfd, 0x0c, ...bytes16];
+    const v128xor = [0xfd, 0x51], v128and = [0xfd, 0x4e];
+    const i8x16shuffle = (lanes: readonly number[]) => [0xfd, 0x0d, ...lanes];
+    const i64x2splat = [0xfd, 0x12];
+    const i64x2extract = (lane: number) => [0xfd, 0x1d, lane];
+    const i64x2replace = (lane: number) => [0xfd, 0x1e, lane];
+    const i64x2shl = [0xfd, 0xcb, 0x01];
+    const i64x2shr_u = [0xfd, 0xcd, 0x01];
+    const i32x4extract = (lane: number) => [0xfd, 0x1b, lane];
+    const i32x4add = [0xfd, 0xae, 0x01];
+    const i32x4mul = [0xfd, 0xb5, 0x01];
+    const i16x8sub = [0xfd, 0x91, 0x01];
+    const i16x8extLoU = [0xfd, 0x89, 0x01];
+    const i16x8extHiU = [0xfd, 0x8a, 0x01];
+    const i32x4extLoS = [0xfd, 0xa7, 0x01];
+    const i32x4extHiS = [0xfd, 0xa8, 0x01];
+
+    const M1_BYTES = [0xaa, 0x00, 0xaa, 0x00, 0xaa, 0x00, 0xaa, 0x00, 0xaa, 0x00, 0xaa, 0x00, 0xaa, 0x00, 0xaa, 0x00];
+    const M2_BYTES = [0xcc, 0xcc, 0x00, 0x00, 0xcc, 0xcc, 0x00, 0x00, 0xcc, 0xcc, 0x00, 0x00, 0xcc, 0xcc, 0x00, 0x00];
+    const M3_BYTES = [0xf0, 0xf0, 0xf0, 0xf0, 0x00, 0x00, 0x00, 0x00, 0xf0, 0xf0, 0xf0, 0xf0, 0x00, 0x00, 0x00, 0x00];
+    const UNZ1_LO = [0, 8, 16, 24, 1, 9, 17, 25, 2, 10, 18, 26, 3, 11, 19, 27];
+    const UNZ1_HI = [4, 12, 20, 28, 5, 13, 21, 29, 6, 14, 22, 30, 7, 15, 23, 31];
+    const ZIP8_LO = [0, 16, 1, 17, 2, 18, 3, 19, 4, 20, 5, 21, 6, 22, 7, 23];
+    const ZIP8_HI = [8, 24, 9, 25, 10, 26, 11, 27, 12, 28, 13, 29, 14, 30, 15, 31];
+    const ZIP16_LO = [0, 1, 16, 17, 2, 3, 18, 19, 4, 5, 20, 21, 6, 7, 22, 23];
+    const ZIP16_HI = [8, 9, 24, 25, 10, 11, 26, 27, 12, 13, 28, 29, 14, 15, 30, 31];
+    const ZIP32_LO = [0, 1, 2, 3, 16, 17, 18, 19, 4, 5, 6, 7, 20, 21, 22, 23];
+    const ZIP32_HI = [8, 9, 10, 11, 24, 25, 26, 27, 12, 13, 14, 15, 28, 29, 30, 31];
+    const ZIP64_LO = [0, 1, 2, 3, 4, 5, 6, 7, 16, 17, 18, 19, 20, 21, 22, 23];
+    const ZIP64_HI = [8, 9, 10, 11, 12, 13, 14, 15, 24, 25, 26, 27, 28, 29, 30, 31];
+
+    const bitTranspose8x8 = (src: number, dst: number): number[] => [
+      ...lg(src), ...ls(L_T0),
+      ...lg(L_T0), ...lg(L_T0), ...i32const(7), ...i64x2shr_u, ...v128xor, ...lg(L_M1), ...v128and, ...lt(L_T1),
+      ...lg(L_T0), ...v128xor, ...lg(L_T1), ...i32const(7), ...i64x2shl, ...v128xor, ...ls(L_T0),
+      ...lg(L_T0), ...lg(L_T0), ...i32const(14), ...i64x2shr_u, ...v128xor, ...lg(L_M2), ...v128and, ...lt(L_T1),
+      ...lg(L_T0), ...v128xor, ...lg(L_T1), ...i32const(14), ...i64x2shl, ...v128xor, ...ls(L_T0),
+      ...lg(L_T0), ...lg(L_T0), ...i32const(28), ...i64x2shr_u, ...v128xor, ...lg(L_M3), ...v128and, ...lt(L_T1),
+      ...lg(L_T0), ...v128xor, ...lg(L_T1), ...i32const(28), ...i64x2shl, ...v128xor, ...ls(dst),
+    ];
+
+    const forwardTransposeToB = (): number[] => {
+      const out: number[] = [];
+      for (let k = 0; k < 8; k++) {
+        out.push(...lg(L_I), ...v128load(k * 16), ...ls(R[k]!));
+        out.push(...bitTranspose8x8(R[k]!, R[k]!));
+      }
+      for (let p = 0; p < 4; p++) {
+        out.push(...lg(R[p * 2]!), ...lg(R[p * 2 + 1]!), ...i8x16shuffle(UNZ1_LO), ...ls(B[p * 2]!));
+        out.push(...lg(R[p * 2]!), ...lg(R[p * 2 + 1]!), ...i8x16shuffle(UNZ1_HI), ...ls(B[p * 2 + 1]!));
+      }
+      for (const [a, b, d0, d1] of [[0, 2, 0, 1], [4, 6, 2, 3], [1, 3, 4, 5], [5, 7, 6, 7]] as const) {
+        out.push(...lg(B[a]!), ...lg(B[b]!), ...i8x16shuffle(ZIP32_LO), ...ls(R[d0]!));
+        out.push(...lg(B[a]!), ...lg(B[b]!), ...i8x16shuffle(ZIP32_HI), ...ls(R[d1]!));
+      }
+      for (const [a, b, d0, d1] of [[0, 2, 0, 1], [1, 3, 2, 3], [4, 6, 4, 5], [5, 7, 6, 7]] as const) {
+        out.push(...lg(R[a]!), ...lg(R[b]!), ...i8x16shuffle(ZIP64_LO), ...ls(B[d0]!));
+        out.push(...lg(R[a]!), ...lg(R[b]!), ...i8x16shuffle(ZIP64_HI), ...ls(B[d1]!));
+      }
+      return out;
+    };
+
+    const getBL = (j: number) => [...lg(B[j]!), ...i64x2extract(0)];
+    const getBH = (j: number) => [...lg(B[j]!), ...i64x2extract(1)];
+
+    const solvePlaneDual64 = (j: number): number[] => {
+      const out: number[] = [];
+      for (const s of [1, 2, 4, 8, 16, 32]) {
+        out.push(...lg(L_UL), ...lg(L_UL), ...i64const(s), ...i64shl, ...i64xor, ...ls(L_UL));
+        out.push(...lg(L_UH), ...lg(L_UH), ...i64const(s), ...i64shl, ...i64xor, ...ls(L_UH));
+      }
+      out.push(...lg(L_UL), ...i64const(0), ...lg(RF[j]!), ...i64sub, ...i64xor, ...lt(L_RNL));
+      out.push(...i64const(63), ...i64shrs, ...lg(L_UH), ...i64xor, ...ls(L_RNH));
+      out.push(...lg(L_RNL), ...i64const(1), ...i64shl, ...lg(RF[j]!), ...i64or, ...lt(L_UL));
+      out.push(...getBL(j), ...i64xor, ...ls(XL[j]!));
+      out.push(...lg(L_RNH), ...i64const(1), ...i64shl, ...lg(L_RNL), ...i64const(63), ...i64shru, ...i64or, ...lt(L_UH));
+      out.push(...getBH(j), ...i64xor, ...ls(XH[j]!));
+      out.push(...lg(L_UL), ...i64x2splat, ...lg(L_UH), ...i64x2replace(1), ...ls(R[j]!));
+      out.push(...lg(L_RNH), ...i64const(63), ...i64shru, ...ls(RF[j]!));
+      return out;
+    };
+
+    const interleaveRtoB = (): number[] => {
+      const out: number[] = [];
+      for (let p = 0; p < 4; p++) {
+        out.push(...lg(R[p * 2]!), ...lg(R[p * 2 + 1]!), ...i8x16shuffle(ZIP8_LO), ...ls(B[p * 2]!));
+        out.push(...lg(R[p * 2]!), ...lg(R[p * 2 + 1]!), ...i8x16shuffle(ZIP8_HI), ...ls(B[p * 2 + 1]!));
+      }
+      for (const [a, b, d0, d1] of [[0, 2, 0, 1], [1, 3, 2, 3], [4, 6, 4, 5], [5, 7, 6, 7]] as const) {
+        out.push(...lg(B[a]!), ...lg(B[b]!), ...i8x16shuffle(ZIP16_LO), ...ls(R[d0]!));
+        out.push(...lg(B[a]!), ...lg(B[b]!), ...i8x16shuffle(ZIP16_HI), ...ls(R[d1]!));
+      }
+      for (let q = 0; q < 4; q++) {
+        out.push(...lg(R[q]!), ...lg(R[q + 4]!), ...i8x16shuffle(ZIP32_LO), ...ls(B[q * 2]!));
+        out.push(...lg(R[q]!), ...lg(R[q + 4]!), ...i8x16shuffle(ZIP32_HI), ...ls(B[q * 2 + 1]!));
+      }
+      return out;
+    };
+
+    const transposeAndAccum16 = (vecIdx: number): number[] => {
+      const acc = (vecIdx & 1) === 0 ? L_ACC0 : L_ACC1;
+      const out: number[] = [];
+      out.push(...bitTranspose8x8(B[vecIdx]!, L_T0));
+      out.push(...lg(L_T0), ...lg(L_I), ...v128load(vecIdx * 16), ...v128xor, ...ls(L_T1));
+      out.push(...lg(L_T1), ...i16x8extLoU, ...lg(L_T0), ...i16x8extLoU, ...i16x8sub, ...ls(L_T2));
+      out.push(
+        ...lg(acc),
+        ...lg(L_T2), ...i32x4extLoS, ...i32const(0), ...v128load(vecIdx * 64 + 0), ...i32x4mul, ...i32x4add,
+        ...lg(L_T2), ...i32x4extHiS, ...i32const(0), ...v128load(vecIdx * 64 + 16), ...i32x4mul, ...i32x4add,
+      );
+      out.push(...lg(L_T1), ...i16x8extHiU, ...lg(L_T0), ...i16x8extHiU, ...i16x8sub, ...ls(L_T2));
+      out.push(
+        ...lg(L_T2), ...i32x4extLoS, ...i32const(0), ...v128load(vecIdx * 64 + 32), ...i32x4mul, ...i32x4add,
+        ...lg(L_T2), ...i32x4extHiS, ...i32const(0), ...v128load(vecIdx * 64 + 48), ...i32x4mul, ...i32x4add,
+        ...ls(acc),
+      );
+      return out;
+    };
+
+    const dualXor2B = (j: number, bL: number, bH: number, dL: number, dH: number) => [
+      ...getBL(j), ...lg(bL), ...i64xor, ...ls(dL),
+      ...getBH(j), ...lg(bH), ...i64xor, ...ls(dH),
+    ];
+    const dualXor3B = (j: number, bL: number, bH: number, cL: number, cH: number, dL: number, dH: number) => [
+      ...getBL(j), ...lg(bL), ...i64xor, ...lg(cL), ...i64xor, ...ls(dL),
+      ...getBH(j), ...lg(bH), ...i64xor, ...lg(cH), ...i64xor, ...ls(dH),
+    ];
+    const dualXor3 = (aL: number, aH: number, bL: number, bH: number, cL: number, cH: number, dL: number, dH: number) => [
+      ...lg(aL), ...lg(bL), ...i64xor, ...lg(cL), ...i64xor, ...ls(dL),
+      ...lg(aH), ...lg(bH), ...i64xor, ...lg(cH), ...i64xor, ...ls(dH),
+    ];
+    const dualAnd2 = (aL: number, aH: number, bL: number, bH: number, dL: number, dH: number) => [
+      ...lg(aL), ...lg(bL), ...i64and, ...ls(dL),
+      ...lg(aH), ...lg(bH), ...i64and, ...ls(dH),
+    ];
+    const dualMaj3 = (aL: number, aH: number, bL: number, bH: number, cL: number, cH: number, dL: number, dH: number) => [
+      ...lg(aL), ...lg(bL), ...i64and, ...lg(cL), ...lg(aL), ...lg(bL), ...i64xor, ...i64and, ...i64or, ...ls(dL),
+      ...lg(aH), ...lg(bH), ...i64and, ...lg(cH), ...lg(aH), ...lg(bH), ...i64xor, ...i64and, ...i64or, ...ls(dH),
+    ];
+
+    const initRF: number[] = [];
+    for (let j = 0; j < 8; j++) {
+      initRF.push(...lg(L_SEED));
+      if (j > 0) initRF.push(...i32const(j), ...i32shru);
+      initRF.push(...i32const(1), ...i32and, 0xad, ...ls(RF[j]!));
+    }
+
+    const body: number[] = [
+      3, 3, 0x7f, 28, 0x7e, 26, 0x7b,
+      ...lg(L_SEED), ...ls(L_H),
+      ...initRF,
+      ...v128const([0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]), ...ls(L_ZERO),
+      ...v128const(M1_BYTES), ...ls(L_M1),
+      ...v128const(M2_BYTES), ...ls(L_M2),
+      ...v128const(M3_BYTES), ...ls(L_M3),
+      ...i32const(DATA_OFF), ...ls(L_I),
+      ...i32const(DATA_OFF), ...lg(L_LEN), ...i32const(-128), ...i32and, ...i32add, ...ls(L_LIM),
+
+      0x02, 0x40, 0x03, 0x40,
+      ...lg(L_I), ...lg(L_LIM), 0x4f, 0x0d, 1,
+      ...forwardTransposeToB(),
+
+      ...getBL(0), ...ls(L_UL), ...getBH(0), ...ls(L_UH), ...solvePlaneDual64(0),
+      ...dualXor2B(1, XL[0]!, XH[0]!, L_UL, L_UH), ...solvePlaneDual64(1),
+      ...dualAnd2(XL[1]!, XH[1]!, XL[0]!, XH[0]!, L_CAL, L_CAH),
+      ...dualXor3B(2, XL[1]!, XH[1]!, L_CAL, L_CAH, L_UL, L_UH), ...solvePlaneDual64(2),
+      ...dualMaj3(XL[2]!, XH[2]!, XL[1]!, XH[1]!, L_CAL, L_CAH, L_CAL, L_CAH),
+      ...dualXor3B(3, XL[2]!, XH[2]!, L_CAL, L_CAH, L_UL, L_UH), ...solvePlaneDual64(3),
+      ...dualMaj3(XL[3]!, XH[3]!, XL[2]!, XH[2]!, L_CAL, L_CAH, L_CAL, L_CAH),
+      ...dualXor3(XL[3]!, XH[3]!, XL[0]!, XH[0]!, L_CAL, L_CAH, L_SAL, L_SAH),
+      ...dualMaj3(XL[3]!, XH[3]!, XL[0]!, XH[0]!, L_CAL, L_CAH, L_CAL, L_CAH),
+      ...dualXor2B(4, L_SAL, L_SAH, L_UL, L_UH), ...solvePlaneDual64(4),
+      ...dualAnd2(XL[4]!, XH[4]!, L_SAL, L_SAH, L_CBL, L_CBH),
+      ...dualXor3(XL[4]!, XH[4]!, XL[1]!, XH[1]!, L_CAL, L_CAH, L_SAL, L_SAH),
+      ...dualMaj3(XL[4]!, XH[4]!, XL[1]!, XH[1]!, L_CAL, L_CAH, L_CAL, L_CAH),
+      ...dualXor3B(5, L_SAL, L_SAH, L_CBL, L_CBH, L_UL, L_UH), ...solvePlaneDual64(5),
+      ...dualMaj3(XL[5]!, XH[5]!, L_SAL, L_SAH, L_CBL, L_CBH, L_CBL, L_CBH),
+      ...dualXor3(XL[5]!, XH[5]!, XL[2]!, XH[2]!, L_CAL, L_CAH, L_SAL, L_SAH),
+      ...dualMaj3(XL[5]!, XH[5]!, XL[2]!, XH[2]!, L_CAL, L_CAH, L_CAL, L_CAH),
+      ...dualXor3B(6, L_SAL, L_SAH, L_CBL, L_CBH, L_UL, L_UH), ...solvePlaneDual64(6),
+      ...dualMaj3(XL[6]!, XH[6]!, L_SAL, L_SAH, L_CBL, L_CBH, L_CBL, L_CBH),
+      ...getBL(7), ...lg(XL[6]!), ...i64xor, ...lg(XL[3]!), ...i64xor, ...lg(XL[0]!), ...i64xor,
+      ...lg(L_CAL), ...i64xor, ...lg(L_CBL), ...i64xor, ...ls(L_UL),
+      ...getBH(7), ...lg(XH[6]!), ...i64xor, ...lg(XH[3]!), ...i64xor, ...lg(XH[0]!), ...i64xor,
+      ...lg(L_CAH), ...i64xor, ...lg(L_CBH), ...i64xor, ...ls(L_UH),
+      ...solvePlaneDual64(7),
+
+      ...interleaveRtoB(),
+      ...lg(L_ZERO), ...ls(L_ACC0), ...lg(L_ZERO), ...ls(L_ACC1),
+      ...transposeAndAccum16(0), ...transposeAndAccum16(1),
+      ...transposeAndAccum16(2), ...transposeAndAccum16(3),
+      ...transposeAndAccum16(4), ...transposeAndAccum16(5),
+      ...transposeAndAccum16(6), ...transposeAndAccum16(7),
+      ...lg(L_ACC0), ...lg(L_ACC1), ...i32x4add, ...ls(L_ACC0),
+
+      ...lg(L_H), ...i32const(P128), ...i32mul,
+      ...lg(L_ACC0), ...i32x4extract(0), ...i32add,
+      ...lg(L_ACC0), ...i32x4extract(1), ...i32add,
+      ...lg(L_ACC0), ...i32x4extract(2), ...i32add,
+      ...lg(L_ACC0), ...i32x4extract(3), ...i32add,
+      ...ls(L_H),
+
+      ...lg(L_I), ...i32const(128), ...i32add, ...ls(L_I),
+      0x0c, 0,
+      0x0b, 0x0b,
+
+      ...i32const(DATA_OFF), ...lg(L_LEN), ...i32add, ...ls(L_LIM),
+      0x02, 0x40, 0x03, 0x40,
+      ...lg(L_I), ...lg(L_LIM), 0x4f, 0x0d, 1,
+      ...lg(L_I), 0x2d, 0, 0,
+      ...lg(L_H), ...i32xor, ...i32const(P), ...i32mul, ...ls(L_H),
+      ...lg(L_I), ...i32const(1), ...i32add, ...ls(L_I),
+      0x0c, 0,
+      0x0b, 0x0b,
+
+      ...lg(L_H), 0x0b,
+    ];
+
+    const bytes = new Uint8Array([
+      0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00,
+      ...sec(1, [1, 0x60, 2, 0x7f, 0x7f, 1, 0x7f]), // (i32, i32) -> i32
+      ...sec(3, [1, 0]),
+      ...sec(5, [1, 0, 2]), // 2 pages = 128 KiB
+      ...sec(7, [2, 1, 0x6d, 2, 0, 1, 0x68, 0, 0]),
+      ...sec(10, [1, ...leb(body.length), ...body]),
+    ]);
+    const inst = new WebAssembly.Instance(new WebAssembly.Module(bytes));
+    const memory = inst.exports.m as WebAssembly.Memory;
+    const memI32 = new Int32Array(memory.buffer);
+    for (let k = 0; k < 128; k++) memI32[k] = Ppow[128 - k]!;
+    return {
+      mem: new Uint8Array(memory.buffer),
+      hashChunk: inst.exports.h as (seed: number, len: number) => number,
+      dataOffset: DATA_OFF,
+      chunkSize: CHUNK_SIZE,
+    };
+  } catch {
+    return null;
+  }
+}
+
+let wasmFnvKernel: WasmFnvKernel | null | undefined;
+const WASM_MIN_LEN = 256;
+
+function getWasmFnvKernel(): WasmFnvKernel | null {
+  if (wasmFnvKernel === undefined) wasmFnvKernel = buildWasmFnvKernel();
+  return wasmFnvKernel;
+}
+
+function hashByteViewWasm(data: Uint8Array | Uint8ClampedArray, kernel: WasmFnvKernel): string {
+  const len = data.length;
+  const { mem, hashChunk, dataOffset, chunkSize } = kernel;
+  if (len <= chunkSize) {
+    mem.set(data, dataOffset);
+    return (hashChunk(FNV_OFFSET_BASIS | 0, len) >>> 0).toString(16).padStart(8, '0');
+  }
+  let h = FNV_OFFSET_BASIS | 0;
+  for (let off = 0; off < len; off += chunkSize) {
+    const end = off + chunkSize < len ? off + chunkSize : len;
+    mem.set(data.subarray(off, end), dataOffset);
+    h = hashChunk(h, end - off);
+  }
+  return (h >>> 0).toString(16).padStart(8, '0');
+}
+
 // Kept as separate monomorphic loops per TypedArray element kind so V8 TurboFan
 // avoids polymorphic element-kind checks when callers mix Uint8Array, Uint8ClampedArray,
 // and plain ArrayLike<number> buffers.
 function hashUint8Array(data: Uint8Array): string {
-  let h = 2166136261 | 0;
+  if (data.length >= WASM_MIN_LEN) {
+    const kernel = getWasmFnvKernel();
+    if (kernel !== null) return hashByteViewWasm(data, kernel);
+  }
+  let h = FNV_OFFSET_BASIS | 0;
   const len = data.length;
   let i = 0;
   const limit = len - 7;
   for (; i < limit; i += 8) {
-    h = Math.imul(h ^ data[i]!, 16777619);
-    h = Math.imul(h ^ data[i + 1]!, 16777619);
-    h = Math.imul(h ^ data[i + 2]!, 16777619);
-    h = Math.imul(h ^ data[i + 3]!, 16777619);
-    h = Math.imul(h ^ data[i + 4]!, 16777619);
-    h = Math.imul(h ^ data[i + 5]!, 16777619);
-    h = Math.imul(h ^ data[i + 6]!, 16777619);
-    h = Math.imul(h ^ data[i + 7]!, 16777619);
+    h = Math.imul(h ^ data[i]!, FNV_PRIME);
+    h = Math.imul(h ^ data[i + 1]!, FNV_PRIME);
+    h = Math.imul(h ^ data[i + 2]!, FNV_PRIME);
+    h = Math.imul(h ^ data[i + 3]!, FNV_PRIME);
+    h = Math.imul(h ^ data[i + 4]!, FNV_PRIME);
+    h = Math.imul(h ^ data[i + 5]!, FNV_PRIME);
+    h = Math.imul(h ^ data[i + 6]!, FNV_PRIME);
+    h = Math.imul(h ^ data[i + 7]!, FNV_PRIME);
   }
-  for (; i < len; i++) h = Math.imul(h ^ data[i]!, 16777619);
+  for (; i < len; i++) h = Math.imul(h ^ data[i]!, FNV_PRIME);
   return (h >>> 0).toString(16).padStart(8, '0');
 }
 
 function hashUint8ClampedArray(data: Uint8ClampedArray): string {
-  let h = 2166136261 | 0;
+  if (data.length >= WASM_MIN_LEN) {
+    const kernel = getWasmFnvKernel();
+    if (kernel !== null) return hashByteViewWasm(data, kernel);
+  }
+  let h = FNV_OFFSET_BASIS | 0;
   const len = data.length;
   let i = 0;
   const limit = len - 7;
   for (; i < limit; i += 8) {
-    h = Math.imul(h ^ data[i]!, 16777619);
-    h = Math.imul(h ^ data[i + 1]!, 16777619);
-    h = Math.imul(h ^ data[i + 2]!, 16777619);
-    h = Math.imul(h ^ data[i + 3]!, 16777619);
-    h = Math.imul(h ^ data[i + 4]!, 16777619);
-    h = Math.imul(h ^ data[i + 5]!, 16777619);
-    h = Math.imul(h ^ data[i + 6]!, 16777619);
-    h = Math.imul(h ^ data[i + 7]!, 16777619);
+    h = Math.imul(h ^ data[i]!, FNV_PRIME);
+    h = Math.imul(h ^ data[i + 1]!, FNV_PRIME);
+    h = Math.imul(h ^ data[i + 2]!, FNV_PRIME);
+    h = Math.imul(h ^ data[i + 3]!, FNV_PRIME);
+    h = Math.imul(h ^ data[i + 4]!, FNV_PRIME);
+    h = Math.imul(h ^ data[i + 5]!, FNV_PRIME);
+    h = Math.imul(h ^ data[i + 6]!, FNV_PRIME);
+    h = Math.imul(h ^ data[i + 7]!, FNV_PRIME);
   }
-  for (; i < len; i++) h = Math.imul(h ^ data[i]!, 16777619);
+  for (; i < len; i++) h = Math.imul(h ^ data[i]!, FNV_PRIME);
   return (h >>> 0).toString(16).padStart(8, '0');
 }
 
 function hashArrayLike(data: ArrayLike<number>): string {
-  let h = 2166136261 | 0;
+  let h = FNV_OFFSET_BASIS | 0;
   const len = data.length;
   let i = 0;
   const limit = len - 3;
   for (; i < limit; i += 4) {
-    h = Math.imul(h ^ data[i]!, 16777619);
-    h = Math.imul(h ^ data[i + 1]!, 16777619);
-    h = Math.imul(h ^ data[i + 2]!, 16777619);
-    h = Math.imul(h ^ data[i + 3]!, 16777619);
+    h = Math.imul(h ^ data[i]!, FNV_PRIME);
+    h = Math.imul(h ^ data[i + 1]!, FNV_PRIME);
+    h = Math.imul(h ^ data[i + 2]!, FNV_PRIME);
+    h = Math.imul(h ^ data[i + 3]!, FNV_PRIME);
   }
-  for (; i < len; i++) h = Math.imul(h ^ data[i]!, 16777619);
+  for (; i < len; i++) h = Math.imul(h ^ data[i]!, FNV_PRIME);
   return (h >>> 0).toString(16).padStart(8, '0');
 }
 
@@ -178,15 +528,49 @@ export function pixelHash(data: ArrayLike<number>): string {
 
 const MAX_ASKS = 4;
 
+// Bounded direct-mapped intern cache of immutable frozen PictureAsk entries.
+// Pre-populated via Array.from (CreateDataProperty) so Array.prototype[idx] accessors cannot intercept.
+type FrozenPictureAsk = Readonly<{ surface: string; show: PictureShow; who: PictureWho }>;
+const ASK_CACHE_SIZE = 128;
+const ASK_CACHE_MASK = ASK_CACHE_SIZE - 1;
+const askCache: (FrozenPictureAsk | undefined)[] = Array.from({ length: ASK_CACHE_SIZE });
+
+function internPictureAsk(surface: string, show: PictureShow): FrozenPictureAsk {
+  const len = surface.length;
+  const idx =
+    (Math.imul(surface.charCodeAt(0), 31) ^
+      Math.imul(surface.charCodeAt(len - 1), 17) ^
+      Math.imul(surface.charCodeAt(len >> 1), 13) ^
+      (len << 1) ^
+      (show === 'face' ? 1 : 0)) &
+    ASK_CACHE_MASK;
+  const cached = askCache[idx];
+  if (cached !== undefined && cached.surface === surface && cached.show === show) {
+    return cached;
+  }
+  const entry: FrozenPictureAsk = Object.freeze({ surface, show, who: 'each' as const });
+  askCache[idx] = entry;
+  return entry;
+}
+
+// ASCII character class bitmask table:
+// bit 0 (1): 0-9, bit 1 (2): a-f, bit 2 (4): g-z, bit 3 (8): '-', bit 4 (16): '.'
+const CHAR_FLAGS = new Uint8Array(128);
+for (let c = 48; c <= 57; c++) CHAR_FLAGS[c] = 1;
+for (let c = 97; c <= 102; c++) CHAR_FLAGS[c] = 2;
+for (let c = 103; c <= 122; c++) CHAR_FLAGS[c] = 4;
+CHAR_FLAGS[45] = 8;
+CHAR_FLAGS[46] = 16;
+
 // Exact ASCII equivalents of /^[a-z0-9][a-z0-9.-]{1,47}$/, /^[a-z][a-z0-9-]{0,23}$/, and /^[0-9a-f]{8}$/.
 function isValidSurfaceId(s: string): boolean {
   const len = s.length;
   if (len < 2 || len > 48) return false;
   const c0 = s.charCodeAt(0);
-  if (!((c0 >= 97 && c0 <= 122) || (c0 >= 48 && c0 <= 57))) return false;
+  if (c0 >= 128 || (CHAR_FLAGS[c0]! & 7) === 0) return false;
   for (let i = 1; i < len; i++) {
     const c = s.charCodeAt(i);
-    if (!((c >= 97 && c <= 122) || (c >= 48 && c <= 57) || c === 46 || c === 45)) return false;
+    if (c >= 128 || (CHAR_FLAGS[c]! & 31) === 0) return false;
   }
   return true;
 }
@@ -195,10 +579,10 @@ function isValidScreenOrWho(s: string): boolean {
   const len = s.length;
   if (len < 1 || len > 24) return false;
   const c0 = s.charCodeAt(0);
-  if (c0 < 97 || c0 > 122) return false;
+  if (c0 >= 128 || (CHAR_FLAGS[c0]! & 6) === 0) return false;
   for (let i = 1; i < len; i++) {
     const c = s.charCodeAt(i);
-    if (!((c >= 97 && c <= 122) || (c >= 48 && c <= 57) || c === 45)) return false;
+    if (c >= 128 || (CHAR_FLAGS[c]! & 15) === 0) return false;
   }
   return true;
 }
@@ -207,13 +591,13 @@ function isValidPixelsHex(s: string): boolean {
   if (typeof s !== 'string' || s.length !== 8) return false;
   for (let i = 0; i < 8; i++) {
     const c = s.charCodeAt(i);
-    if (!((c >= 48 && c <= 57) || (c >= 97 && c <= 102))) return false;
+    if (c >= 128 || (CHAR_FLAGS[c]! & 3) === 0) return false;
   }
   return true;
 }
 
 function isWhole(n: number, low: number, high: number): boolean {
-  return Number.isInteger(n) && n >= low && n <= high;
+  return typeof n === 'number' && (n | 0) === n && n >= low && n <= high;
 }
 
 function fitsPiece(size: number, step: number): boolean {
@@ -383,6 +767,7 @@ const LISTED: readonly PictureSurface[] = [
   },
 ];
 const SURFACES: readonly PictureSurface[] = LISTED.map(freezeSurface);
+const VALID_FROZEN_SURFACES = new WeakSet<PictureSurface>();
 
 const BY_ID: ReadonlyMap<string, PictureSurface> = new Map(SURFACES.map((s) => [s.id, s]));
 
@@ -403,6 +788,7 @@ export function baseCapture(surface: PictureSurface): readonly [number, number] 
 /** True when every texture of every surface is named properly. For the tests. */
 export function validPictureSurface(surface: PictureSurface): boolean {
   if (!surface || typeof surface !== 'object') return false;
+  if (VALID_FROZEN_SURFACES.has(surface)) return true;
   const per = surface.per;
   if (
     typeof surface.id !== 'string' ||
@@ -513,6 +899,10 @@ export function validPictureSurface(surface: PictureSurface): boolean {
   return true;
 }
 
+for (const s of SURFACES) {
+  if (validPictureSurface(s)) VALID_FROZEN_SURFACES.add(s);
+}
+
 /** For a surface for one seat: the whole picture a texture is part of, as wide and high as its textures reach. */
 export function pictureExtent(list: readonly PictureTexture[]): readonly [number, number] {
   let width = 0;
@@ -561,7 +951,7 @@ export function cleanPictureAsks(value: unknown): PicturesRequest['asks'] | null
     if (i > 0 && (surface === s0 || (i > 1 && surface === s1) || (i > 2 && surface === s2))) return null;
     if (show !== 'video' && show !== 'face') return null;
     if (who !== undefined && who !== 'each') return null;
-    const entry = Object.freeze({ surface, show, who: 'each' as const });
+    const entry = internPictureAsk(surface, show);
     if (i === 0) {
       s0 = surface;
       e0 = entry;

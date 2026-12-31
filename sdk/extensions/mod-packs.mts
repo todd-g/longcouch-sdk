@@ -45,7 +45,23 @@ export type ModPackSelection = Readonly<Record<string, boolean>> | ReadonlyMap<s
 
 const VALID_CATEGORIES = new Set<ModPackCategory>(['unlock', 'fix', 'mutator']);
 const VALID_APPLY_MODES = new Set<ModPackApplyMode>(['boot', 'every-frame']);
-const LOWERCASE_HEX_RE = /^[0-9a-f]{8,128}$/;
+const EMPTY_PACKS: readonly ModPack[] = Object.freeze([]);
+const EMPTY_PATCHES: readonly RamPatch[] = Object.freeze([]);
+const EMPTY_STRINGS: readonly string[] = Object.freeze([]);
+
+// Tracks deeply-frozen ModPacks produced by validateModPack() so collectRamPatches()
+// and matchesModPack() can skip redundant patch re-validation and lowercasing.
+const VALIDATED_MOD_PACKS = new WeakSet<ModPack>();
+
+function isLowercaseHex(s: string): boolean {
+  const len = s.length;
+  if (len < 8 || len > 128) return false;
+  for (let i = 0; i < len; i++) {
+    const c = s.charCodeAt(i);
+    if (!((c >= 48 && c <= 57) || (c >= 97 && c <= 102))) return false;
+  }
+  return true;
+}
 
 function compareStrings(a: string, b: string): number {
   return a < b ? -1 : a > b ? 1 : 0;
@@ -223,7 +239,7 @@ export function validateModPack(pack: ModPack): ModPack {
     const hashes: string[] = [];
     for (let i = 0; i < rawRomHashes.length; i++) {
       const hash: unknown = rawRomHashes[i];
-      if (typeof hash !== 'string' || !LOWERCASE_HEX_RE.test(hash)) {
+      if (typeof hash !== 'string' || !isLowercaseHex(hash)) {
         throw new TypeError(`ModPack "${meta.id}" has invalid lowercase hex romHash at index ${i}`);
       }
       if (!seenHashes.has(hash)) {
@@ -259,7 +275,39 @@ export function validateModPack(pack: ModPack): ModPack {
     result.romHashes = frozenRomHashes;
   }
 
-  return Object.freeze(result);
+  const frozen = Object.freeze(result);
+  VALIDATED_MOD_PACKS.add(frozen);
+  return frozen;
+}
+
+function normalizeRomHash(raw: string | null | undefined): string {
+  if (typeof raw !== 'string' || raw.length === 0) return '';
+  const trimmed = raw.trim();
+  return trimmed.length > 0 ? trimmed.toLowerCase() : '';
+}
+
+function matchesModPackNormalized(
+  pack: ModPack,
+  game: string | null | undefined,
+  normalizedRomHash: string,
+): boolean {
+  if (!pack || typeof pack !== 'object' || !pack.meta) return false;
+  if (!matchesExtensionScope(pack.meta.scope, game)) return false;
+
+  const hashes = pack.romHashes;
+  if (hashes !== undefined && hashes.length > 0) {
+    if (!normalizedRomHash) return false;
+    const preLower = VALIDATED_MOD_PACKS.has(pack);
+    for (let i = 0; i < hashes.length; i++) {
+      const h = hashes[i]!;
+      if ((preLower ? h : h.toLowerCase()) === normalizedRomHash) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  return true;
 }
 
 /**
@@ -267,26 +315,7 @@ export function validateModPack(pack: ModPack): ModPack {
  * Enforces both `pack.meta.scope` and `pack.romHashes` (when pinned).
  */
 export function matchesModPack(pack: ModPack, ctx: ModPackMatchContext = {}): boolean {
-  if (!pack || typeof pack !== 'object' || !pack.meta) return false;
-  if (!matchesExtensionScope(pack.meta.scope, ctx?.game)) return false;
-
-  const hashes = pack.romHashes;
-  if (hashes !== undefined && hashes.length > 0) {
-    const rawRomHash = ctx?.romHash;
-    if (typeof rawRomHash !== 'string') return false;
-    const normalized = rawRomHash.trim().toLowerCase();
-    if (!normalized) return false;
-    let matched = false;
-    for (let i = 0; i < hashes.length; i++) {
-      if (hashes[i]!.toLowerCase() === normalized) {
-        matched = true;
-        break;
-      }
-    }
-    if (!matched) return false;
-  }
-
-  return true;
+  return matchesModPackNormalized(pack, ctx?.game, normalizeRomHash(ctx?.romHash));
 }
 
 function readSelectionOverride(
@@ -307,6 +336,18 @@ function readSelectionOverride(
   return undefined;
 }
 
+function isStrictlySortedUniquePacks(packs: readonly ModPack[]): boolean {
+  let prevId = '';
+  for (let i = 0; i < packs.length; i++) {
+    const pack = packs[i];
+    if (!pack || !pack.meta || typeof pack.meta.id !== 'string') return false;
+    const id = pack.meta.id;
+    if (i > 0 && !(prevId < id)) return false;
+    prevId = id;
+  }
+  return true;
+}
+
 /**
  * Resolves the deterministic, ID-sorted list of active `ModPack`s for a game/ROM.
  * Honors `meta.defaultEnabled` unless explicitly overridden in `selection`.
@@ -316,7 +357,22 @@ export function resolveActiveModPacks(
   selection: ModPackSelection | null | undefined,
   ctx: ModPackMatchContext = {},
 ): readonly ModPack[] {
-  if (!Array.isArray(packs) || packs.length === 0) return Object.freeze([]);
+  if (!Array.isArray(packs) || packs.length === 0) return EMPTY_PACKS;
+
+  const game = ctx?.game;
+  const normalizedRomHash = normalizeRomHash(ctx?.romHash);
+
+  if (isStrictlySortedUniquePacks(packs)) {
+    const active: ModPack[] = [];
+    for (let i = 0; i < packs.length; i++) {
+      const pack = packs[i]!;
+      if (!matchesModPackNormalized(pack, game, normalizedRomHash)) continue;
+      const override = readSelectionOverride(selection, pack.meta.id);
+      const enabled = override !== undefined ? override : pack.meta.defaultEnabled === true;
+      if (enabled) active.push(pack);
+    }
+    return active.length === 0 ? EMPTY_PACKS : Object.freeze(active);
+  }
 
   const uniqueById = new Map<string, ModPack>();
   for (let i = 0; i < packs.length; i++) {
@@ -327,13 +383,14 @@ export function resolveActiveModPacks(
 
   const active: ModPack[] = [];
   for (const pack of uniqueById.values()) {
-    if (!matchesModPack(pack, ctx)) continue;
+    if (!matchesModPackNormalized(pack, game, normalizedRomHash)) continue;
     const override = readSelectionOverride(selection, pack.meta.id);
     const enabled = override !== undefined ? override : pack.meta.defaultEnabled === true;
     if (enabled) active.push(pack);
   }
 
-  active.sort((a, b) => compareStrings(a.meta.id, b.meta.id));
+  if (active.length === 0) return EMPTY_PACKS;
+  if (active.length > 1) active.sort((a, b) => compareStrings(a.meta.id, b.meta.id));
   return Object.freeze(active);
 }
 
@@ -348,32 +405,43 @@ export function collectRamPatches(packs: readonly ModPack[], mode?: ModPackApply
   if (mode !== undefined && !VALID_APPLY_MODES.has(mode)) {
     throw new TypeError(`Invalid ModPackApplyMode "${String(mode)}"`);
   }
-  if (!Array.isArray(packs) || packs.length === 0) return Object.freeze([]);
+  if (!Array.isArray(packs) || packs.length === 0) return EMPTY_PATCHES;
 
-  const uniqueById = new Map<string, ModPack>();
-  for (let i = 0; i < packs.length; i++) {
-    const pack = packs[i];
-    if (!pack || !pack.meta || typeof pack.meta.id !== 'string') continue;
-    if (mode !== undefined && pack.applyAt !== mode) continue;
-    uniqueById.set(pack.meta.id, pack);
+  let ordered: readonly ModPack[];
+  if (isStrictlySortedUniquePacks(packs)) {
+    ordered = packs;
+  } else {
+    const uniqueById = new Map<string, ModPack>();
+    for (let i = 0; i < packs.length; i++) {
+      const pack = packs[i];
+      if (!pack || !pack.meta || typeof pack.meta.id !== 'string') continue;
+      if (mode !== undefined && pack.applyAt !== mode) continue;
+      uniqueById.set(pack.meta.id, pack);
+    }
+    if (uniqueById.size === 0) return EMPTY_PATCHES;
+    ordered = Array.from(uniqueById.values()).sort((a, b) => compareStrings(a.meta.id, b.meta.id));
   }
 
-  const sortedPacks = Array.from(uniqueById.values()).sort((a, b) => compareStrings(a.meta.id, b.meta.id));
-  const merged = new Map<string, RamPatch>();
+  // Integer key `(address << 2) | width` fits cleanly in a 26-bit Smi (address < 0x800000).
+  const merged = new Map<number, RamPatch>();
 
-  for (let i = 0; i < sortedPacks.length; i++) {
-    const pack = sortedPacks[i]!;
+  for (let i = 0; i < ordered.length; i++) {
+    const pack = ordered[i]!;
+    if (mode !== undefined && pack.applyAt !== mode) continue;
+    const preValidated = VALIDATED_MOD_PACKS.has(pack);
     const patches = pack.patches;
     for (let j = 0; j < patches.length; j++) {
-      const clean = validateRamPatch(patches[j]!, `ModPack "${pack.meta.id}" patch[${j}]`);
-      const key = `${clean.address}:${clean.width}`;
+      const clean = preValidated
+        ? patches[j]!
+        : validateRamPatch(patches[j]!, `ModPack "${pack.meta.id}" patch[${j}]`);
+      const key = (clean.address << 2) | clean.width;
       // Delete before set so later-pack overrides sit in deterministic later-pack order.
       if (merged.has(key)) merged.delete(key);
       merged.set(key, clean);
     }
   }
 
-  return Object.freeze(Array.from(merged.values()));
+  return merged.size === 0 ? EMPTY_PATCHES : Object.freeze(Array.from(merged.values()));
 }
 
 /**
@@ -381,7 +449,15 @@ export function collectRamPatches(packs: readonly ModPack[], mode?: ModPackApply
  * `startingDigest(memory, inputDelay, cheatIds)` in `sdk/play/lobby.mjs`.
  */
 export function activeCheatIds(packs: readonly ModPack[]): readonly string[] {
-  if (!Array.isArray(packs) || packs.length === 0) return Object.freeze([]);
+  if (!Array.isArray(packs) || packs.length === 0) return EMPTY_STRINGS;
+  if (isStrictlySortedUniquePacks(packs)) {
+    const out: string[] = [];
+    for (let i = 0; i < packs.length; i++) {
+      const id = packs[i]!.meta.id;
+      if (id.length > 0) out.push(id);
+    }
+    return out.length === 0 ? EMPTY_STRINGS : Object.freeze(out);
+  }
   const unique = new Set<string>();
   for (let i = 0; i < packs.length; i++) {
     const id = packs[i]?.meta?.id;
@@ -389,5 +465,5 @@ export function activeCheatIds(packs: readonly ModPack[]): readonly string[] {
       unique.add(id);
     }
   }
-  return Object.freeze([...unique].sort(compareStrings));
+  return unique.size === 0 ? EMPTY_STRINGS : Object.freeze([...unique].sort(compareStrings));
 }

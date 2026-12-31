@@ -100,33 +100,22 @@ function validateParsedPad(raw: unknown, controls: ControlLimits): Readonly<PadI
   if (typeof raw !== 'object' || raw === null || Array.isArray(raw)) {
     throw new RangeError('Invalid recorded pad: pad must be a plain object');
   }
-  const keys = Object.keys(raw);
-  if (keys.length !== 5) {
-    throw new RangeError('Invalid recorded pad: pad must contain exactly buttons, lx, ly, cx, cy');
-  }
   const rec = raw as Record<string, unknown>;
-  if (
-    keys[0] !== 'buttons' ||
-    keys[1] !== 'lx' ||
-    keys[2] !== 'ly' ||
-    keys[3] !== 'cx' ||
-    keys[4] !== 'cy'
-  ) {
-    if (
-      !Object.hasOwn(rec, 'buttons') ||
-      !Object.hasOwn(rec, 'lx') ||
-      !Object.hasOwn(rec, 'ly') ||
-      !Object.hasOwn(rec, 'cx') ||
-      !Object.hasOwn(rec, 'cy')
-    ) {
-      throw new RangeError('Invalid recorded pad: missing pad field');
-    }
-  }
   const buttons = rec.buttons;
   const lx = rec.lx;
   const ly = rec.ly;
   const cx = rec.cx;
   const cy = rec.cy;
+  if (
+    !Object.hasOwn(rec, 'buttons') ||
+    !Object.hasOwn(rec, 'lx') ||
+    !Object.hasOwn(rec, 'ly') ||
+    !Object.hasOwn(rec, 'cx') ||
+    !Object.hasOwn(rec, 'cy') ||
+    Object.keys(rec).length !== 5
+  ) {
+    throw new RangeError('Invalid recorded pad: pad must contain exactly buttons, lx, ly, cx, cy');
+  }
   if (
     typeof buttons !== 'number' ||
     typeof lx !== 'number' ||
@@ -273,17 +262,27 @@ export function createReplayController(tape: BotInputTape): ReplayController {
   const indexedTracks: { readonly seat: Slot; readonly track: IndexedTrack }[] = [];
   const seats: Slot[] = [];
   for (const track of tape.tracks) {
+    const first = track.changes[0] ?? null;
+    const second = track.changes.length > 1 ? track.changes[1]! : null;
     const indexed: IndexedTrack = {
       firstFrame: track.firstFrame,
       lastFrame: track.lastFrame,
       changes: track.changes,
       hint: 0,
+      curFrame: first ? first.frame : Infinity,
+      nextFrame: second ? second.frame : Infinity,
+      curEntry: first,
     };
     bySeat[track.seat] = indexed;
     indexedTracks.push({ seat: track.seat, track: indexed });
     seats.push(track.seat);
   }
   const frozenSeats = Object.freeze(seats);
+  const t0 = bySeat[0];
+  const t1 = bySeat[1];
+  const t2 = bySeat[2];
+  const t3 = bySeat[3];
+  const hasAllFour = t0 !== null && t1 !== null && t2 !== null && t3 !== null;
 
   return {
     tape,
@@ -294,9 +293,39 @@ export function createReplayController(tape: BotInputTape): ReplayController {
     },
     padAt(seat: Slot, frame: number): Readonly<PadInput> {
       const track = isSlot(seat) ? bySeat[seat]! : null;
-      return track !== null ? (lookupChange(track, frame)?.pad ?? NEUTRAL_PAD) : NEUTRAL_PAD;
+      if (track === null) return NEUTRAL_PAD;
+      if (
+        typeof frame === 'number' &&
+        frame >= track.curFrame &&
+        frame < track.nextFrame &&
+        frame <= track.lastFrame &&
+        ((frame | 0) === frame || Number.isSafeInteger(frame))
+      ) {
+        return track.curEntry !== null ? track.curEntry.pad : NEUTRAL_PAD;
+      }
+      return lookupChange(track, frame)?.pad ?? NEUTRAL_PAD;
     },
     padsForFrame(frame: number): Partial<Record<Slot, Readonly<PadInput>>> {
+      if (!isFrameIndex(frame)) return {};
+      if (hasAllFour) {
+        const e0 =
+          frame >= t0.curFrame && frame < t0.nextFrame && frame <= t0.lastFrame ? t0.curEntry : lookupChange(t0, frame);
+        const e1 =
+          frame >= t1.curFrame && frame < t1.nextFrame && frame <= t1.lastFrame ? t1.curEntry : lookupChange(t1, frame);
+        const e2 =
+          frame >= t2.curFrame && frame < t2.nextFrame && frame <= t2.lastFrame ? t2.curEntry : lookupChange(t2, frame);
+        const e3 =
+          frame >= t3.curFrame && frame < t3.nextFrame && frame <= t3.lastFrame ? t3.curEntry : lookupChange(t3, frame);
+        if (e0 !== null && e1 !== null && e2 !== null && e3 !== null) {
+          return { 0: e0.pad, 1: e1.pad, 2: e2.pad, 3: e3.pad };
+        }
+        const pads: Partial<Record<Slot, Readonly<PadInput>>> = {};
+        if (e0 !== null) pads[0] = e0.pad;
+        if (e1 !== null) pads[1] = e1.pad;
+        if (e2 !== null) pads[2] = e2.pad;
+        if (e3 !== null) pads[3] = e3.pad;
+        return pads;
+      }
       const pads: Partial<Record<Slot, Readonly<PadInput>>> = {};
       for (let i = 0; i < indexedTracks.length; i++) {
         const item = indexedTracks[i]!;
