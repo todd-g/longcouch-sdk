@@ -217,7 +217,7 @@ function round4(value: number): number {
 }
 
 function isValidSeat(seat: unknown): seat is number {
-  return typeof seat === 'number' && Number.isSafeInteger(seat) && seat >= 0;
+  return typeof seat === 'number' && ((seat | 0) === seat ? seat >= 0 : Number.isSafeInteger(seat) && seat >= 0);
 }
 
 function clampMaxPulseMs(value: unknown): number {
@@ -296,12 +296,20 @@ function buildPresetCatalog(
   return catalog;
 }
 
+const DEFAULT_PRESET_CATALOG: ReadonlyMap<string, HapticPattern> = buildPresetCatalog(
+  undefined,
+  HAPTIC_MAX_PULSE_MS,
+);
+
 export function resolveHapticPattern(
   kind: unknown,
   overrides?: HapticPresetMap,
   maxPulseMs = HAPTIC_MAX_PULSE_MS,
 ): HapticPattern {
   const boundedMax = clampMaxPulseMs(maxPulseMs);
+  if (overrides === undefined && boundedMax === HAPTIC_MAX_PULSE_MS) {
+    return lookupCatalogPattern(DEFAULT_PRESET_CATALOG, kind);
+  }
   const catalog = buildPresetCatalog(overrides, boundedMax);
   return lookupCatalogPattern(catalog, kind);
 }
@@ -406,7 +414,10 @@ export function createGamepadHaptics(options: GamepadHapticsOptions = {}): Gamep
   const vibrateFallback = typeof options.vibrate === 'function' ? options.vibrate : null;
   const gamepadForSeat = typeof options.gamepadForSeat === 'function' ? options.gamepadForSeat : null;
   const maxPulseMs = clampMaxPulseMs(options.maxPulseMs);
-  const catalog = buildPresetCatalog(options.presets, maxPulseMs);
+  const catalog =
+    options.presets === undefined && maxPulseMs === HAPTIC_MAX_PULSE_MS
+      ? DEFAULT_PRESET_CATALOG
+      : buildPresetCatalog(options.presets, maxPulseMs);
 
   let explicitDefaultSeats: readonly number[] | null = null;
   if (options.defaultSeats !== undefined) {
@@ -467,12 +478,14 @@ export function createGamepadHaptics(options: GamepadHapticsOptions = {}): Gamep
     rawPads: readonly (GamepadLike | null | undefined)[],
     index: number,
   ): GamepadLike | null {
+    const direct = rawPads[index];
+    if (direct && direct.connected !== false && (direct.index === index || direct.index === undefined)) {
+      return direct;
+    }
     for (let i = 0; i < rawPads.length; i++) {
       const pad = rawPads[i];
       if (pad && pad.connected !== false && pad.index === index) return pad;
     }
-    const direct = rawPads[index];
-    if (direct && direct.connected !== false && direct.index === undefined) return direct;
     return null;
   }
 
@@ -480,41 +493,41 @@ export function createGamepadHaptics(options: GamepadHapticsOptions = {}): Gamep
     seat: number,
     rawPads: readonly (GamepadLike | null | undefined)[],
   ): readonly GamepadLike[] {
+    if (!gamepadForSeat) {
+      const byIndex = lookupPadByIndex(rawPads, seat);
+      return byIndex ? [byIndex] : [];
+    }
+
     const connectedPads: GamepadLike[] = [];
     for (let i = 0; i < rawPads.length; i++) {
       const pad = rawPads[i];
       if (pad && pad.connected !== false) connectedPads.push(pad);
     }
 
-    if (gamepadForSeat) {
-      let resolved: GamepadSeatResolution;
-      try {
-        resolved = gamepadForSeat(seat, connectedPads);
-      } catch {
-        errors++;
-        return [];
-      }
-      const items = Array.isArray(resolved) ? resolved : [resolved];
-      const matched: GamepadLike[] = [];
-      const seen = new Set<GamepadLike>();
-      for (let i = 0; i < items.length; i++) {
-        const item = items[i];
-        let pad: GamepadLike | null = null;
-        if (typeof item === 'number' && Number.isSafeInteger(item) && item >= 0) {
-          pad = lookupPadByIndex(rawPads, item);
-        } else if (item && typeof item === 'object' && item.connected !== false) {
-          pad = item as GamepadLike;
-        }
-        if (pad && !seen.has(pad)) {
-          seen.add(pad);
-          matched.push(pad);
-        }
-      }
-      return matched;
+    let resolved: GamepadSeatResolution;
+    try {
+      resolved = gamepadForSeat(seat, connectedPads);
+    } catch {
+      errors++;
+      return [];
     }
-
-    const byIndex = lookupPadByIndex(rawPads, seat);
-    return byIndex ? [byIndex] : [];
+    const items = Array.isArray(resolved) ? resolved : [resolved];
+    const matched: GamepadLike[] = [];
+    const seen = items.length > 1 ? new Set<GamepadLike>() : null;
+    for (let i = 0; i < items.length; i++) {
+      const item = items[i];
+      let pad: GamepadLike | null = null;
+      if (typeof item === 'number' && ((item | 0) === item ? item >= 0 : Number.isSafeInteger(item) && item >= 0)) {
+        pad = lookupPadByIndex(rawPads, item);
+      } else if (item && typeof item === 'object' && item.connected !== false) {
+        pad = item as GamepadLike;
+      }
+      if (pad && (!seen || !seen.has(pad))) {
+        if (seen) seen.add(pad);
+        matched.push(pad);
+      }
+    }
+    return matched;
   }
 
   function resolveTargetSeats(
@@ -579,19 +592,82 @@ export function createGamepadHaptics(options: GamepadHapticsOptions = {}): Gamep
     } catch {}
   }
 
+  function dispatchSinglePadPulse(
+    seat: number,
+    pad: GamepadLike | null,
+    durationMs: number,
+    scaledStrong: number,
+    scaledWeak: number,
+    dispatchedActuators?: Set<GamepadVibrationActuatorLike> | null,
+  ): boolean {
+    if (pad !== null) {
+      if (isDualRumbleSupported(pad)) {
+        const actuator = pad.vibrationActuator!;
+        if (dispatchedActuators) {
+          if (dispatchedActuators.has(actuator)) return true;
+          dispatchedActuators.add(actuator);
+        }
+        const state = getSeatState(seat);
+        state.actuators.add(actuator);
+        try {
+          const result = actuator.playEffect!('dual-rumble', {
+            startDelay: 0,
+            duration: durationMs,
+            weakMagnitude: scaledWeak,
+            strongMagnitude: scaledStrong,
+          });
+          swallowPromise(result, () => {
+            errors++;
+          });
+          pulsesSent++;
+          recordPulseTimestamp();
+          return true;
+        } catch {
+          errors++;
+          return false;
+        }
+      }
+      if (!vibrateFallback) {
+        unsupportedCalls++;
+        return false;
+      }
+      unsupportedCalls++;
+    } else if (!vibrateFallback) {
+      unsupportedCalls++;
+      return false;
+    }
+
+    try {
+      vibrateFallback(durationMs);
+      vibrateSeats.add(seat);
+      pulsesSent++;
+      recordPulseTimestamp();
+      return true;
+    } catch {
+      errors++;
+      return false;
+    }
+  }
+
   function dispatchPulseToSeat(
     seat: number,
     pulse: HapticPulse,
-    dispatchedActuators?: Set<GamepadVibrationActuatorLike>,
+    dispatchedActuators?: Set<GamepadVibrationActuatorLike> | null,
     cachedRawPads?: readonly (GamepadLike | null | undefined)[],
+    cachedPads?: readonly GamepadLike[],
   ): boolean {
     if (closed || !enabled || intensity <= 0) return false;
-    const scaledStrong = round4(clamp01(pulse.strongMagnitude * intensity));
-    const scaledWeak = round4(clamp01(pulse.weakMagnitude * intensity));
+    const scaledStrong = intensity === 1 ? pulse.strongMagnitude : round4(clamp01(pulse.strongMagnitude * intensity));
+    const scaledWeak = intensity === 1 ? pulse.weakMagnitude : round4(clamp01(pulse.weakMagnitude * intensity));
     if (scaledStrong <= 0 && scaledWeak <= 0) return false;
 
-    const rawPads = cachedRawPads ?? readGamepads(getGamepads);
-    const pads = resolvePadsForSeat(seat, rawPads);
+    if (cachedPads === undefined && !gamepadForSeat) {
+      const rawPads = cachedRawPads ?? readGamepads(getGamepads);
+      const pad = lookupPadByIndex(rawPads, seat);
+      return dispatchSinglePadPulse(seat, pad, pulse.durationMs, scaledStrong, scaledWeak, dispatchedActuators);
+    }
+
+    const pads = cachedPads ?? resolvePadsForSeat(seat, cachedRawPads ?? readGamepads(getGamepads));
     const state = getSeatState(seat);
     let sent = false;
     let sawUnsupportedPad = false;
@@ -656,18 +732,33 @@ export function createGamepadHaptics(options: GamepadHapticsOptions = {}): Gamep
     seat: number,
     pattern: HapticPattern,
     rawPads: readonly (GamepadLike | null | undefined)[],
-    dispatchedActuators: Set<GamepadVibrationActuatorLike>,
+    dispatchedActuators: Set<GamepadVibrationActuatorLike> | null,
   ): boolean {
     cancelSeatTimers(seat);
+
+    // Fast path for single immediate pulse (e.g. tap, hit, moment, countdown, RumblePakBridge 60Hz ticks).
+    if (pattern.length === 1) {
+      const p0 = pattern[0]!;
+      const delay0 = p0.delayMs ?? 0;
+      if (delay0 === 0) {
+        const scaledStrong = intensity === 1 ? p0.strongMagnitude : round4(clamp01(p0.strongMagnitude * intensity));
+        const scaledWeak = intensity === 1 ? p0.weakMagnitude : round4(clamp01(p0.weakMagnitude * intensity));
+        if (scaledStrong <= 0 && scaledWeak <= 0) return false;
+        if (!gamepadForSeat) {
+          const pad = lookupPadByIndex(rawPads, seat);
+          return dispatchSinglePadPulse(seat, pad, p0.durationMs, scaledStrong, scaledWeak, dispatchedActuators);
+        }
+        return dispatchPulseToSeat(seat, p0, dispatchedActuators, rawPads);
+      }
+    }
 
     // Ensure at least one pulse produces non-zero scaled magnitude before checking device support.
     let hasAudiblePulse = false;
     for (let i = 0; i < pattern.length; i++) {
       const p = pattern[i]!;
-      if (
-        round4(clamp01(p.strongMagnitude * intensity)) > 0 ||
-        round4(clamp01(p.weakMagnitude * intensity)) > 0
-      ) {
+      const s = intensity === 1 ? p.strongMagnitude : round4(clamp01(p.strongMagnitude * intensity));
+      const w = intensity === 1 ? p.weakMagnitude : round4(clamp01(p.weakMagnitude * intensity));
+      if (s > 0 || w > 0) {
         hasAudiblePulse = true;
         break;
       }
@@ -697,12 +788,12 @@ export function createGamepadHaptics(options: GamepadHapticsOptions = {}): Gamep
       cursorMs = startOffsetMs + pulse.durationMs;
 
       if (startOffsetMs === 0) {
-        if (dispatchPulseToSeat(seat, pulse, dispatchedActuators, rawPads)) {
+        if (dispatchPulseToSeat(seat, pulse, dispatchedActuators, rawPads, pads)) {
           anyDispatchedOrScheduled = true;
         }
       } else {
-        const scaledStrong = round4(clamp01(pulse.strongMagnitude * intensity));
-        const scaledWeak = round4(clamp01(pulse.weakMagnitude * intensity));
+        const scaledStrong = intensity === 1 ? pulse.strongMagnitude : round4(clamp01(pulse.strongMagnitude * intensity));
+        const scaledWeak = intensity === 1 ? pulse.weakMagnitude : round4(clamp01(pulse.weakMagnitude * intensity));
         if (scaledStrong <= 0 && scaledWeak <= 0) continue;
 
         let handle: HapticTimerHandle;
@@ -743,14 +834,19 @@ export function createGamepadHaptics(options: GamepadHapticsOptions = {}): Gamep
     }
   }
 
-  function playPattern(pattern: HapticPattern, seat?: number | null): boolean {
-    if (closed || !enabled || intensity <= 0) return false;
-    const clean = sanitizePattern(pattern, maxPulseMs);
-    if (!clean) return false;
+  function playCleanPattern(clean: HapticPattern, seat?: number | null): boolean {
+    if (seat !== undefined && seat !== null) {
+      if (!isValidSeat(seat)) return false;
+      const rawPads = readGamepads(getGamepads);
+      return schedulePatternOnSeat(seat, clean, rawPads, null);
+    }
 
     const rawPads = readGamepads(getGamepads);
     const seats = resolveTargetSeats(seat, rawPads);
     if (!seats || seats.length === 0) return false;
+    if (seats.length === 1) {
+      return schedulePatternOnSeat(seats[0]!, clean, rawPads, null);
+    }
 
     const dispatchedActuators = new Set<GamepadVibrationActuatorLike>();
     let any = false;
@@ -762,17 +858,65 @@ export function createGamepadHaptics(options: GamepadHapticsOptions = {}): Gamep
     return any;
   }
 
+  function playPattern(pattern: HapticPattern, seat?: number | null): boolean {
+    if (closed || !enabled || intensity <= 0) return false;
+    const clean = sanitizePattern(pattern, maxPulseMs);
+    if (!clean) return false;
+    return playCleanPattern(clean, seat);
+  }
+
   function playPulse(pulse: HapticPulse, seat?: number | null): boolean {
     if (closed || !enabled || intensity <= 0) return false;
-    const clean = sanitizePulse(pulse, maxPulseMs);
-    if (!clean) return false;
-    return playPattern([clean], seat);
+    if (!pulse || typeof pulse !== 'object') return false;
+    const rawDuration = pulse.durationMs;
+    const rawStrong = pulse.strongMagnitude;
+    const rawWeak = pulse.weakMagnitude;
+    const rawDelay = pulse.delayMs;
+    if (typeof rawDuration !== 'number' || !Number.isFinite(rawDuration) || rawDuration <= 0) return false;
+    if (typeof rawStrong !== 'number' || !Number.isFinite(rawStrong)) return false;
+    if (typeof rawWeak !== 'number' || !Number.isFinite(rawWeak)) return false;
+    if (rawDelay !== undefined && (typeof rawDelay !== 'number' || !Number.isFinite(rawDelay) || rawDelay < 0)) {
+      return false;
+    }
+
+    const durationMs = Math.min(maxPulseMs, Math.max(1, Math.round(rawDuration)));
+    const clampedStrong = round4(clamp01(rawStrong));
+    const clampedWeak = round4(clamp01(rawWeak));
+
+    // Zero-allocation fast path for immediate single-seat pulses (e.g. 60Hz RumblePakBridge ticks).
+    if (rawDelay === undefined || rawDelay === 0) {
+      if (seat !== undefined && seat !== null) {
+        if (!isValidSeat(seat)) return false;
+        cancelSeatTimers(seat);
+        const scaledStrong = intensity === 1 ? clampedStrong : round4(clamp01(clampedStrong * intensity));
+        const scaledWeak = intensity === 1 ? clampedWeak : round4(clamp01(clampedWeak * intensity));
+        if (scaledStrong <= 0 && scaledWeak <= 0) return false;
+        const rawPads = readGamepads(getGamepads);
+        if (!gamepadForSeat) {
+          const pad = lookupPadByIndex(rawPads, seat);
+          return dispatchSinglePadPulse(seat, pad, durationMs, scaledStrong, scaledWeak, null);
+        }
+        return dispatchPulseToSeat(
+          seat,
+          { durationMs, strongMagnitude: clampedStrong, weakMagnitude: clampedWeak },
+          null,
+          rawPads,
+        );
+      }
+      return playCleanPattern([{ durationMs, strongMagnitude: clampedStrong, weakMagnitude: clampedWeak }], seat);
+    }
+
+    const clampedDelay = Math.min(maxPulseMs, Math.round(rawDelay));
+    return playCleanPattern(
+      [{ durationMs, strongMagnitude: clampedStrong, weakMagnitude: clampedWeak, delayMs: clampedDelay }],
+      seat,
+    );
   }
 
   function play(kind: string, seat?: number | null): boolean {
     if (closed || !enabled || intensity <= 0) return false;
     const pattern = lookupCatalogPattern(catalog, kind);
-    return playPattern(pattern, seat);
+    return playCleanPattern(pattern, seat);
   }
 
   function handleRequest(req: HapticCueRequest): boolean {
@@ -915,6 +1059,18 @@ export function createRumblePakBridge(options: RumblePakBridgeOptions): RumblePa
       : Math.min(watchdogMs, HAPTIC_DEFAULT_RUMBLE_PULSE_MS);
   const pulseDurationMs = Math.min(HAPTIC_MAX_PULSE_MS, Math.max(16, rawPulseMs));
 
+  // Precompute bounded PWM pulse objects for each possible window sum (1..windowSize).
+  const dutyPulses: (HapticPulse | null)[] = new Array(windowSize + 1);
+  dutyPulses[0] = null;
+  for (let s = 1; s <= windowSize; s++) {
+    const duty = s / windowSize;
+    dutyPulses[s] = Object.freeze({
+      durationMs: pulseDurationMs,
+      strongMagnitude: round4(duty * duty),
+      weakMagnitude: round4(duty),
+    });
+  }
+
   const configuredPorts = options.seats ?? [0, 1, 2, 3];
   const ports: PortWindowState[] = [];
   const seenPorts = new Set<number>();
@@ -1021,21 +1177,13 @@ export function createRumblePakBridge(options: RumblePakBridgeOptions): RumblePa
       const bit = (sanitizedMask >> p.port) & 1;
       const evicted = p.samples[p.cursor]!;
       p.samples[p.cursor] = bit;
-      p.cursor = (p.cursor + 1) % windowSize;
-      p.sum += bit - evicted;
+      const nextCursor = p.cursor + 1;
+      p.cursor = nextCursor === windowSize ? 0 : nextCursor;
+      const sum = p.sum + bit - evicted;
+      p.sum = sum;
 
-      const duty = p.sum / windowSize;
-      if (duty > 0) {
-        const weakMagnitude = round4(duty);
-        const strongMagnitude = round4(duty * duty);
-        const sent = haptics.playPulse(
-          {
-            durationMs: pulseDurationMs,
-            strongMagnitude,
-            weakMagnitude,
-          },
-          p.seat,
-        );
+      if (sum > 0) {
+        const sent = haptics.playPulse(dutyPulses[sum]!, p.seat);
         if (sent) {
           pulsesSent++;
         } else {

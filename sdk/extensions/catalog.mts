@@ -14,10 +14,7 @@ import {
   type ExtensionType,
 } from './manifest.mts';
 import {
-  activeCheatIds as collectActiveCheatIds,
-  collectRamPatches,
   matchesModPack,
-  resolveActiveModPacks,
   validateModPack,
   type ModPack,
   type ModPackApplyMode,
@@ -122,6 +119,42 @@ export interface ExtensionCatalog {
 }
 
 const HOST_REQUIRED_TYPES = new Set<ExtensionType>(['mod-pack', 'bot', 'bot-modifier']);
+const RES_UNKNOWN: SetEnabledResult = Object.freeze({ ok: false as const, reason: 'unknown' as const });
+const RES_HOST_ONLY: SetEnabledResult = Object.freeze({ ok: false as const, reason: 'host-only' as const });
+const RES_LOCKED: SetEnabledResult = Object.freeze({ ok: false as const, reason: 'locked-during-match' as const });
+const RES_OK_CHANGED: SetEnabledResult = Object.freeze({ ok: true as const, changed: true });
+const RES_OK_UNCHANGED: SetEnabledResult = Object.freeze({ ok: true as const, changed: false });
+const EMPTY_STRINGS: readonly string[] = Object.freeze([]);
+const EMPTY_PACKS: readonly ModPack[] = Object.freeze([]);
+const EMPTY_PATCHES: readonly RamPatch[] = Object.freeze([]);
+const INVALID_APPLY_RESULT: ApplyRoomSelectionResult = Object.freeze({
+  ok: false,
+  applied: EMPTY_STRINGS,
+  ignored: EMPTY_STRINGS,
+});
+
+function normalizeRomHash(raw: string | null | undefined): string {
+  if (typeof raw !== 'string' || raw.length === 0) return '';
+  const trimmed = raw.trim();
+  return trimmed.length > 0 ? trimmed.toLowerCase() : '';
+}
+
+function validatedPackMatches(
+  pack: ModPack,
+  game: string | null | undefined,
+  normalizedRomHash: string,
+): boolean {
+  if (!matchesExtensionScope(pack.meta.scope, game)) return false;
+  const hashes = pack.romHashes;
+  if (hashes !== undefined && hashes.length > 0) {
+    if (!normalizedRomHash) return false;
+    for (let i = 0; i < hashes.length; i++) {
+      if (hashes[i] === normalizedRomHash) return true;
+    }
+    return false;
+  }
+  return true;
+}
 
 function compareStrings(a: string, b: string): number {
   return a < b ? -1 : a > b ? 1 : 0;
@@ -364,6 +397,8 @@ export function createExtensionCatalog(entries: readonly CatalogEntryInput[]): E
   function forGame(ctx: CatalogGameQuery = {}): CatalogGameView {
     const matchRunning = Boolean(ctx?.matchRunning);
     const role: CatalogRole = ctx?.role === 'guest' ? 'guest' : 'host';
+    const game = ctx?.game;
+    const normalizedRomHash = normalizeRomHash(ctx?.romHash);
 
     const list: CatalogEntryState[] = [];
     let activeCount = 0;
@@ -372,46 +407,55 @@ export function createExtensionCatalog(entries: readonly CatalogEntryInput[]): E
 
     for (let i = 0; i < sortedEntries.length; i++) {
       const entry = sortedEntries[i]!;
-      if (!entryMatchesGame(entry, ctx)) continue;
+      const modPack = entry.modPack;
+      if (modPack !== undefined) {
+        if (!validatedPackMatches(modPack, game, normalizedRomHash)) continue;
+      } else if (!matchesExtensionScope(entry.meta.scope, game)) {
+        continue;
+      }
 
-      const hasOverride = userOverrides.has(entry.meta.id);
-      const enabled = hasOverride ? userOverrides.get(entry.meta.id)! : entry.meta.defaultEnabled === true;
+      const id = entry.meta.id;
+      const override = userOverrides.get(id);
+      const hasOverride = override !== undefined;
+      const enabled = hasOverride ? override : entry.meta.defaultEnabled === true;
       const source: SelectionSource = hasOverride ? 'user' : 'default';
       const locked = (matchRunning && entry.lockDuringMatch) || (role === 'guest' && entry.authority === 'host');
 
       if (enabled) {
         activeCount++;
-        if (source === 'default') defaultCount++;
+        if (!hasOverride) defaultCount++;
         if (entry.affectsSync) syncModCount++;
       }
 
-      const item: {
-        id: string;
-        meta: ExtensionMeta;
-        modPack?: ModPack;
-        enabled: boolean;
-        source: SelectionSource;
-        locked: boolean;
-        lockDuringMatch: boolean;
-        affectsSync: boolean;
-        authority: ExtensionAuthority;
-        category?: ModPackCategory;
-      } = {
-        id: entry.meta.id,
-        meta: entry.meta,
-        enabled,
-        source,
-        locked,
-        lockDuringMatch: entry.lockDuringMatch,
-        affectsSync: entry.affectsSync,
-        authority: entry.authority,
-      };
-      if (entry.modPack) {
-        item.modPack = entry.modPack;
-        item.category = entry.modPack.category;
+      if (modPack !== undefined) {
+        list.push(
+          Object.freeze({
+            id,
+            meta: entry.meta,
+            modPack,
+            enabled,
+            source,
+            locked,
+            lockDuringMatch: entry.lockDuringMatch,
+            affectsSync: entry.affectsSync,
+            authority: entry.authority,
+            category: modPack.category,
+          }),
+        );
+      } else {
+        list.push(
+          Object.freeze({
+            id,
+            meta: entry.meta,
+            enabled,
+            source,
+            locked,
+            lockDuringMatch: entry.lockDuringMatch,
+            affectsSync: entry.affectsSync,
+            authority: entry.authority,
+          }),
+        );
       }
-
-      list.push(Object.freeze(item));
     }
 
     return Object.freeze({
@@ -423,32 +467,22 @@ export function createExtensionCatalog(entries: readonly CatalogEntryInput[]): E
   }
 
   function setEnabled(id: string, enabled: boolean, ctx: SetEnabledContext): SetEnabledResult {
-    if (typeof id !== 'string') {
-      return Object.freeze({ ok: false as const, reason: 'unknown' as const });
-    }
+    if (typeof id !== 'string') return RES_UNKNOWN;
     const entry = entriesById.get(id);
-    if (!entry) {
-      return Object.freeze({ ok: false as const, reason: 'unknown' as const });
-    }
+    if (!entry) return RES_UNKNOWN;
 
     const role = ctx?.role;
     const matchRunning = Boolean(ctx?.matchRunning);
 
-    if (entry.authority === 'host' && role !== 'host') {
-      return Object.freeze({ ok: false as const, reason: 'host-only' as const });
-    }
-    if (entry.lockDuringMatch && matchRunning) {
-      return Object.freeze({ ok: false as const, reason: 'locked-during-match' as const });
-    }
+    if (entry.authority === 'host' && role !== 'host') return RES_HOST_ONLY;
+    if (entry.lockDuringMatch && matchRunning) return RES_LOCKED;
 
     const prev = isEnabled(entry);
     const next = Boolean(enabled);
-    if (prev === next) {
-      return Object.freeze({ ok: true as const, changed: false });
-    }
+    if (prev === next) return RES_OK_UNCHANGED;
 
     userOverrides.set(id, next);
-    return Object.freeze({ ok: true as const, changed: true });
+    return RES_OK_CHANGED;
   }
 
   function resetToDefaults(scope?: CatalogResetScope): number {
@@ -459,7 +493,7 @@ export function createExtensionCatalog(entries: readonly CatalogEntryInput[]): E
     }
 
     let cleared = 0;
-    for (const id of [...userOverrides.keys()]) {
+    for (const id of userOverrides.keys()) {
       const entry = entriesById.get(id);
       if (entry && entryMatchesResetScope(entry, scope)) {
         userOverrides.delete(id);
@@ -470,15 +504,61 @@ export function createExtensionCatalog(entries: readonly CatalogEntryInput[]): E
   }
 
   function activeModPacks(ctx: ModPackMatchContext = {}): readonly ModPack[] {
-    return resolveActiveModPacks(allModPacks, userOverrides, ctx);
+    if (allModPacks.length === 0) return EMPTY_PACKS;
+    const game = ctx?.game;
+    const normalizedRomHash = normalizeRomHash(ctx?.romHash);
+    const active: ModPack[] = [];
+    for (let i = 0; i < allModPacks.length; i++) {
+      const pack = allModPacks[i]!;
+      if (!validatedPackMatches(pack, game, normalizedRomHash)) continue;
+      const override = userOverrides.get(pack.meta.id);
+      const enabled = override !== undefined ? override : pack.meta.defaultEnabled === true;
+      if (enabled) active.push(pack);
+    }
+    return active.length === 0 ? EMPTY_PACKS : Object.freeze(active);
   }
 
   function activeCheatIds(ctx: ModPackMatchContext = {}): readonly string[] {
-    return collectActiveCheatIds(activeModPacks(ctx));
+    if (allModPacks.length === 0) return EMPTY_STRINGS;
+    const game = ctx?.game;
+    const normalizedRomHash = normalizeRomHash(ctx?.romHash);
+    const ids: string[] = [];
+    for (let i = 0; i < allModPacks.length; i++) {
+      const pack = allModPacks[i]!;
+      if (!validatedPackMatches(pack, game, normalizedRomHash)) continue;
+      const id = pack.meta.id;
+      const override = userOverrides.get(id);
+      const enabled = override !== undefined ? override : pack.meta.defaultEnabled === true;
+      if (enabled) ids.push(id);
+    }
+    return ids.length === 0 ? EMPTY_STRINGS : Object.freeze(ids);
   }
 
   function activeRamPatches(ctx: ModPackMatchContext = {}, mode?: ModPackApplyMode): readonly RamPatch[] {
-    return collectRamPatches(activeModPacks(ctx), mode);
+    if (mode !== undefined && mode !== 'boot' && mode !== 'every-frame') {
+      throw new TypeError(`Invalid ModPackApplyMode "${String(mode)}"`);
+    }
+    if (allModPacks.length === 0) return EMPTY_PATCHES;
+    const game = ctx?.game;
+    const normalizedRomHash = normalizeRomHash(ctx?.romHash);
+    let merged: Map<number, RamPatch> | null = null;
+    for (let i = 0; i < allModPacks.length; i++) {
+      const pack = allModPacks[i]!;
+      if (mode !== undefined && pack.applyAt !== mode) continue;
+      if (!validatedPackMatches(pack, game, normalizedRomHash)) continue;
+      const override = userOverrides.get(pack.meta.id);
+      const enabled = override !== undefined ? override : pack.meta.defaultEnabled === true;
+      if (!enabled) continue;
+      const patches = pack.patches;
+      if (merged === null) merged = new Map<number, RamPatch>();
+      for (let j = 0; j < patches.length; j++) {
+        const clean = patches[j]!;
+        const key = (clean.address << 2) | clean.width;
+        if (merged.has(key)) merged.delete(key);
+        merged.set(key, clean);
+      }
+    }
+    return merged === null || merged.size === 0 ? EMPTY_PATCHES : Object.freeze(Array.from(merged.values()));
   }
 
   function exportRoomSelection(): RoomSelectionSnapshot {
@@ -498,23 +578,19 @@ export function createExtensionCatalog(entries: readonly CatalogEntryInput[]): E
     snapshot: unknown,
     options?: ApplyRoomSelectionOptions,
   ): ApplyRoomSelectionResult {
-    if (!isPlainRecord(snapshot)) {
-      return Object.freeze({ ok: false, applied: Object.freeze([]), ignored: Object.freeze([]) });
-    }
+    if (!isPlainRecord(snapshot)) return INVALID_APPLY_RESULT;
     const rawVersion: unknown = snapshot.version;
     const rawSelections: unknown = snapshot.selections;
-    if (rawVersion !== 1 || !isPlainRecord(rawSelections)) {
-      return Object.freeze({ ok: false, applied: Object.freeze([]), ignored: Object.freeze([]) });
-    }
+    if (rawVersion !== 1 || !isPlainRecord(rawSelections)) return INVALID_APPLY_RESULT;
 
     const matchRunning = Boolean(options?.matchRunning);
-    const keys = Object.keys(rawSelections).sort(compareStrings);
+    const keys = Object.keys(rawSelections);
+    if (keys.length > 1) keys.sort(compareStrings);
     const applied: string[] = [];
     const ignored: string[] = [];
 
     for (let i = 0; i < keys.length; i++) {
       const id = keys[i]!;
-      if (!Object.prototype.hasOwnProperty.call(rawSelections, id)) continue;
       const val: unknown = rawSelections[id];
       const entry = entriesById.get(id);
       if (
@@ -538,8 +614,8 @@ export function createExtensionCatalog(entries: readonly CatalogEntryInput[]): E
 
     return Object.freeze({
       ok: true,
-      applied: Object.freeze(applied),
-      ignored: Object.freeze(ignored),
+      applied: applied.length === 0 ? EMPTY_STRINGS : Object.freeze(applied),
+      ignored: ignored.length === 0 ? EMPTY_STRINGS : Object.freeze(ignored),
     });
   }
 
