@@ -3,6 +3,7 @@
 // timers adds a browser minimum delay even when the emulator is already late.
 export function guestClock(tick, scope = globalThis) {
   const channel = typeof scope.MessageChannel === 'function' ? new scope.MessageChannel() : null;
+  const port2 = channel ? channel.port2 : null;
   let timer,
     pending = false,
     closed = false;
@@ -19,7 +20,7 @@ export function guestClock(tick, scope = globalThis) {
       timer = undefined;
     }
     pending = true;
-    if (channel) channel.port2.postMessage('guest-tick');
+    if (port2 !== null) port2.postMessage('guest-tick');
     else timer = scope.setTimeout(run, 0);
   }
   return {
@@ -38,8 +39,10 @@ export function guestClock(tick, scope = globalThis) {
         scope.clearTimeout(timer);
         timer = undefined;
       }
-      channel?.port1.close();
-      channel?.port2.close();
+      if (channel) {
+        channel.port1.close();
+        port2.close();
+      }
     },
   };
 }

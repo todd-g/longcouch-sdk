@@ -11,6 +11,66 @@ interface NodeWorker {
   terminate(): Promise<number>;
 }
 import type { BotEndpoint, BotMessageListener, HostToBotMessage } from './protocol.mts';
+import { CAN_FAST_INSPECT, isProxyFn } from './inspect-internal.mts';
+
+const CLONE_BAIL = Symbol('clone-bail');
+const cloneSeen: (object | undefined)[] = Array.from({ length: 8 });
+let cloneSeenN = 0;
+let fastCloning = false;
+
+function clonePlainFast(v: unknown, depth: number): unknown {
+  if (v === null || v === undefined) return v;
+  const t = typeof v;
+  if (t !== 'object') return t === 'function' || t === 'symbol' ? CLONE_BAIL : v;
+  const obj = v as object;
+  if (depth > 4 || isProxyFn!(obj) || Array.isArray(obj) || Object.getPrototypeOf(obj) !== Object.prototype) {
+    return CLONE_BAIL;
+  }
+  for (let i = 0; i < cloneSeenN; i++) if (cloneSeen[i] === obj) return CLONE_BAIL;
+  if (cloneSeenN >= 8 || Object.getOwnPropertySymbols(obj).length !== 0) return CLONE_BAIL;
+  cloneSeen[cloneSeenN++] = obj;
+  const keys = Object.keys(obj);
+  let hasNested = false;
+  for (let i = 0; i < keys.length; i++) {
+    const k = keys[i]!;
+    if (k === '__proto__') return CLONE_BAIL;
+    const d = Object.getOwnPropertyDescriptor(obj, k);
+    if (!d || !Object.hasOwn(d, 'value')) return CLONE_BAIL;
+    const fv = d.value;
+    if (fv !== null && typeof fv === 'object') hasNested = true;
+    else if (typeof fv === 'function' || typeof fv === 'symbol') return CLONE_BAIL;
+  }
+  const out = { ...(obj as Record<string, unknown>) };
+  if (hasNested) {
+    for (let i = 0; i < keys.length; i++) {
+      const k = keys[i]!;
+      const fv = out[k];
+      if (fv !== null && typeof fv === 'object') {
+        const c = clonePlainFast(fv, depth + 1);
+        if (c === CLONE_BAIL) return CLONE_BAIL;
+        out[k] = c;
+      }
+    }
+  }
+  return out;
+}
+
+function fastCloneMessage<T>(value: T): T {
+  if (!CAN_FAST_INSPECT || fastCloning) return structuredClone(value);
+  fastCloning = true;
+  cloneSeenN = 0;
+  let res: unknown = CLONE_BAIL;
+  try {
+    res = clonePlainFast(value, 0);
+  } catch {
+    res = CLONE_BAIL;
+  } finally {
+    for (let i = 0; i < cloneSeenN; i++) cloneSeen[i] = undefined;
+    cloneSeenN = 0;
+    fastCloning = false;
+  }
+  return res === CLONE_BAIL ? structuredClone(value) : (res as T);
+}
 
 function listeners<T>() {
   const handlers = new Set<(value: T) => void>();
@@ -194,7 +254,7 @@ export function createMemoryEndpoint(
   let terminated = false;
   const ctx: MemoryEndpointContext = {
     reply(message) {
-      if (!terminated) messages.emit(clone ? structuredClone(message) : message);
+      if (!terminated) messages.emit(clone ? fastCloneMessage(message) : message);
     },
     fail: errors.emit,
     close: (code) => exits.emit(code),
@@ -202,7 +262,7 @@ export function createMemoryEndpoint(
   const endpoint: BotEndpoint = {
     postMessage(message) {
       if (terminated) throw new Error('Bot endpoint is terminated');
-      const delivered = clone ? structuredClone(message) : message;
+      const delivered = clone ? fastCloneMessage(message) : message;
       received.push(delivered);
       onHostMessage?.(delivered, ctx);
     },

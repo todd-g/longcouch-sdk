@@ -251,3 +251,65 @@ test('cleanText ASCII whitespace fold and frozenCopyEvent match regex/deep-copy 
   assert.deepEqual(banners, ['Jo tagged Sam!', 'nbsp fold']);
   bus.close();
 });
+
+test('moment bus cleanText fast path, kind/cue defaults, and 1..4-face packed card show arrays preserve exact semantics', () => {
+  const texts: string[] = [];
+  const kinds: string[] = [];
+  const cues: string[] = [];
+  const cards: Array<{ count: number; frozen: boolean }> = [];
+  const bus = createMomentPlugins({
+    matchId: 'm-clean',
+    game: 'arena',
+    onBanner: (r) => {
+      texts.push(r.text);
+      kinds.push(r.kind);
+    },
+    onSound: (r) => cues.push(r.cue),
+    onCard: (r) => cards.push({ count: r.show.length, frozen: Object.isFrozen(r.show) }),
+  });
+  bus.register({
+    id: 'p1',
+    onMoment(m, ctx) {
+      if (m.seq === 1) {
+        ctx.banner('Single space ok', 'info');
+        ctx.sound('chime');
+        ctx.card({ over: { view: 0 }, show: [{ seat: 0, source: 'snap' }] });
+      } else if (m.seq === 2) {
+        ctx.banner('Double  space folds', 'info');
+        ctx.sound('chime');
+        ctx.card({
+          over: { picture: true },
+          show: [
+            { seat: 0, source: 'snap' },
+            { seat: 1, source: 'snap' },
+            { seat: 2, source: 'snap' },
+          ],
+        });
+      } else if (m.seq === 3) {
+        ctx.banner('Three', '   \t  ');
+        ctx.sound('   ');
+        ctx.card({
+          over: { picture: true },
+          show: [
+            { seat: 0, source: 'snap' },
+            { seat: 1, source: 'snap' },
+            { seat: 2, source: 'snap' },
+            { seat: 3, source: 'snap' },
+          ],
+        });
+      }
+    },
+  });
+  for (const seq of [1, 2, 3]) {
+    bus.receive({ seq, frame: seq * 10, roundStart: 0, event: { kind: 'kill', by: 0, on: 1, n: seq } });
+  }
+  assert.deepEqual(texts, ['Single space ok', 'Double space folds', 'Three']);
+  assert.deepEqual(kinds, ['info', 'info', 'plugin']);
+  assert.deepEqual(cues, ['chime', 'chime', 'chime']);
+  assert.deepEqual(cards, [
+    { count: 1, frozen: true },
+    { count: 3, frozen: true },
+    { count: 4, frozen: true },
+  ]);
+  bus.close();
+});

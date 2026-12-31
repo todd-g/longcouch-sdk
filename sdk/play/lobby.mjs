@@ -8,17 +8,23 @@ const maxRttExtra = 12;
 const maxJitterExtra = 8;
 export function peerLeadBudget(peer, adaptive = true) {
   if (!adaptive) return maxLead;
-  const rtt = Number.isFinite(peer.rttEnvelope) ? peer.rttEnvelope : peer.rttMs;
+  const env = peer.rttEnvelope;
+  const rtt = Number.isFinite(env) ? env : peer.rttMs;
   const rttExtra =
-    Number.isFinite(rtt) && rtt > rttBaselineMs ? Math.min(maxRttExtra, Math.ceil((rtt - rttBaselineMs) / frameMs)) : 0;
-  const jitterExtra = Math.min(maxJitterExtra, Math.max(0, Math.floor(peer.jitterExtra || 0)));
-  return Math.min(maxAdaptiveLead, maxLead + rttExtra + jitterExtra);
+    rtt > rttBaselineMs && Number.isFinite(rtt)
+      ? Math.min(maxRttExtra, Math.ceil((rtt - rttBaselineMs) / frameMs))
+      : 0;
+  const rawJitter = peer.jitterExtra;
+  const jitterExtra = rawJitter > 0 ? (rawJitter >= maxJitterExtra ? maxJitterExtra : Math.floor(rawJitter)) : 0;
+  const total = maxLead + rttExtra + jitterExtra;
+  return total < maxAdaptiveLead ? total : maxAdaptiveLead;
 }
 export function observePeerRtt(peer, rttMs) {
   if (!Number.isFinite(rttMs) || rttMs < 0) return;
-  if (!Number.isFinite(peer.rttEnvelope)) peer.rttEnvelope = rttMs;
-  else if (rttMs > peer.rttEnvelope) peer.rttEnvelope = peer.rttEnvelope * 0.3 + rttMs * 0.7;
-  else peer.rttEnvelope = peer.rttEnvelope * 0.85 + rttMs * 0.15;
+  const env = peer.rttEnvelope;
+  if (!Number.isFinite(env)) peer.rttEnvelope = rttMs;
+  else if (rttMs > env) peer.rttEnvelope = env * 0.3 + rttMs * 0.7;
+  else peer.rttEnvelope = env * 0.85 + rttMs * 0.15;
 }
 export function observePeerWait(peer, waitMs, at) {
   if (!peer || !Number.isFinite(at)) return;
@@ -34,7 +40,7 @@ export function observePeerWait(peer, waitMs, at) {
 export function relaxPeerPace(peer, frame, at, adaptive = true) {
   if (!adaptive || !peer?.connected || !(peer.jitterExtra > 0)) return;
   const budget = peerLeadBudget(peer, true);
-  const lead = Math.max(0, frame - peer.ackFrame);
+  const lead = frame > peer.ackFrame ? frame - peer.ackFrame : 0;
   if ((peer.lastWaitAt !== undefined && at - peer.lastWaitAt < 12000) || lead > budget - 3) {
     peer.calmSince = at;
     return;
@@ -44,7 +50,7 @@ export function relaxPeerPace(peer, frame, at, adaptive = true) {
     return;
   }
   if (at - peer.calmSince >= 10000) {
-    peer.jitterExtra = Math.max(0, peer.jitterExtra - 1);
+    peer.jitterExtra = peer.jitterExtra > 1 ? peer.jitterExtra - 1 : 0;
     peer.calmSince = at;
   }
 }
@@ -55,7 +61,7 @@ function isHex64(s) {
   if (typeof s !== 'string' || s.length !== 64) return false;
   for (let i = 0; i < 64; i++) {
     const c = s.charCodeAt(i);
-    if (!((c >= 48 && c <= 57) || (c >= 97 && c <= 102))) return false;
+    if (((c - 48) >>> 0) > 9 && ((c - 97) >>> 0) > 5) return false;
   }
   return true;
 }
@@ -66,26 +72,115 @@ export function blockingSeat(peers, frame, adaptive = true) {
       const peer = peers[i];
       if (!peer.connected) continue;
       const lead = frame - peer.ackFrame;
-      if (lead >= maxLead && (!adaptive || lead >= peerLeadBudget(peer, true))) return peer.number;
+      if (lead >= maxLead) {
+        if (!adaptive || lead >= maxAdaptiveLead || lead >= peerLeadBudget(peer, true)) return peer.number;
+      }
     }
     return undefined;
   }
   for (const peer of peers) {
     if (!peer.connected) continue;
     const lead = frame - peer.ackFrame;
-    if (lead >= maxLead && (!adaptive || lead >= peerLeadBudget(peer, true))) return peer.number;
+    if (lead >= maxLead) {
+      if (!adaptive || lead >= maxAdaptiveLead || lead >= peerLeadBudget(peer, true)) return peer.number;
+    }
   }
 }
+
 export function raceLobby(players) {
-  const checked = new Set();
-  const useLoadedMask = Number.isInteger(players) && players >= 0 && players <= 30;
-  let loadedMask = 0;
-  let loadedCount = 0;
-  const loadedSet = useLoadedMask ? null : new Set();
+  if (typeof players === 'number' && (players | 0) === players && players >= 0 && players <= 30) {
+    let phase = 'lobby';
+    let firstDigest = null;
+    let checkedMask = 0;
+    const checkedOrder = [];
+    let expectedMask = players === 0 ? 0 : ((1 << players) - 1) << 1;
+    let expectedCount = players;
+    /** @type {number[] | null} */
+    let expectedOrder = null;
+    let loadedMask = 0;
+    let loadedCount = 0;
+
+    return {
+      get phase() {
+        return phase;
+      },
+      get ready() {
+        return phase === 'lobby' && checkedOrder.length === players;
+      },
+      checked: () => checkedOrder.slice(),
+      expected: () => {
+        if (expectedOrder !== null) return expectedOrder.slice();
+        const out = new Array(players);
+        for (let i = 0; i < players; i++) out[i] = i + 1;
+        return out;
+      },
+      check(seat, ok) {
+        if (phase !== 'lobby' || typeof seat !== 'number' || (seat | 0) !== seat || seat < 1 || seat > players) return;
+        const bit = 1 << seat;
+        if (ok) {
+          if ((checkedMask & bit) === 0) {
+            checkedMask |= bit;
+            checkedOrder.push(seat);
+          }
+        } else if ((checkedMask & bit) !== 0) {
+          checkedMask &= ~bit;
+          const idx = checkedOrder.indexOf(seat);
+          if (idx !== -1) checkedOrder.splice(idx, 1);
+        }
+      },
+      /** @param {number[]} [seats] */
+      lock(seats) {
+        if (phase !== 'lobby') return false;
+        if (Array.isArray(seats)) {
+          let nextMask = 0;
+          const nextOrder = [];
+          for (let i = 0; i < seats.length; i++) {
+            const s = seats[i];
+            if (typeof s === 'number' && (s | 0) === s && s >= 1 && s <= players) {
+              const bit = 1 << s;
+              if ((nextMask & bit) === 0) {
+                nextMask |= bit;
+                nextOrder.push(s);
+              }
+            }
+          }
+          if (nextOrder.length === 0 || (nextMask & 2) === 0) return false;
+          expectedMask = nextMask;
+          expectedCount = nextOrder.length;
+          expectedOrder = nextOrder;
+        }
+        phase = 'loading';
+        return true;
+      },
+      // Compare the frame-four RAM image on every machine before the race clock runs.
+      loaded(seat, digest) {
+        if (phase !== 'loading' || typeof seat !== 'number' || (seat | 0) !== seat || seat < 1 || seat > players)
+          return;
+        const bit = 1 << seat;
+        if ((expectedMask & bit) === 0 || (loadedMask & bit) !== 0) return;
+        if (firstDigest !== null) {
+          if (digest !== firstDigest) return 'drift';
+        } else {
+          if (!isHex64(digest)) return 'drift';
+          firstDigest = digest;
+        }
+        loadedMask |= bit;
+        loadedCount++;
+        if (loadedCount === expectedCount) {
+          phase = 'racing';
+          return 'go';
+        }
+        return 'waiting';
+      },
+    };
+  }
+  let phase = 'lobby';
   let firstDigest = null;
+
+  const checked = new Set();
+  const loadedSet = new Set();
   let expected = new Set();
   for (let i = 1; i <= players; i++) expected.add(i);
-  let phase = 'lobby';
   function check(seat, ok) {
     if (phase !== 'lobby' || !Number.isInteger(seat) || seat < 1 || seat > players) return;
     if (ok) checked.add(seat);
@@ -119,22 +214,13 @@ export function raceLobby(players) {
     // Compare the frame-four RAM image on every machine before the race clock runs.
     loaded(seat, digest) {
       if (phase !== 'loading' || !expected.has(seat)) return;
-      if (useLoadedMask) {
-        const bit = 1 << seat;
-        if ((loadedMask & bit) !== 0) return;
-        if (!isHex64(digest) || (firstDigest !== null && digest !== firstDigest)) return 'drift';
-        if (firstDigest === null) firstDigest = digest;
-        loadedMask |= bit;
-        loadedCount++;
-        if (loadedCount === expected.size) {
-          phase = 'racing';
-          return 'go';
-        }
-        return 'waiting';
-      }
       if (loadedSet.has(seat)) return;
-      if (!isHex64(digest) || (firstDigest !== null && digest !== firstDigest)) return 'drift';
-      if (firstDigest === null) firstDigest = digest;
+      if (firstDigest !== null) {
+        if (digest !== firstDigest) return 'drift';
+      } else {
+        if (!isHex64(digest)) return 'drift';
+        firstDigest = digest;
+      }
       loadedSet.add(seat);
       if (loadedSet.size === expected.size) {
         phase = 'racing';

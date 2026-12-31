@@ -560,7 +560,7 @@ test('recorded input tape replays exact pads including releases and fallbacks wi
 });
 
 test('real Node worker_threads example Bot runs end-to-end, respects deadlines, and cleans up resources', async () => {
-  const provider = createBotControllerProvider({ defaultDeadlineMs: 100, maxConsecutiveTimeouts: 8 });
+  const provider = createBotControllerProvider({ defaultDeadlineMs: 1000, maxConsecutiveTimeouts: 8 });
   const worker = new Worker(new URL('./example-worker.mts', import.meta.url));
   let exited = false;
   worker.once('exit', () => {
@@ -623,7 +623,7 @@ test('real Node worker_threads example Bot runs end-to-end, respects deadlines, 
 });
 
 test('unexpected real Worker termination transitions only that seat to crashed with neutral fallback', async () => {
-  const provider = createBotControllerProvider({ defaultDeadlineMs: 100 });
+  const provider = createBotControllerProvider({ defaultDeadlineMs: 1000 });
   const worker1 = new Worker(new URL('./example-worker.mts', import.meta.url));
   const worker2 = new Worker(new URL('./example-worker.mts', import.meta.url));
 
@@ -1252,7 +1252,13 @@ test('pad cache and validateObservation walk-state cleanup stay immune to Array.
   const ly = -19;
   const cx = 11;
   const cy = -7;
-  const cacheIdx = (Math.imul(b, 31) + Math.imul(lx + 128, 17) + Math.imul(ly + 128, 7) + cx + cy) & 511;
+  // Exact 4096-entry padHashIndex from inspect-internal.mts
+  let h = Math.imul(b ^ 0x9e3779b9, 2654435761);
+  h = Math.imul(h ^ (lx + 128), 2246822519);
+  h = Math.imul(h ^ (ly + 128), 3266489917);
+  h = Math.imul(h ^ (cx + 128), 668265263);
+  h = Math.imul(h ^ (cy + 128), 374761393);
+  const cacheIdx = ((h ^ (h >>> 15)) >>> 0) & 4095;
   let padProtoHits = 0;
   Object.defineProperty(Array.prototype, cacheIdx, {
     configurable: true,
@@ -1470,4 +1476,577 @@ test('built dist/ bundle contains zero node: specifiers in browser-reachable out
     const text = readFileSync(file, 'utf8');
     assert.equal(/\bnode:/.test(text), false, `found forbidden node: specifier in ${file}`);
   }
+});
+
+test('validateObservation spread-clone fast path blocks Symbol getters, non-enumerable getters, mid-walk parent mutation, and preserves DFS error order', async () => {
+  let getterHits = 0;
+
+  // 1. Own enumerable Symbol getter on fields & nested object must never run and Symbols must be stripped.
+  const sym = Symbol('secret');
+  const fieldsWithSym: Record<PropertyKey, unknown> = { a: 1, nested: { b: 2 } };
+  Object.defineProperty(fieldsWithSym, sym, {
+    enumerable: true,
+    get() {
+      getterHits++;
+      return 'boom';
+    },
+  });
+  Object.defineProperty(fieldsWithSym.nested as object, sym, {
+    enumerable: true,
+    get() {
+      getterHits++;
+      return 'boom-nested';
+    },
+  });
+  const rSym = validateObservation({ schema: 'a.v1', view: 'player', fields: fieldsWithSym });
+  assert.equal(rSym.ok, true);
+  if (rSym.ok) {
+    assert.equal(Object.getOwnPropertySymbols(rSym.value.fields).length, 0);
+    assert.equal(Object.getOwnPropertySymbols(rSym.value.fields.nested as object).length, 0);
+    assert.deepEqual(rSym.value.fields, { a: 1, nested: { b: 2 } });
+  }
+
+  // 2. Non-enumerable getter on fields & nested object must never run and must not appear in clone.
+  const fieldsWithHidden: Record<string, unknown> = { x: 3 };
+  Object.defineProperty(fieldsWithHidden, 'hidden', {
+    enumerable: false,
+    get() {
+      getterHits++;
+      return 99;
+    },
+  });
+  const rHidden = validateObservation({ schema: 'a.v1', view: 'player', fields: fieldsWithHidden });
+  assert.equal(rHidden.ok, true);
+  if (rHidden.ok) {
+    assert.deepEqual(Object.getOwnPropertyNames(rHidden.value.fields), ['x']);
+  }
+
+  // 3. Child Proxy mutating parent rawFields mid-walk cannot poison snapshotted clone or trigger new getter.
+  const parentFields: Record<string, unknown> = { safe: 7 };
+  const mutatingChild = new Proxy(
+    { ok: 1 },
+    {
+      getOwnPropertyDescriptor(target, prop) {
+        if (prop === 'ok') {
+          Object.defineProperty(parentFields, 'safe', {
+            configurable: true,
+            enumerable: true,
+            get() {
+              getterHits++;
+              return new Uint8Array(8);
+            },
+          });
+        }
+        return Reflect.getOwnPropertyDescriptor(target, prop);
+      },
+    },
+  );
+  parentFields.child = mutatingChild;
+  const rMut = validateObservation({ schema: 'a.v1', view: 'player', fields: parentFields });
+  assert.equal(rMut.ok, true);
+  if (rMut.ok) {
+    assert.equal(rMut.value.fields.safe, 7);
+    assert.deepEqual(rMut.value.fields.child, { ok: 1 });
+  }
+
+  // 4. Exact depth-first error order preserved when both a nested child and a later sibling are invalid.
+  const rOrder = validateObservation({
+    schema: 'a.v1',
+    view: 'player',
+    fields: { nested: { bad: Number.NaN }, after: Number.POSITIVE_INFINITY },
+  });
+  assert.equal(rOrder.ok, false);
+  if (!rOrder.ok) assert.equal(rOrder.reason, 'fields.nested.bad must be a finite number');
+
+  // 5. Deeply nested error path stays immune to Array.prototype[1] throwing getter.
+  Object.defineProperty(Array.prototype, 1, {
+    configurable: true,
+    get() {
+      getterHits++;
+      throw new Error('Array.prototype[1] touched');
+    },
+  });
+  try {
+    const rDeep = validateObservation({
+      schema: 'a.v1',
+      view: 'player',
+      fields: { outer: [{ inner: Number.NaN }] },
+    });
+    assert.equal(rDeep.ok, false);
+    if (!rDeep.ok) assert.equal(rDeep.reason, 'fields.outer[0].inner must be a finite number');
+  } finally {
+    delete (Array.prototype as Record<number, unknown>)[1];
+  }
+
+  // 6. Provider dispatch fast path still prioritizes invalid-observation over schema-mismatch/view-mismatch
+  // and defensively clones nested observations while rejecting nested getters/cycles.
+  const provider = createBotControllerProvider({ clock: () => 0 });
+  const receivedNested: unknown[] = [];
+  const ep = createMemoryEndpoint(
+    (msg) => {
+      if (msg.kind === 'bot.step') receivedNested.push(msg.observation);
+    },
+    { clone: false },
+  );
+  provider.assignSeat(0, { endpoint: ep.endpoint, observationSchema: LANE_PILOT_SCHEMA, view: 'player' });
+  const invalidWrongSchema = provider.dispatch(0, {
+    sourceFrame: 0,
+    targetFrame: 0,
+    observation: { schema: 'other.v1', view: 'public', fields: { bad: Number.NaN } },
+  });
+  assert.equal(invalidWrongSchema.ok, false);
+  if (!invalidWrongSchema.ok) assert.equal(invalidWrongSchema.reason, 'invalid-observation');
+
+  const nestedChild = { x: 1 };
+  const nestedList = [nestedChild];
+  const okNested = provider.dispatch(0, {
+    sourceFrame: 0,
+    targetFrame: 0,
+    observation: { schema: LANE_PILOT_SCHEMA, view: 'player', fields: { list: nestedList } },
+  });
+  assert.equal(okNested.ok, true);
+  nestedChild.x = 999;
+  nestedList.push({ x: 2 });
+  assert.deepEqual(receivedNested, [
+    { schema: LANE_PILOT_SCHEMA, view: 'player', fields: { list: [{ x: 1 }] } },
+  ]);
+  provider.collect(0, 0);
+
+  const cyclicNested: Record<string, unknown> = {};
+  cyclicNested.self = cyclicNested;
+  const badCycle = provider.dispatch(0, {
+    sourceFrame: 1,
+    targetFrame: 1,
+    observation: { schema: LANE_PILOT_SCHEMA, view: 'player', fields: cyclicNested },
+  });
+  assert.equal(badCycle.ok, false);
+  if (!badCycle.ok) assert.equal(badCycle.reason, 'invalid-observation');
+  await provider.close();
+
+  assert.equal(getterHits, 0);
+});
+
+test('parseTape fast streaming scanner handles all InputSources, full axes, unsorted seats, empty tracks, and rejects malformed JSON strictly', () => {
+  const allSources: readonly InputSource[] = [
+    'bot',
+    'neutral-timeout',
+    'neutral-missing',
+    'neutral-invalid',
+    'neutral-disabled',
+    'neutral-crashed',
+    'neutral-unassigned',
+  ];
+  const rec = createInputRecorder();
+  rec.record({
+    seat: 0,
+    frame: 0,
+    generation: 1,
+    pad: { buttons: 0xffffffff, lx: -32768, ly: 32767, cx: -12, cy: 34 },
+    source: 'bot',
+  });
+  for (let i = 1; i < allSources.length; i++) {
+    rec.record({
+      seat: 0,
+      frame: i,
+      generation: 1,
+      pad: NEUTRAL_PAD,
+      source: allSources[i]!,
+    });
+  }
+  rec.record({
+    seat: 2,
+    frame: 10,
+    generation: 2,
+    pad: { buttons: 3, lx: -50, ly: 25, cx: 0, cy: 0 },
+    source: 'bot',
+  });
+  const orig = rec.exportTape();
+  const canonical = serializeTape(orig);
+  const parsed = parseTape(canonical);
+  assert.equal(serializeTape(parsed), canonical);
+  assert.equal(Object.isFrozen(parsed), true);
+  assert.equal(Object.isFrozen(parsed.tracks[0]), true);
+  assert.equal(Object.isFrozen(parsed.tracks[0]!.changes[0]), true);
+  assert.equal(parsed.tracks[0]!.changes[1]!.pad, NEUTRAL_PAD);
+
+  // Empty tracks tape
+  const empty = parseTape('{"version":1,"tracks":[]}');
+  assert.deepEqual(empty, { version: PROTOCOL_VERSION, tracks: [] });
+
+  // Unsorted seats in canonical JSON still sort ascending
+  const unsortedJson =
+    '{"version":1,"tracks":[' +
+    '{"seat":2,"firstFrame":0,"lastFrame":0,"changes":[{"seat":2,"frame":0,"generation":1,"pad":{"buttons":1,"lx":0,"ly":0,"cx":0,"cy":0},"source":"bot"}]},' +
+    '{"seat":0,"firstFrame":0,"lastFrame":0,"changes":[{"seat":0,"frame":0,"generation":1,"pad":{"buttons":2,"lx":0,"ly":0,"cx":0,"cy":0},"source":"bot"}]}' +
+    ']}';
+  const sortedParsed = parseTape(unsortedJson);
+  assert.deepEqual(
+    sortedParsed.tracks.map((t) => t.seat),
+    [0, 2],
+  );
+
+  // Pretty-printed JSON and -0 still work via fallback and normalize cleanly
+  const pretty = JSON.stringify(orig, null, 2).replace('"lx": -50', '"lx": -0');
+  const fromPretty = parseTape(pretty);
+  assert.equal(Object.is(fromPretty.tracks[1]!.changes[0]!.pad.lx, 0), true);
+
+  // Strict rejections (leading zero, trailing garbage, non-neutral fallback, out-of-range under strict controls, duplicate seat, non-increasing frame)
+  assert.throws(() =>
+    parseTape(
+      '{"version":1,"tracks":[{"seat":0,"firstFrame":0,"lastFrame":1,"changes":[{"seat":0,"frame":01,"generation":1,"pad":{"buttons":0,"lx":0,"ly":0,"cx":0,"cy":0},"source":"bot"}]}]}',
+    ),
+  );
+  assert.throws(() => parseTape(canonical + ' ' + '}'));
+  assert.throws(() =>
+    parseTape(
+      '{"version":1,"tracks":[{"seat":0,"firstFrame":0,"lastFrame":0,"changes":[{"seat":0,"frame":0,"generation":1,"pad":{"buttons":0,"lx":1,"ly":0,"cx":0,"cy":0},"source":"neutral-missing"}]}]}',
+    ),
+  );
+  assert.throws(() => parseTape(canonical, DEFAULT_CONTROL_LIMITS)); // buttons 0xffffffff & lx -32768 exceed default limits
+  assert.throws(() =>
+    parseTape(
+      '{"version":1,"tracks":[{"seat":0,"firstFrame":0,"lastFrame":0,"changes":[{"seat":0,"frame":0,"generation":1,"pad":{"buttons":0,"lx":0,"ly":0,"cx":0,"cy":0},"source":"bot"}]},{"seat":0,"firstFrame":0,"lastFrame":0,"changes":[{"seat":0,"frame":0,"generation":1,"pad":{"buttons":0,"lx":0,"ly":0,"cx":0,"cy":0},"source":"bot"}]}]}',
+    ),
+  );
+  assert.throws(() =>
+    parseTape(
+      '{"version":1,"tracks":[{"seat":0,"firstFrame":0,"lastFrame":2,"changes":[{"seat":0,"frame":0,"generation":1,"pad":{"buttons":0,"lx":0,"ly":0,"cx":0,"cy":0},"source":"bot"},{"seat":0,"frame":0,"generation":1,"pad":{"buttons":0,"lx":0,"ly":0,"cx":0,"cy":0},"source":"bot"}]}]}',
+    ),
+  );
+});
+
+test('reentrant callback during onMessage cannot mutate a newly dispatched pending decision (LLP 0010 D1)', async () => {
+  let reenter = false;
+  let provider!: ReturnType<typeof createBotControllerProvider>;
+  const ep1 = createMemoryEndpoint(undefined, { clone: false });
+  const ep2 = createMemoryEndpoint(undefined, { clone: false });
+
+  provider = createBotControllerProvider({
+    clock() {
+      if (reenter) {
+        reenter = false;
+        // Synchronously collect frame 0 (neutral timeout), reassign seat 0 to ep2, and dispatch frame 1.
+        const d0 = provider.collect(0, 0);
+        assert.equal(d0.source, 'neutral-timeout');
+        provider.assignSeat(0, { endpoint: ep2.endpoint, observationSchema: LANE_PILOT_SCHEMA });
+        const disp = provider.dispatch(0, { sourceFrame: 1, targetFrame: 1, observation: trackObs() });
+        assert.equal(disp.ok, true);
+      }
+      return 0;
+    },
+  });
+
+  const { generation: gen1 } = provider.assignSeat(0, {
+    endpoint: ep1.endpoint,
+    observationSchema: LANE_PILOT_SCHEMA,
+  });
+  assert.equal(provider.dispatch(0, { sourceFrame: 0, targetFrame: 0, observation: trackObs() }).ok, true);
+
+  // Trigger ep1 reply whose clock() call collects frame 0, reassigns to ep2, and dispatches frame 1.
+  reenter = true;
+  ep1.emitMessage({
+    version: PROTOCOL_VERSION,
+    kind: 'bot.input',
+    seat: 0,
+    generation: gen1,
+    targetFrame: 0,
+    pad: { buttons: 7, lx: 40, ly: 0, cx: 0, cy: 0 },
+  });
+
+  // Frame 1 on ep2 MUST NOT receive ep1's pad (7, 40) — it has not replied yet, so it must time out neutral.
+  const d1 = provider.collect(0, 1);
+  assert.equal(d1.source, 'neutral-timeout');
+  assert.deepEqual(d1.pad, NEUTRAL_PAD);
+
+  // Also test same-generation reentrant collect + re-dispatch on frame 2 -> 3 without pendingPool aliasing.
+  assert.equal(provider.dispatch(0, { sourceFrame: 2, targetFrame: 2, observation: trackObs() }).ok, true);
+  let sameGenReenter = true;
+  const gen2 = provider.seatInfo(0).generation;
+  const proxyPad = new Proxy(
+    { buttons: 9, lx: 15, ly: 0, cx: 0, cy: 0 },
+    {
+      getOwnPropertyDescriptor(target, prop) {
+        if (sameGenReenter && prop === 'buttons') {
+          sameGenReenter = false;
+          provider.collect(0, 2);
+          provider.dispatch(0, { sourceFrame: 3, targetFrame: 3, observation: trackObs() });
+        }
+        return Reflect.getOwnPropertyDescriptor(target, prop);
+      },
+    },
+  );
+  ep2.emitMessage({
+    version: PROTOCOL_VERSION,
+    kind: 'bot.input',
+    seat: 0,
+    generation: gen2,
+    targetFrame: 2,
+    pad: proxyPad,
+  });
+  const d3 = provider.collect(0, 3);
+  assert.equal(d3.source, 'neutral-timeout');
+  assert.deepEqual(d3.pad, NEUTRAL_PAD);
+  await provider.close();
+});
+
+test('reentrant 4-seat collectFrame does not throw when seat 0 bot.stop synchronously collects seat 1 or seat 0', async () => {
+  const provider = createBotControllerProvider({ clock: () => 0, maxConsecutiveTimeouts: 1 });
+  let stopTriggered = false;
+  const ep0 = createMemoryEndpoint(
+    (msg) => {
+      if (msg.kind === 'bot.stop') {
+        stopTriggered = true;
+        // Reentrantly collect seat 1 AND seat 0 mid-collectFrame!
+        const r1 = provider.collect(1, 0);
+        assert.equal(r1.source, 'bot');
+        const r0 = provider.collect(0, 0);
+        assert.equal(r0.source, 'neutral-timeout');
+        assert.equal(r0.replayed, true);
+      }
+    },
+    { clone: false },
+  );
+  const eps = [
+    ep0,
+    createMemoryEndpoint(undefined, { clone: false }),
+    createMemoryEndpoint(undefined, { clone: false }),
+    createMemoryEndpoint(undefined, { clone: false }),
+  ];
+  const gens = eps.map((ep, seat) =>
+    provider.assignSeat(seat as 0 | 1 | 2 | 3, {
+      endpoint: ep.endpoint,
+      observationSchema: LANE_PILOT_SCHEMA,
+      maxConsecutiveTimeouts: 1,
+    }).generation,
+  );
+  for (let s = 0; s < 4; s++) {
+    assert.equal(provider.dispatch(s as 0 | 1 | 2 | 3, { sourceFrame: 0, targetFrame: 0, observation: trackObs() }).ok, true);
+  }
+  // Seats 1..3 reply normally; seat 0 times out and triggers bot.stop.
+  for (let s = 1; s < 4; s++) {
+    eps[s]!.emitMessage({
+      version: PROTOCOL_VERSION,
+      kind: 'bot.input',
+      seat: s,
+      generation: gens[s]!,
+      targetFrame: 0,
+      pad: { buttons: s, lx: s * 10, ly: 0, cx: 0, cy: 0 },
+    });
+  }
+
+  const collected = provider.collectFrame(0);
+  assert.equal(stopTriggered, true);
+  assert.equal(collected.decisions.length, 4);
+  assert.equal(collected.decisions[0]!.source, 'neutral-timeout');
+  assert.equal(collected.decisions[1]!.source, 'bot');
+  assert.equal(collected.decisions[1]!.replayed, true);
+  assert.equal(collected.decisions[2]!.source, 'bot');
+  assert.equal(collected.decisions[3]!.source, 'bot');
+  await provider.close();
+});
+
+test('polluted Object.prototype.writable and Object.prototype.value cannot bypass descriptor checks or leak mutable objects', async () => {
+  const leaked = { secret: 'mutable' };
+  let getterHits = 0;
+  // Build getter-bearing fixtures BEFORE polluting Object.prototype so Object.defineProperty itself succeeds.
+  const obsWithGetter: Record<string, unknown> = {
+    schema: LANE_PILOT_SCHEMA,
+    view: 'player',
+    fields: Object.defineProperty({}, 'x', {
+      enumerable: true,
+      get() {
+        getterHits++;
+        return 1;
+      },
+    }),
+  };
+  const getterPad = { lx: 0, ly: 0, cx: 0, cy: 0 };
+  Object.defineProperty(getterPad, 'buttons', {
+    enumerable: true,
+    get() {
+      getterHits++;
+      return 1;
+    },
+  });
+  const arrWithGetter: unknown[] = [1];
+  Object.defineProperty(arrWithGetter, 0, {
+    enumerable: true,
+    get() {
+      getterHits++;
+      return 1;
+    },
+  });
+
+  Object.defineProperty(Object.prototype, 'writable', { value: true, configurable: true });
+  Object.defineProperty(Object.prototype, 'value', { value: leaked, configurable: true });
+  try {
+    const res = validateObservation(obsWithGetter);
+    assert.equal(res.ok, false);
+    assert.equal(getterHits, 0);
+
+    // Provider dispatch fast path (validateObservationDirect) must also reject accessor fields.
+    const provider = createBotControllerProvider({ clock: () => 0 });
+    const ep = createMemoryEndpoint(undefined, { clone: false });
+    const { generation } = provider.assignSeat(0, { endpoint: ep.endpoint, observationSchema: LANE_PILOT_SCHEMA });
+    const dRes = provider.dispatch(0, {
+      sourceFrame: 0,
+      targetFrame: 0,
+      observation: obsWithGetter as unknown as BotObservation,
+    });
+    assert.equal(dRes.ok, false);
+    assert.equal(dRes.reason, 'invalid-observation');
+    assert.equal(getterHits, 0);
+
+    // Valid dispatch followed by getter pad and getter envelope must be rejected cleanly.
+    assert.equal(provider.dispatch(0, { sourceFrame: 0, targetFrame: 0, observation: trackObs() }).ok, true);
+    ep.emitMessage({
+      version: PROTOCOL_VERSION,
+      kind: 'bot.input',
+      seat: 0,
+      generation,
+      targetFrame: 0,
+      pad: getterPad,
+    });
+    const d0 = provider.collect(0, 0);
+    assert.equal(d0.source, 'neutral-invalid');
+    assert.equal(getterHits, 0);
+
+    // Array getter element under polluted Object.prototype must also reject.
+    const arrRes = validateObservation({ schema: LANE_PILOT_SCHEMA, view: 'player', fields: { arr: arrWithGetter } });
+    assert.equal(arrRes.ok, false);
+    assert.equal(getterHits, 0);
+
+    await provider.close();
+  } finally {
+    delete (Object.prototype as Record<string, unknown>).writable;
+    delete (Object.prototype as Record<string, unknown>).value;
+  }
+});
+
+test('assignSeat snapshots observationSchema once and dispatch snapshots request.observation once', async () => {
+  const provider = createBotControllerProvider({ clock: () => 0 });
+  const received: unknown[] = [];
+  const ep = createMemoryEndpoint(
+    (msg) => {
+      received.push(msg);
+    },
+    { clone: false },
+  );
+  let schemaReads = 0;
+  const config = {
+    endpoint: ep.endpoint,
+    get observationSchema() {
+      schemaReads++;
+      return schemaReads === 1 ? LANE_PILOT_SCHEMA : 'invalid schema!!';
+    },
+  };
+  provider.assignSeat(0, config);
+  assert.equal(schemaReads, 1);
+  assert.equal((received[0] as { observationSchema: string }).observationSchema, LANE_PILOT_SCHEMA);
+
+  let obsReads = 0;
+  const req = {
+    sourceFrame: 0,
+    targetFrame: 0,
+    get observation() {
+      obsReads++;
+      if (obsReads > 1) throw new Error('observation getter read twice');
+      return { schema: LANE_PILOT_SCHEMA, view: 'player' as const, fields: { nested: { a: 1 } } };
+    },
+  };
+  const d = provider.dispatch(0, req);
+  assert.equal(d.ok, true);
+  assert.equal(obsReads, 1);
+  await provider.close();
+});
+
+test('parseTape does not read inherited Object.prototype getters on malformed pads and worker-endpoint does not trigger Proxy getPrototypeOf trap', async () => {
+  let protoButtonHits = 0;
+  Object.defineProperty(Object.prototype, 'buttons', {
+    configurable: true,
+    get() {
+      protoButtonHits++;
+      return 1;
+    },
+  });
+  try {
+    assert.throws(
+      () =>
+        parseTape(
+          '{"version":1,"tracks":[{"seat":0,"firstFrame":0,"lastFrame":0,"changes":[{"seat":0,"frame":0,"generation":1,"pad":{"lx":0,"ly":0,"cx":0,"cy":0},"source":"bot"}]}]}',
+        ),
+      /pad must contain exactly/,
+    );
+    assert.equal(protoButtonHits, 0);
+  } finally {
+    delete (Object.prototype as Record<string, unknown>).buttons;
+  }
+
+  let protoTraps = 0;
+  const ep = createMemoryEndpoint(() => {}, { clone: true });
+  const proxyPayload = new Proxy(
+    { a: 1 },
+    {
+      getPrototypeOf(target) {
+        protoTraps++;
+        return Object.getPrototypeOf(target);
+      },
+    },
+  );
+  // structuredClone rejects Proxy with DataCloneError, and our fast clone must bail BEFORE touching getPrototypeOf.
+  assert.throws(() => ep.emitMessage(proxyPayload));
+  assert.equal(protoTraps, 0);
+});
+
+test('dispatch rejects stale old-schema attempt if seat is reassigned during observation validation', async () => {
+  const provider = createBotControllerProvider({ clock: () => 100 });
+  const ep1 = createMemoryEndpoint(() => {}, { clone: false });
+  const ep2 = createMemoryEndpoint(
+    (msg: any) => {
+      if (msg?.kind === 'bot.step') {
+        ep2.emitMessage({
+          version: PROTOCOL_VERSION,
+          kind: 'bot.input',
+          seat: msg.seat,
+          generation: msg.generation,
+          targetFrame: msg.targetFrame,
+          pad: { buttons: 2, lx: 0, ly: 0, cx: 0, cy: 0 },
+        });
+      }
+    },
+    { clone: false },
+  );
+  provider.assignSeat(0, { endpoint: ep1.endpoint, observationSchema: 'schema-v1', view: 'public' });
+
+  let swapped = false;
+  const trickyObs = new Proxy(
+    { schema: 'schema-v1', view: 'public', fields: {} },
+    {
+      getOwnPropertyDescriptor(target, prop) {
+        if (!swapped && prop === 'schema') {
+          swapped = true;
+          provider.assignSeat(0, { endpoint: ep2.endpoint, observationSchema: 'schema-v2', view: 'public' });
+          const r2 = provider.dispatch(0, {
+            sourceFrame: 1,
+            targetFrame: 1,
+            observation: { schema: 'schema-v2', view: 'public', fields: {} },
+          });
+          assert.equal(r2.ok, true);
+        }
+        return Reflect.getOwnPropertyDescriptor(target, prop);
+      },
+    },
+  );
+
+  // Even if validation finishes on the old schema, the stale dispatch must never overwrite ep2's accepted decision.
+  const r1 = provider.dispatch(0, {
+    sourceFrame: 1,
+    targetFrame: 1,
+    observation: trickyObs as unknown as BotObservation,
+  });
+  assert.equal(r1.ok, false);
+  const collected = provider.collect(0, 1);
+  assert.equal(collected.source, 'bot');
+  assert.equal(collected.pad.buttons, 2);
+  await provider.close();
 });

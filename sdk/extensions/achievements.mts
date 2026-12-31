@@ -142,8 +142,10 @@ export const CASUAL_ACHIEVEMENTS_META: ExtensionMeta = validateExtensionMeta(
   }),
 );
 
+const EMPTY_UNLOCKS: readonly AchievementUnlock[] = Object.freeze([]);
+
 function isValidPort(value: unknown): value is number {
-  return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0 && value <= 15;
+  return typeof value === 'number' && (value | 0) === value && value >= 0 && value <= 15;
 }
 
 function readFinishTimeMs(player: PlayerResult): number | null {
@@ -170,9 +172,8 @@ function isHumanPlayer(player: PlayerResult, humanSeats: ReadonlySet<number> | n
   return true;
 }
 
-function trailedInSecondHalf(timeline: readonly Moment[], winners: readonly number[]): boolean {
-  if (!timeline.length || !winners.length) return false;
-  const winnerSet = new Set<number>(winners);
+function trailedInSecondHalf(timeline: readonly Moment[], winnerMask: number): boolean {
+  if (!timeline.length || winnerMask === 0) return false;
 
   let maxF = 0;
   for (let i = 0; i < timeline.length; i++) {
@@ -182,7 +183,7 @@ function trailedInSecondHalf(timeline: readonly Moment[], winners: readonly numb
 
   const useIndexFallback = maxF <= 0;
   const midpointF = maxF / 2;
-  const midpointIndex = Math.floor(timeline.length / 2);
+  const midpointIndex = timeline.length >> 1;
 
   let leader: number | null = null;
   for (let i = 0; i < timeline.length; i++) {
@@ -191,11 +192,11 @@ function trailedInSecondHalf(timeline: readonly Moment[], winners: readonly numb
     const afterMidpoint = useIndexFallback ? i > midpointIndex : f > midpointF;
     const inSecondHalf = useIndexFallback ? i >= midpointIndex : f >= midpointF;
 
-    if (afterMidpoint && leader !== null && !winnerSet.has(leader)) {
+    if (afterMidpoint && leader !== null && (winnerMask & (1 << leader)) === 0) {
       return true;
     }
     if (m.kind === 'lead') {
-      if (afterMidpoint && isValidPort(m.on) && !winnerSet.has(m.on)) {
+      if (afterMidpoint && isValidPort(m.on) && (winnerMask & (1 << m.on)) === 0) {
         return true;
       }
       if (isValidPort(m.by) && m.by !== m.on) {
@@ -203,13 +204,13 @@ function trailedInSecondHalf(timeline: readonly Moment[], winners: readonly numb
       } else if (m.by === null && isValidPort(m.on) && leader === m.on) {
         leader = null;
       }
-      if (inSecondHalf && leader !== null && !winnerSet.has(leader)) {
+      if (inSecondHalf && leader !== null && (winnerMask & (1 << leader)) === 0) {
         return true;
       }
     }
   }
 
-  return leader !== null && !winnerSet.has(leader);
+  return leader !== null && (winnerMask & (1 << leader)) === 0;
 }
 
 export const DEFAULT_CASUAL_ACHIEVEMENTS: readonly AchievementRule[] = Object.freeze([
@@ -302,8 +303,15 @@ export const DEFAULT_CASUAL_ACHIEVEMENTS: readonly AchievementRule[] = Object.fr
     oncePer: 'match',
     onResult(result) {
       if (!result.winners.length) return null;
-      const first = result.players.find((p) => p.place === 1);
-      const second = result.players.find((p) => p.place === 2);
+      let first: PlayerResult | undefined;
+      let second: PlayerResult | undefined;
+      const players = result.players;
+      for (let i = 0; i < players.length; i++) {
+        const p = players[i]!;
+        if (p.place === 1 && first === undefined) first = p;
+        else if (p.place === 2 && second === undefined) second = p;
+        if (first !== undefined && second !== undefined) break;
+      }
       if (!first || !second || !isValidPort(first.port)) return null;
       if (!result.winners.includes(first.port)) return null;
       const firstMs = readFinishTimeMs(first);
@@ -327,10 +335,21 @@ export const DEFAULT_CASUAL_ACHIEVEMENTS: readonly AchievementRule[] = Object.fr
     oncePer: 'match',
     onResult(result) {
       if (!result.timeline || !result.timeline.length || !result.winners.length) return null;
-      const validWinners = result.winners.filter(isValidPort);
-      if (!validWinners.length) return null;
-      if (!trailedInSecondHalf(result.timeline, validWinners)) return null;
-      return validWinners.map((seat) => ({ seat }));
+      let winnerMask = 0;
+      const rawWinners = result.winners;
+      for (let i = 0; i < rawWinners.length; i++) {
+        const w = rawWinners[i]!;
+        if (isValidPort(w)) winnerMask |= 1 << w;
+      }
+      if (winnerMask === 0) return null;
+      if (!trailedInSecondHalf(result.timeline, winnerMask)) return null;
+      if (rawWinners.length === 1) return { seat: rawWinners[0]! };
+      const out: AchievementRuleMatch[] = [];
+      for (let i = 0; i < rawWinners.length; i++) {
+        const w = rawWinners[i]!;
+        if (isValidPort(w)) out.push({ seat: w });
+      }
+      return out;
     },
   }),
   Object.freeze<AchievementRule>({
@@ -345,15 +364,23 @@ export const DEFAULT_CASUAL_ACHIEVEMENTS: readonly AchievementRule[] = Object.fr
     clipMark: true,
     oncePer: 'session',
     onResult(result, state) {
-      const matches: AchievementRuleMatch[] = [];
-      for (let i = 0; i < result.winners.length; i++) {
-        const seat = result.winners[i]!;
+      const winners = result.winners;
+      let single: AchievementRuleMatch | null = null;
+      let matches: AchievementRuleMatch[] | null = null;
+      for (let i = 0; i < winners.length; i++) {
+        const seat = winners[i]!;
         if (!isValidPort(seat)) continue;
         if ((state.winStreaks.get(seat) ?? 0) >= 3) {
-          matches.push({ seat });
+          const hit = { seat };
+          if (single === null) {
+            single = hit;
+          } else {
+            if (matches === null) matches = [single];
+            matches.push(hit);
+          }
         }
       }
-      return matches.length ? matches : null;
+      return matches ?? single;
     },
   }),
   Object.freeze<AchievementRule>({
@@ -368,23 +395,25 @@ export const DEFAULT_CASUAL_ACHIEVEMENTS: readonly AchievementRule[] = Object.fr
     clipMark: true,
     oncePer: 'ever',
     onResult(result, state) {
-      const seenPorts = new Set<number>();
-      for (let i = 0; i < result.players.length; i++) {
-        const player = result.players[i]!;
+      let seenMask = 0;
+      let count = 0;
+      const players = result.players;
+      for (let i = 0; i < players.length; i++) {
+        const player = players[i]!;
         if (isHumanPlayer(player, state.humanSeats)) {
-          seenPorts.add(player.port);
+          const bit = 1 << player.port;
+          if ((seenMask & bit) === 0) {
+            seenMask |= bit;
+            if (++count >= 4) return { seat: null, actorLabel: null };
+          }
         }
       }
-      return seenPorts.size >= 4 ? { seat: null, actorLabel: null } : null;
+      return null;
     },
   }),
 ]);
 
-function normalizeMatches(raw: AchievementRuleResult): readonly AchievementRuleMatch[] {
-  if (!raw) return [];
-  if (Array.isArray(raw)) return raw;
-  return [raw as AchievementRuleMatch];
-}
+const BUILTIN_RULES_SET = new Set<AchievementRule>(DEFAULT_CASUAL_ACHIEVEMENTS);
 
 function seatKey(seat: number | null): string {
   return seat === null ? 'global' : String(seat);
@@ -523,10 +552,21 @@ export function createCasualAchievementsPlugin(
 ): CasualAchievementsPlugin {
   const id = options.id ?? CASUAL_ACHIEVEMENTS_META.id;
   const meta = makePluginMeta(id);
-  const rules: readonly AchievementRule[] = Object.freeze([
-    ...(options.rules ?? DEFAULT_CASUAL_ACHIEVEMENTS),
-    ...(options.extraRules ?? []),
-  ]);
+  const rules: readonly AchievementRule[] =
+    options.rules === undefined && options.extraRules === undefined
+      ? DEFAULT_CASUAL_ACHIEVEMENTS
+      : Object.freeze([...(options.rules ?? DEFAULT_CASUAL_ACHIEVEMENTS), ...(options.extraRules ?? [])]);
+  const momentRules: AchievementRule[] = [];
+  const resultRules: AchievementRule[] = [];
+  let hasCustomMomentRule = false;
+  for (let i = 0; i < rules.length; i++) {
+    const r = rules[i]!;
+    if (r.onMoment) {
+      momentRules.push(r);
+      if (!BUILTIN_RULES_SET.has(r)) hasCustomMomentRule = true;
+    }
+    if (r.onResult) resultRules.push(r);
+  }
   const store = options.store;
   const onUnlock = options.onUnlock;
   const lateRoundFrames =
@@ -718,20 +758,47 @@ export function createCasualAchievementsPlugin(
     }
   }
 
-  function snapshotRoundState(): Readonly<AchievementRoundState> {
-    return Object.freeze({
-      roundStart,
-      firstStrikeCount,
-      heaterSeat,
-      heaterStreak,
-      currentLap,
-      lapsBySeat,
-      currentLeader,
-      lateLeadTaker,
-      finishCount,
-      momentCount,
-      lateRoundFrames,
-    });
+  // Mutable state view reused across moments for pure built-in rules (zero per-moment freeze allocation).
+  const liveRoundState = {
+    roundStart: 0,
+    firstStrikeCount: 0,
+    heaterSeat: null as number | null,
+    heaterStreak: 0,
+    currentLap: 0,
+    lapsBySeat,
+    currentLeader: null as number | null,
+    lateLeadTaker: null as number | null,
+    finishCount: 0,
+    momentCount: 0,
+    lateRoundFrames,
+  };
+
+  function syncRoundStateView(): Readonly<AchievementRoundState> {
+    if (hasCustomMomentRule) {
+      return Object.freeze({
+        roundStart,
+        firstStrikeCount,
+        heaterSeat,
+        heaterStreak,
+        currentLap,
+        lapsBySeat,
+        currentLeader,
+        lateLeadTaker,
+        finishCount,
+        momentCount,
+        lateRoundFrames,
+      });
+    }
+    liveRoundState.roundStart = roundStart;
+    liveRoundState.firstStrikeCount = firstStrikeCount;
+    liveRoundState.heaterSeat = heaterSeat;
+    liveRoundState.heaterStreak = heaterStreak;
+    liveRoundState.currentLap = currentLap;
+    liveRoundState.currentLeader = currentLeader;
+    liveRoundState.lateLeadTaker = lateLeadTaker;
+    liveRoundState.finishCount = finishCount;
+    liveRoundState.momentCount = momentCount;
+    return liveRoundState;
   }
 
   function onRoundStart(nextRoundStart: number): void {
@@ -750,24 +817,65 @@ export function createCasualAchievementsPlugin(
     lastGeneration = moment.generation;
     lastSeq = moment.seq;
 
-    if (moment.kind === 'match.completed') {
+    const kind = moment.kind;
+    if (kind === 'match.completed') {
       resetRoundState(moment.roundStart);
       return;
     }
 
     // @ref LLP 0001#d6 — derive all state from confirmed moment frames and order, never wall clocks.
     updateRoundStateBeforeRules(moment);
-    const state = snapshotRoundState();
 
-    const matched: Array<{ readonly rule: AchievementRule; readonly unlock: AchievementUnlock }> = [];
+    // When only built-in moment rules are active, skip rule dispatch on non-triggering kinds
+    // (state updates like `lap` and `momentCount` have already been applied above).
+    if (
+      !hasCustomMomentRule &&
+      kind !== 'kill' &&
+      kind !== 'lead' &&
+      kind !== 'ace' &&
+      kind !== 'eagle' &&
+      kind !== 'holeInOne' &&
+      kind !== 'finish'
+    ) {
+      return;
+    }
 
-    for (let i = 0; i < rules.length; i++) {
-      const rule = rules[i]!;
-      if (!rule.onMoment) continue;
-      if (!ruleMatchesGame(rule.scope, moment.game)) continue;
-      const results = normalizeMatches(rule.onMoment(moment, state));
-      for (let j = 0; j < results.length; j++) {
-        const hit = results[j]!;
+    const state = syncRoundStateView();
+
+    let matched: Array<{ readonly rule: AchievementRule; readonly unlock: AchievementUnlock }> | null = null;
+
+    for (let i = 0; i < momentRules.length; i++) {
+      const rule = momentRules[i]!;
+      if (rule.scope.kind !== 'all' && !ruleMatchesGame(rule.scope, moment.game)) continue;
+      const raw = rule.onMoment!(moment, state);
+      if (!raw) continue;
+      if (Array.isArray(raw)) {
+        for (let j = 0; j < raw.length; j++) {
+          const hit = raw[j] as AchievementRuleMatch;
+          const seat = hit.seat === null ? null : isValidPort(hit.seat) ? hit.seat : null;
+          if (hit.seat !== null && seat === null) continue;
+          if (isAlreadyUnlocked(rule, seat, moment.matchId, moment.roundId)) continue;
+          markUnlocked(rule, seat, moment.matchId, moment.roundId);
+          const actorLabel =
+            hit.actorLabel !== undefined
+              ? hit.actorLabel
+              : seat !== null && seat === moment.by
+                ? moment.byLabel
+                : null;
+          const unlock = buildUnlockRecord(
+            rule,
+            seat,
+            actorLabel,
+            moment.game,
+            moment.frame,
+            moment.matchId,
+            moment.roundId,
+          );
+          if (matched === null) matched = [{ rule, unlock }];
+          else matched.push({ rule, unlock });
+        }
+      } else {
+        const hit = raw as AchievementRuleMatch;
         const seat = hit.seat === null ? null : isValidPort(hit.seat) ? hit.seat : null;
         if (hit.seat !== null && seat === null) continue;
         if (isAlreadyUnlocked(rule, seat, moment.matchId, moment.roundId)) continue;
@@ -787,15 +895,16 @@ export function createCasualAchievementsPlugin(
           moment.matchId,
           moment.roundId,
         );
-        matched.push({ rule, unlock });
+        if (matched === null) matched = [{ rule, unlock }];
+        else matched.push({ rule, unlock });
       }
     }
 
-    if (moment.kind === 'finish') {
+    if (kind === 'finish') {
       finishCount++;
     }
 
-    if (!matched.length) return;
+    if (matched === null) return;
 
     // @ref LLP 0001#d5 — history rebuilds state and dedupe latches without emitting live effects or observer notifications.
     if (moment.delivery === 'history') {
@@ -803,15 +912,16 @@ export function createCasualAchievementsPlugin(
     }
 
     // Choose primary unlock for the bus's single-slot presentation cues (milestone outranks night).
+    const hits = matched as Array<{ readonly rule: AchievementRule; readonly unlock: AchievementUnlock }>;
     let primaryIndex = 0;
-    for (let i = 0; i < matched.length; i++) {
-      if (matched[i]!.rule.tier === 'milestone') {
+    for (let i = 0; i < hits.length; i++) {
+      if (hits[i]!.rule.tier === 'milestone') {
         primaryIndex = i;
         break;
       }
     }
-    const primary = matched[primaryIndex]!;
-    const bannerText = formatUnlockBanner(primary.unlock, matched.length);
+    const primary = hits[primaryIndex]!;
+    const bannerText = formatUnlockBanner(primary.unlock, hits.length);
 
     ctx.banner(bannerText, 'achievement');
     if (primary.rule.sound !== false) {
@@ -824,8 +934,8 @@ export function createCasualAchievementsPlugin(
       ctx.clipMark(bannerText, 'achievement');
     }
 
-    for (let i = 0; i < matched.length; i++) {
-      const unlock = matched[i]!.unlock;
+    for (let i = 0; i < hits.length; i++) {
+      const unlock = hits[i]!.unlock;
       recordedUnlocks.push(unlock);
       safeRecordUnlock(store, unlock);
       safeNotifyUnlock(onUnlock, unlock);
@@ -837,7 +947,7 @@ export function createCasualAchievementsPlugin(
     context?: EvaluateResultContext,
   ): readonly AchievementUnlock[] {
     if (!result || typeof result !== 'object' || typeof result.game !== 'string') {
-      return Object.freeze([]);
+      return EMPTY_UNLOCKS;
     }
 
     const explicitMatchId =
@@ -845,7 +955,7 @@ export function createCasualAchievementsPlugin(
         ? context.matchId
         : null;
     if (explicitMatchId !== null && evaluatedMatchIds.has(explicitMatchId)) {
-      return Object.freeze([]);
+      return EMPTY_UNLOCKS;
     }
 
     matchesCompleted++;
@@ -858,27 +968,37 @@ export function createCasualAchievementsPlugin(
         : 'final';
     const frame = resolveResultFrame(result, context);
 
-    // Update consecutive win streaks for the session.
-    const winners = new Set<number>();
-    if (Array.isArray(result.winners)) {
-      for (let i = 0; i < result.winners.length; i++) {
-        const w = result.winners[i]!;
-        if (isValidPort(w)) winners.add(w);
+    // Update consecutive win streaks for the session while preserving winners insertion order.
+    let winnerMask = 0;
+    const winners = Array.isArray(result.winners) ? result.winners : null;
+    if (winners !== null) {
+      for (let i = 0; i < winners.length; i++) {
+        const w = winners[i]!;
+        if (isValidPort(w)) winnerMask |= 1 << w;
       }
     }
-    for (const seat of [...winStreaks.keys()]) {
-      if (!winners.has(seat)) winStreaks.set(seat, 0);
+    for (const seat of winStreaks.keys()) {
+      if ((winnerMask & (1 << seat)) === 0) winStreaks.set(seat, 0);
     }
-    for (const seat of winners) {
-      winStreaks.set(seat, (winStreaks.get(seat) ?? 0) + 1);
+    if (winnerMask !== 0 && winners !== null) {
+      let appliedMask = 0;
+      for (let i = 0; i < winners.length; i++) {
+        const w = winners[i]!;
+        if (!isValidPort(w)) continue;
+        const bit = 1 << w;
+        if ((appliedMask & bit) !== 0) continue;
+        appliedMask |= bit;
+        winStreaks.set(w, (winStreaks.get(w) ?? 0) + 1);
+      }
     }
 
-    const humanSeats =
-      context && context.humanSeats
-        ? new Set<number>(
-            [...context.humanSeats].filter((s): s is number => isValidPort(s)),
-          )
-        : null;
+    let humanSeats: Set<number> | null = null;
+    if (context && context.humanSeats) {
+      humanSeats = new Set<number>();
+      for (const s of context.humanSeats) {
+        if (isValidPort(s)) humanSeats.add(s);
+      }
+    }
 
     const sessionState: Readonly<AchievementSessionState> = Object.freeze({
       matchesCompleted,
@@ -886,15 +1006,33 @@ export function createCasualAchievementsPlugin(
       humanSeats,
     });
 
-    const newlyUnlocked: AchievementUnlock[] = [];
+    let newlyUnlocked: AchievementUnlock[] | null = null;
 
-    for (let i = 0; i < rules.length; i++) {
-      const rule = rules[i]!;
-      if (!rule.onResult) continue;
-      if (!ruleMatchesGame(rule.scope, result.game)) continue;
-      const results = normalizeMatches(rule.onResult(result, sessionState));
-      for (let j = 0; j < results.length; j++) {
-        const hit = results[j]!;
+    for (let i = 0; i < resultRules.length; i++) {
+      const rule = resultRules[i]!;
+      if (rule.scope.kind !== 'all' && !ruleMatchesGame(rule.scope, result.game)) continue;
+      const raw = rule.onResult!(result, sessionState);
+      if (!raw) continue;
+      if (Array.isArray(raw)) {
+        for (let j = 0; j < raw.length; j++) {
+          const hit = raw[j] as AchievementRuleMatch;
+          const seat = hit.seat === null ? null : isValidPort(hit.seat) ? hit.seat : null;
+          if (hit.seat !== null && seat === null) continue;
+          if (isAlreadyUnlocked(rule, seat, matchId, roundId)) continue;
+          markUnlocked(rule, seat, matchId, roundId);
+          const actorLabel =
+            hit.actorLabel !== undefined
+              ? hit.actorLabel
+              : resolveResultActorLabel(context?.actorLabel, seat, frame);
+          const unlock = buildUnlockRecord(rule, seat, actorLabel, result.game, frame, matchId, roundId);
+          if (newlyUnlocked === null) newlyUnlocked = [unlock];
+          else newlyUnlocked.push(unlock);
+          recordedUnlocks.push(unlock);
+          safeRecordUnlock(store, unlock);
+          safeNotifyUnlock(onUnlock, unlock);
+        }
+      } else {
+        const hit = raw as AchievementRuleMatch;
         const seat = hit.seat === null ? null : isValidPort(hit.seat) ? hit.seat : null;
         if (hit.seat !== null && seat === null) continue;
         if (isAlreadyUnlocked(rule, seat, matchId, roundId)) continue;
@@ -903,23 +1041,16 @@ export function createCasualAchievementsPlugin(
           hit.actorLabel !== undefined
             ? hit.actorLabel
             : resolveResultActorLabel(context?.actorLabel, seat, frame);
-        const unlock = buildUnlockRecord(
-          rule,
-          seat,
-          actorLabel,
-          result.game,
-          frame,
-          matchId,
-          roundId,
-        );
-        newlyUnlocked.push(unlock);
+        const unlock = buildUnlockRecord(rule, seat, actorLabel, result.game, frame, matchId, roundId);
+        if (newlyUnlocked === null) newlyUnlocked = [unlock];
+        else newlyUnlocked.push(unlock);
         recordedUnlocks.push(unlock);
         safeRecordUnlock(store, unlock);
         safeNotifyUnlock(onUnlock, unlock);
       }
     }
 
-    return Object.freeze(newlyUnlocked);
+    return newlyUnlocked === null ? EMPTY_UNLOCKS : Object.freeze(newlyUnlocked);
   }
 
   return {

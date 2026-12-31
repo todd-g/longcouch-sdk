@@ -10,7 +10,7 @@ import {
   type PadInput,
   type Slot,
 } from './protocol.mts';
-import { freezeTrustedBotPad } from './protocol-internal.mts';
+import { createTrustedBotInputReply, freezeTrustedBotPad } from './protocol-internal.mts';
 
 export const LANE_PILOT_SCHEMA = 'track.player-view.v1';
 
@@ -91,14 +91,7 @@ export function createLanePilotHandler(send: (message: BotToHostMessage) => void
       if (msg.seat !== assignedSeat || msg.generation !== assignedGeneration) return;
       if (!msg.observation || !msg.controls || typeof msg.targetFrame !== 'number') return;
       const pad = decideLanePilotPad(msg.observation, msg.controls);
-      const reply: BotStepReply = {
-        version: PROTOCOL_VERSION,
-        kind: 'bot.input',
-        seat: msg.seat,
-        generation: msg.generation,
-        targetFrame: msg.targetFrame,
-        pad,
-      };
+      const reply: BotStepReply = createTrustedBotInputReply(msg.seat, msg.generation, msg.targetFrame, pad);
       send(reply);
       return;
     }

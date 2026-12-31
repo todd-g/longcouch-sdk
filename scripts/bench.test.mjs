@@ -259,17 +259,20 @@ test('e2e.match4seat60hz workload oracle fails closed on negative controls when 
   }
 });
 
-test('new Round-2 benchmark scenarios execute deterministically with valid hashes and CPU timings', () => {
-  const round2 = [
+test('new Round-2 and P1-F benchmark scenarios execute deterministically with valid hashes and CPU timings', () => {
+  const newScenarios = [
     'bots.recorder.4seatHeavy',
     'bots.workerEndpoint.roundtrip',
     'plugins.pictures.surfacesAndAsks',
     'calls.lifecycle.churn',
+    'haptics.rumbleAndPresets.60hz',
+    'plugins.achievements.matchAndResults',
+    'plugins.catalogAndModPacks.resolve',
   ];
-  for (const name of round2) {
+  for (const name of newScenarios) {
     assert.ok(SCENARIO_NAMES.includes(name), `missing scenario ${name} in SCENARIO_NAMES`);
   }
-  const onlyArg = `--only=${round2.join(',')}`;
+  const onlyArg = `--only=${newScenarios.join(',')}`;
   const runA = spawnSync(process.execPath, ['--expose-gc', 'scripts/bench.mjs', './dist', onlyArg, '--json'], {
     encoding: 'utf8',
   });
@@ -280,16 +283,16 @@ test('new Round-2 benchmark scenarios execute deterministically with valid hashe
   assert.equal(runB.status, 0, `bench run B failed: ${runB.stderr}`);
   const resA = JSON.parse(runA.stdout.trim()).results;
   const resB = JSON.parse(runB.stdout.trim()).results;
-  for (const name of round2) {
+  for (const name of newScenarios) {
     assert.equal(typeof resA[name].hash, 'string');
     assert.ok(resA[name].hash.length > 0);
     assert.equal(resA[name].hash, resB[name].hash, `nondeterministic hash for ${name}`);
     assert.equal(typeof resA[name].cpuMs, 'number');
     assert.ok(Number.isFinite(resA[name].cpuMs) && resA[name].cpuMs >= 0);
   }
-  const cmp = compareRunBatches([resA], [resB], round2);
+  const cmp = compareRunBatches([resA], [resB], newScenarios);
   assert.equal(cmp.ok, true);
-  assert.equal(cmp.rows.length, round2.length);
+  assert.equal(cmp.rows.length, newScenarios.length);
   for (const row of cmp.rows) {
     assert.equal(typeof row.bCpu, 'number');
     assert.equal(typeof row.cCpu, 'number');

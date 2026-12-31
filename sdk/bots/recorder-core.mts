@@ -27,6 +27,9 @@ export interface IndexedTrack {
   readonly lastFrame: number;
   readonly changes: readonly RecordedInput[];
   hint: number;
+  curFrame: number;
+  nextFrame: number;
+  curEntry: RecordedInput | null;
 }
 
 interface MutableSeatTrack {
@@ -35,27 +38,60 @@ interface MutableSeatTrack {
   lastFrame: number;
   readonly changes: RecordedInput[];
   hint: number;
+  curFrame: number;
+  nextFrame: number;
+  curEntry: RecordedInput | null;
+  lastEntry: RecordedInput;
 }
 
 export function lookupChange(track: IndexedTrack, frame: number): RecordedInput | null {
+  // O(1) zero-array-read fast path for sequential forward replay & held pads.
+  if (
+    typeof frame === 'number' &&
+    frame >= track.curFrame &&
+    frame < track.nextFrame &&
+    frame <= track.lastFrame &&
+    ((frame | 0) === frame || Number.isSafeInteger(frame))
+  ) {
+    return track.curEntry;
+  }
   const changes = track.changes;
   const len = changes.length;
   if (!isFrameIndex(frame) || frame < track.firstFrame || frame > track.lastFrame || len === 0) {
     return null;
   }
-  // O(1) fast path for sequential forward replay and adjacent rollback ticks.
+  // O(1) fast path for stepping to the next change or one change back on rollback.
   let idx = track.hint;
   if (idx >= len) idx = len - 1;
   const cur = changes[idx]!;
   if (cur.frame <= frame) {
-    if (idx + 1 >= len || changes[idx + 1]!.frame > frame) return cur;
+    if (idx + 1 >= len) {
+      track.curFrame = cur.frame;
+      track.nextFrame = Infinity;
+      track.curEntry = cur;
+      return cur;
+    }
+    const next1 = changes[idx + 1]!;
+    if (next1.frame > frame) {
+      track.curFrame = cur.frame;
+      track.nextFrame = next1.frame;
+      track.curEntry = cur;
+      return cur;
+    }
     if (idx + 2 >= len || changes[idx + 2]!.frame > frame) {
       track.hint = idx + 1;
-      return changes[idx + 1]!;
+      track.curFrame = next1.frame;
+      track.nextFrame = idx + 2 < len ? changes[idx + 2]!.frame : Infinity;
+      track.curEntry = next1;
+      return next1;
     }
   } else if (idx > 0 && changes[idx - 1]!.frame <= frame) {
+    const prev = changes[idx - 1]!;
     track.hint = idx - 1;
-    return changes[idx - 1]!;
+    track.curFrame = prev.frame;
+    track.nextFrame = cur.frame;
+    track.curEntry = prev;
+    return prev;
   }
   let lo = 0;
   let hi = len - 1;
@@ -70,8 +106,12 @@ export function lookupChange(track: IndexedTrack, frame: number): RecordedInput 
       hi = mid - 1;
     }
   }
+  const hit = changes[best]!;
   track.hint = best;
-  return changes[best]!;
+  track.curFrame = hit.frame;
+  track.nextFrame = best + 1 < len ? changes[best + 1]!.frame : Infinity;
+  track.curEntry = hit;
+  return hit;
 }
 
 export function lookupTrack(track: IndexedTrack, frame: number): RecordedInput | null {
@@ -90,16 +130,6 @@ export function lookupTrack(track: IndexedTrack, frame: number): RecordedInput |
 function freezePad(pad: Readonly<PadInput>): Readonly<PadInput> {
   if (pad === NEUTRAL_PAD) return NEUTRAL_PAD;
   return freezePadValues(pad.buttons, pad.lx, pad.ly, pad.cx, pad.cy);
-}
-
-function freezeEntry(entry: RecordedInput, reusedPad?: Readonly<PadInput>): RecordedInput {
-  return Object.freeze({
-    seat: entry.seat,
-    frame: entry.frame,
-    generation: entry.generation,
-    pad: reusedPad ?? freezePad(entry.pad),
-    source: entry.source,
-  });
 }
 
 export interface InternalBotInputRecorder extends BotInputRecorder {
@@ -137,6 +167,10 @@ export function createInternalInputRecorder(): InternalBotInputRecorder {
         lastFrame: frame,
         changes: [clean],
         hint: 0,
+        curFrame: frame,
+        nextFrame: Infinity,
+        curEntry: clean,
+        lastEntry: clean,
       };
       return pad;
     }
@@ -152,35 +186,42 @@ export function createInternalInputRecorder(): InternalBotInputRecorder {
       return committed.pad;
     }
 
+    let lastChange = existingTrack.lastEntry;
     if (frame > existingTrack.lastFrame + 1) {
-      const prior = existingTrack.changes[existingTrack.changes.length - 1]!;
-      if (prior.source !== 'neutral-missing') {
-        existingTrack.changes.push(
-          Object.freeze({
-            seat,
-            frame: existingTrack.lastFrame + 1,
-            generation: prior.generation,
-            pad: NEUTRAL_PAD,
-            source: 'neutral-missing',
-          }),
-        );
+      if (lastChange.source !== 'neutral-missing') {
+        const fillFrame = existingTrack.lastFrame + 1;
+        const fillEntry = Object.freeze({
+          seat,
+          frame: fillFrame,
+          generation: lastChange.generation,
+          pad: NEUTRAL_PAD,
+          source: 'neutral-missing' as const,
+        });
+        existingTrack.changes.push(fillEntry);
+        existingTrack.hint = existingTrack.changes.length - 1;
+        existingTrack.curFrame = fillFrame;
+        existingTrack.nextFrame = Infinity;
+        existingTrack.curEntry = fillEntry;
+        existingTrack.lastEntry = fillEntry;
+        lastChange = fillEntry;
       }
     }
-    const lastChange = existingTrack.changes[existingTrack.changes.length - 1]!;
     existingTrack.lastFrame = frame;
     if (!padEquals(lastChange.pad, pad) || lastChange.source !== source || lastChange.generation !== generation) {
       const clean = Object.freeze({ seat, frame, generation, pad, source });
       existingTrack.changes.push(clean);
       existingTrack.hint = existingTrack.changes.length - 1;
+      existingTrack.curFrame = frame;
+      existingTrack.nextFrame = Infinity;
+      existingTrack.curEntry = clean;
+      existingTrack.lastEntry = clean;
       return pad;
     }
     return lastChange.pad;
   }
 
   return {
-    recordTrusted(seat, frame, generation, pad, source) {
-      return appendTrusted(seat, frame, generation, pad, source);
-    },
+    recordTrusted: appendTrusted,
 
     hasTrusted(seat, frame) {
       const track = tracks[seat]!;
@@ -196,11 +237,11 @@ export function createInternalInputRecorder(): InternalBotInputRecorder {
 
     record(entry: RecordedInput): RecordedInput {
       const seat = entry.seat;
-      if (!isSlot(seat)) throw new RangeError(`Invalid seat: ${String(seat)}`);
+      if (seat !== 0 && seat !== 1 && seat !== 2 && seat !== 3) throw new RangeError(`Invalid seat: ${String(seat)}`);
       const frame = entry.frame;
-      if (!isFrameIndex(frame)) throw new RangeError(`Invalid frame: ${String(frame)}`);
+      if (!((frame | 0) === frame ? frame >= 0 : isFrameIndex(frame))) throw new RangeError(`Invalid frame: ${String(frame)}`);
       const generation = entry.generation;
-      if (!Number.isSafeInteger(generation) || generation < 0) {
+      if (!((generation | 0) === generation ? generation >= 0 : Number.isSafeInteger(generation) && generation >= 0)) {
         throw new RangeError(`Invalid generation: ${String(generation)}`);
       }
       const source = entry.source;
@@ -213,13 +254,17 @@ export function createInternalInputRecorder(): InternalBotInputRecorder {
       }
       const existingTrack = tracks[seat]!;
       if (existingTrack === null) {
-        const clean = freezeEntry(entry);
+        const clean = Object.freeze({ seat, frame, generation, pad: freezePad(pad), source });
         tracks[seat] = {
           seat,
           firstFrame: frame,
           lastFrame: frame,
           changes: [clean],
           hint: 0,
+          curFrame: frame,
+          nextFrame: Infinity,
+          curEntry: clean,
+          lastEntry: clean,
         };
         return clean;
       }
@@ -243,33 +288,42 @@ export function createInternalInputRecorder(): InternalBotInputRecorder {
             });
       }
 
+      let lastChange = existingTrack.lastEntry;
       if (frame > existingTrack.lastFrame + 1) {
-        const prior = existingTrack.changes[existingTrack.changes.length - 1]!;
-        if (prior.source !== 'neutral-missing') {
-          existingTrack.changes.push(
-            Object.freeze({
-              seat,
-              frame: existingTrack.lastFrame + 1,
-              generation: prior.generation,
-              pad: NEUTRAL_PAD,
-              source: 'neutral-missing',
-            }),
-          );
+        if (lastChange.source !== 'neutral-missing') {
+          const fillFrame = existingTrack.lastFrame + 1;
+          const fillEntry = Object.freeze({
+            seat,
+            frame: fillFrame,
+            generation: lastChange.generation,
+            pad: NEUTRAL_PAD,
+            source: 'neutral-missing' as const,
+          });
+          existingTrack.changes.push(fillEntry);
+          existingTrack.hint = existingTrack.changes.length - 1;
+          existingTrack.curFrame = fillFrame;
+          existingTrack.nextFrame = Infinity;
+          existingTrack.curEntry = fillEntry;
+          existingTrack.lastEntry = fillEntry;
+          lastChange = fillEntry;
         }
       }
-      const lastChange = existingTrack.changes[existingTrack.changes.length - 1]!;
       existingTrack.lastFrame = frame;
       if (
         !padEquals(lastChange.pad, pad) ||
         lastChange.source !== source ||
         lastChange.generation !== generation
       ) {
-        const clean = freezeEntry(entry);
+        const clean = Object.freeze({ seat, frame, generation, pad: freezePad(pad), source });
         existingTrack.changes.push(clean);
         existingTrack.hint = existingTrack.changes.length - 1;
+        existingTrack.curFrame = frame;
+        existingTrack.nextFrame = Infinity;
+        existingTrack.curEntry = clean;
+        existingTrack.lastEntry = clean;
         return clean;
       }
-      return freezeEntry(entry, lastChange.pad);
+      return Object.freeze({ seat, frame, generation, pad: lastChange.pad, source });
     },
 
     has(seat: Slot, frame: number): boolean {

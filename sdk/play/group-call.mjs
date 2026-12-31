@@ -28,14 +28,27 @@ export function createGroupCall({
   nameOf = null,
 }) {
   const peers = new Map();
+  const peerList = [];
   let current,
     nextId = 0,
     closed = false,
-    counters = {},
     faults = 0;
+  // Counter bitmask & scalar accumulators avoid dictionary churn and object spread in stats().
+  // Bits: 1=videoFrames, 2=videoDrops, 4=videoFreezes, 8=audioSamples, 16=audioConcealed, 32=videoRecoveries
+  let counterMask = 0;
+  let cVideoFrames = 0;
+  let cVideoDrops = 0;
+  let cVideoFreezes = 0;
+  let cAudioSamples = 0;
+  let cAudioConcealed = 0;
+  let cVideoRecoveries = 0;
+  const resetCounters = () => {
+    counterMask = 0;
+    cVideoFrames = cVideoDrops = cVideoFreezes = cAudioSamples = cAudioConcealed = cVideoRecoveries = 0;
+  };
   const live = () => {
     let n = 0;
-    for (const p of peers.values()) if (p.link?.live) n++;
+    for (let i = 0; i < peerList.length; i++) if (peerList[i].link?.live) n++;
     return n;
   };
   for (const video of remoteVideos.values()) video.parentElement.hidden = true;
@@ -45,12 +58,14 @@ export function createGroupCall({
     let hasInvited = false;
     let needsPlay = false;
     let hasLink = false;
-    for (const p of peers.values()) {
+    for (let i = 0; i < peerList.length; i++) {
+      const p = peerList[i];
       if (p.id) hasInvited = true;
-      if (p.link) {
+      const link = p.link;
+      if (link) {
         hasLink = true;
-        if (p.link.live) count++;
-        if (p.link.blocked) needsPlay = true;
+        if (link.live) count++;
+        if (link.blocked) needsPlay = true;
       }
     }
     const invited = !closed && !error && !current && hasInvited;
@@ -117,20 +132,25 @@ export function createGroupCall({
     clearInterval(s.poll);
     stop(s.stream);
     localVideo.srcObject = null;
-    for (const p of peers.values()) {
+    const snapshot = peerList.slice();
+    for (let i = 0; i < snapshot.length; i++) {
+      const p = snapshot[i];
       if (s.stream) transmit(p, { kind: 'leave', id: s.id });
       detach(p);
     }
     show(error);
   }
   function hasActiveCompany() {
-    for (const p of peers.values()) if (p.id && !p.failed) return true;
+    for (let i = 0; i < peerList.length; i++) {
+      const p = peerList[i];
+      if (p.id && !p.failed) return true;
+    }
     return false;
   }
   function refresh() {
     // Once a call has had company, don't leave a lone camera running. One
     // departing player must not disconnect the rest of the group.
-    if (current && (!peers.size || (current.hadCompany && !hasActiveCompany()))) leave();
+    if (current && (!peerList.length || (current.hadCompany && !hasActiveCompany()))) leave();
     else show();
   }
 
@@ -152,52 +172,58 @@ export function createGroupCall({
     try {
       const report = await link.pc.getStats();
       if (p.link !== link) return;
-      link.decodedVideoFrames = undefined;
-      if (!link.onInboundVideo) {
-        const last = link.last;
+      let inbound = link.inbound;
+      if (!inbound) {
+        inbound = link.inbound = { vf: 0, vd: 0, vz: 0, as: 0, ac: 0, df: -1 };
         link.onInboundVideo = (row) => {
           const fd = row.framesDecoded;
-          link.decodedVideoFrames = fd;
           if (Number.isFinite(fd)) {
-            const prev = last.callVideoFrames ?? 0;
-            counters.callVideoFrames = (counters.callVideoFrames ?? 0) + (fd > prev ? fd - prev : 0);
-            last.callVideoFrames = fd;
+            inbound.df = fd;
+            const prev = inbound.vf;
+            if (fd > prev) cVideoFrames += fd - prev;
+            inbound.vf = fd;
+            counterMask |= 1;
           }
           const dr = row.framesDropped;
           if (Number.isFinite(dr)) {
-            const prev = last.callVideoDrops ?? 0;
-            counters.callVideoDrops = (counters.callVideoDrops ?? 0) + (dr > prev ? dr - prev : 0);
-            last.callVideoDrops = dr;
+            const prev = inbound.vd;
+            if (dr > prev) cVideoDrops += dr - prev;
+            inbound.vd = dr;
+            counterMask |= 2;
           }
           const fr = row.freezeCount;
           if (Number.isFinite(fr)) {
-            const prev = last.callVideoFreezes ?? 0;
-            counters.callVideoFreezes = (counters.callVideoFreezes ?? 0) + (fr > prev ? fr - prev : 0);
-            last.callVideoFreezes = fr;
+            const prev = inbound.vz;
+            if (fr > prev) cVideoFreezes += fr - prev;
+            inbound.vz = fr;
+            counterMask |= 4;
           }
         };
         link.onInboundAudio = (row) => {
           const sr = row.totalSamplesReceived;
           if (Number.isFinite(sr)) {
-            const prev = last.callAudioSamples ?? 0;
-            counters.callAudioSamples = (counters.callAudioSamples ?? 0) + (sr > prev ? sr - prev : 0);
-            last.callAudioSamples = sr;
+            const prev = inbound.as;
+            if (sr > prev) cAudioSamples += sr - prev;
+            inbound.as = sr;
+            counterMask |= 8;
           }
           const cs = row.concealedSamples;
           if (Number.isFinite(cs)) {
-            const prev = last.callAudioConcealed ?? 0;
-            counters.callAudioConcealed = (counters.callAudioConcealed ?? 0) + (cs > prev ? cs - prev : 0);
-            last.callAudioConcealed = cs;
+            const prev = inbound.ac;
+            if (cs > prev) cAudioConcealed += cs - prev;
+            inbound.ac = cs;
+            counterMask |= 16;
           }
         };
         link.playPeer = () => play(p);
+        link.videoWatch = {};
       }
+      inbound.df = -1;
       // Accumulate deltas to retain history when a player leaves or rejoins.
       link.path = sampleCallReport(report, link.videoLink, link.onInboundVideo, link.onInboundAudio);
-      if (
-        watchRemoteVideo((link.videoWatch ??= {}), p.video, link.decodedVideoFrames, link.playPeer, link.blocked)
-      ) {
-        counters.callVideoRecoveries = (counters.callVideoRecoveries ?? 0) + 1;
+      if (watchRemoteVideo(link.videoWatch, p.video, inbound.df, link.playPeer, link.blocked)) {
+        cVideoRecoveries++;
+        counterMask |= 32;
       }
     } catch {
       // Stats collection must never affect play.
@@ -252,7 +278,25 @@ export function createGroupCall({
     const s = current;
     if (!s?.stream || !p.id || p.link || p.failed) return;
     s.hadCompany = true;
-    const link = (p.link = { last: {} });
+    const link = (p.link = {
+      pc: null,
+      deadline: undefined,
+      cancelGather: null,
+      incoming: null,
+      sender: null,
+      videoLink: null,
+      live: false,
+      sampling: false,
+      blocked: false,
+      received: false,
+      remoteTier: 0,
+      path: '',
+      inbound: null,
+      onInboundVideo: null,
+      onInboundAudio: null,
+      playPeer: null,
+      videoWatch: null,
+    });
     try {
       const pc = (link.pc = new RTCPeerConnection({ iceServers }));
       link.deadline = setTimeout(() => failed(p, link), 20000);
@@ -351,29 +395,44 @@ export function createGroupCall({
     const allowed = new Set(
       seats.filter((n) => Number.isInteger(n) && n >= 1 && n <= 4 && n !== seat && remoteVideos.has(n)),
     );
+    let changed = false;
+    const removed = [];
+    const added = [];
     for (const [n, p] of peers)
       if (!allowed.has(n)) {
         peers.delete(n);
-        detach(p);
+        removed.push(p);
+        changed = true;
       }
     for (const n of allowed)
       if (!peers.has(n)) {
         const p = { seat: n, video: remoteVideos.get(n), seen: 0, id: 0 };
         peers.set(n, p);
-        announce(p);
+        added.push(p);
+        changed = true;
       }
+    if (changed) {
+      peerList.length = 0;
+      for (const p of peers.values()) peerList.push(p);
+    }
+    for (let i = 0; i < removed.length; i++) detach(removed[i]);
+    for (let i = 0; i < added.length; i++) {
+      if (closed) return;
+      if (peers.get(added[i].seat) === added[i]) announce(added[i]);
+    }
     refresh();
   }
 
   async function join() {
-    if (closed || current || !peers.size) return;
+    if (closed || current || !peerList.length) return;
     let hadCompany = false;
-    for (const p of peers.values()) {
+    for (let i = 0; i < peerList.length; i++) {
+      const p = peerList[i];
       if (p.id) hadCompany = true;
       p.failed = false;
     }
     const s = (current = { id: ++nextId, muted: false, hadCompany });
-    counters = {};
+    resetCounters();
     show();
     s.deadline = setTimeout(() => {
       if (current === s) leave('Video chat timed out. Join again to retry.');
@@ -398,7 +457,8 @@ export function createGroupCall({
         ? receiveOnlyControl(
             (tier) => {
               if (current !== s) return;
-              for (const p of peers.values()) {
+              for (let i = 0; i < peerList.length; i++) {
+                const p = peerList[i];
                 if (p.link?.live) transmit(p, { kind: 'quality', id: s.id, to: p.id, tier });
               }
             },
@@ -410,13 +470,13 @@ export function createGroupCall({
       localVideo.srcObject = stream;
       localVideo.play().catch(() => {});
       s.poll = setInterval(() => {
-        for (const p of peers.values()) void sample(p);
+        for (let i = 0; i < peerList.length; i++) sample(peerList[i]);
       }, 1000);
-      for (const p of peers.values()) announce(p);
+      for (let i = 0; i < peerList.length; i++) announce(peerList[i]);
       if (current !== s) return;
       let allFailed = true;
-      for (const p of peers.values()) {
-        if (!p.failed) {
+      for (let i = 0; i < peerList.length; i++) {
+        if (!peerList[i].failed) {
           allFailed = false;
           break;
         }
@@ -446,7 +506,8 @@ export function createGroupCall({
           muted: !!current.muted,
         },
       ];
-      for (const p of peers.values()) {
+      for (let i = 0; i < peerList.length; i++) {
+        const p = peerList[i];
         if (!p.link?.live || !p.link.incoming) continue;
         participants.push({
           seat: p.seat,
@@ -466,15 +527,17 @@ export function createGroupCall({
     leave: () => leave(),
     play: () => {
       const promises = [];
-      for (const p of peers.values()) promises.push(play(p));
+      for (let i = 0; i < peerList.length; i++) promises.push(play(peerList[i]));
       return Promise.all(promises);
     },
     mute(value) {
       if (!current) return;
       current.muted = !!value;
-      current.stream?.getAudioTracks().forEach((t) => {
-        t.enabled = !current.muted;
-      });
+      const tracks = current.stream?.getAudioTracks();
+      if (tracks) {
+        const en = !current.muted;
+        for (let i = 0; i < tracks.length; i++) tracks[i].enabled = en;
+      }
       show();
     },
     observe(data, ms) {
@@ -488,32 +551,75 @@ export function createGroupCall({
       let callDirect = 0;
       let callRelay = 0;
       let callUnknown = 0;
-      for (const p of peers.values()) {
-        if (!p.link?.live) continue;
+      for (let i = 0; i < peerList.length; i++) {
+        const link = peerList[i].link;
+        if (!link?.live) continue;
         count++;
-        const path = p.link.path;
+        const path = link.path;
         if (path === 'direct') callDirect++;
         else if (path === 'relay') callRelay++;
         else callUnknown++;
       }
-      return {
-        ...counters,
-        ...(current?.camera?.stats() ?? current?.rxBudget?.stats()),
+      const cam = current?.camera;
+      const callLive = count > 0 ? 1 : 0;
+      const callMuted = current?.muted ? 1 : 0;
+      if (cam && counterMask === 31) {
+        const s = cam.computeStats();
+        return {
+          callVideoFrames: cVideoFrames,
+          callVideoDrops: cVideoDrops,
+          callVideoFreezes: cVideoFreezes,
+          callAudioSamples: cAudioSamples,
+          callAudioConcealed: cAudioConcealed,
+          callTier: s.callTier,
+          callChanges: s.callChanges,
+          callTargetFps: s.callTargetFps,
+          callSendTier: s.callSendTier,
+          callNetTier: s.callNetTier,
+          callRateErrors: s.callRateErrors,
+          callOverCap: s.callOverCap,
+          callBasicCaps: s.callBasicCaps,
+          callTxFps: s.callTxFps,
+          callTxHeight: s.callTxHeight,
+          callTxKbps: s.callTxKbps,
+          callDirect,
+          callRelay,
+          callUnknown,
+          callPeers: count,
+          callLive,
+          callMuted,
+          callFaults: faults,
+        };
+      }
+      const ctrl = cam ?? current?.rxBudget;
+      /** @type {any} */
+      const out = {
         callDirect,
         callRelay,
         callUnknown,
         callPeers: count,
-        callLive: Number(count > 0),
-        callMuted: Number(!!current?.muted),
+        callLive,
+        callMuted,
         callFaults: faults,
       };
+      if (counterMask !== 0) {
+        if ((counterMask & 1) !== 0) out.callVideoFrames = cVideoFrames;
+        if ((counterMask & 2) !== 0) out.callVideoDrops = cVideoDrops;
+        if ((counterMask & 4) !== 0) out.callVideoFreezes = cVideoFreezes;
+        if ((counterMask & 8) !== 0) out.callAudioSamples = cAudioSamples;
+        if ((counterMask & 16) !== 0) out.callAudioConcealed = cAudioConcealed;
+        if ((counterMask & 32) !== 0) out.callVideoRecoveries = cVideoRecoveries;
+      }
+      if (ctrl) ctrl.fillStats(out);
+      return out;
     },
     close() {
       if (closed) return;
       closed = true;
       leave();
-      for (const p of peers.values()) detach(p);
+      for (let i = 0; i < peerList.length; i++) detach(peerList[i]);
       peers.clear();
+      peerList.length = 0;
     },
   };
 }

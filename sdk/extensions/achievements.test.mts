@@ -618,3 +618,31 @@ test('LLP 0001 D6: determinism across two fresh runs and fault isolation when st
   assert.deepEqual(settledAfterFaults.map((u) => u.id), ['full-couch']);
   assert.equal(callbackAttempts, 5);
 });
+
+test('evaluateResult preserves observable winners insertion order in sessionState.winStreaks', () => {
+  const observedOrders: number[][] = [];
+  const orderRule: AchievementRule = {
+    id: 'streak-order-probe',
+    name: 'Order Probe',
+    summary: 'Observes winStreaks key insertion order.',
+    tier: 'night',
+    scope: { kind: 'all' },
+    oncePer: 'match',
+    onResult(_result, session) {
+      observedOrders.push(Array.from(session.winStreaks.keys()));
+      return null;
+    },
+  };
+  const plugin = createCasualAchievementsPlugin({ extraRules: [orderRule] });
+  plugin.evaluateResult(
+    makeResult({
+      players: [
+        { port: 3, place: 1, team: 1, stats: {} },
+        { port: 1, place: 1, team: 1, stats: {} },
+      ],
+      winners: [3, 1, 3],
+    }),
+    { frame: 500, matchId: 'order-1' },
+  );
+  assert.deepEqual(observedOrders, [[3, 1]]);
+});

@@ -141,7 +141,24 @@ export const CARD_LONGEST_MIN_S = 2;
 export const CARD_LONGEST_MAX_S = 30;
 const CARD_MAX_FACES = 4;
 const CARD_LABEL_LEN = 32;
-const KIND_RE = /^[a-z][a-z0-9.-]{0,31}$/;
+
+const FROZEN_OVER_PICTURE: Readonly<{ picture: true }> = Object.freeze({ picture: true as const });
+const FROZEN_OVER_VIEW: readonly Readonly<{ view: number }>[] = Array.from({ length: 16 }, (_, view) =>
+  Object.freeze({ view }),
+);
+
+// Exact ASCII equivalent of /^[a-z][a-z0-9.-]{0,31}$/.
+function isValidKind(s: string): boolean {
+  const len = s.length;
+  if (len < 1 || len > 32) return false;
+  const c0 = s.charCodeAt(0);
+  if (c0 < 97 || c0 > 122) return false;
+  for (let i = 1; i < len; i++) {
+    const c = s.charCodeAt(i);
+    if (!((c >= 97 && c <= 122) || (c >= 48 && c <= 57) || c === 46 || c === 45)) return false;
+  }
+  return true;
+}
 
 /** Longest text looked at before it is cut: whitespace is folded in this much, never in a whole long string. */
 const MAX_TEXT_SCAN = 4096;
@@ -194,21 +211,12 @@ function cleanText(value: unknown): string | null {
     const last = value.charCodeAt(len - 1);
     if (first > 0x20 && first <= 0x7e && last > 0x20 && last <= 0x7e) {
       let clean = true;
-      let prevSpace = false;
       for (let i = 1; i < len - 1; i++) {
         const c = value.charCodeAt(i);
-        if (c === 0x20) {
-          if (prevSpace) {
-            clean = false;
-            break;
-          }
-          prevSpace = true;
-        } else if (c < 0x20 || c > 0x7e) {
-          clean = false;
-          break;
-        } else {
-          prevSpace = false;
-        }
+        if (c > 0x20 && c <= 0x7e) continue;
+        if (c === 0x20 && value.charCodeAt(i - 1) !== 0x20) continue;
+        clean = false;
+        break;
       }
       if (clean) return value;
     }
@@ -218,15 +226,16 @@ function cleanText(value: unknown): string | null {
     let segStart = -1;
     for (let i = 0; i < len; i++) {
       const c = value.charCodeAt(i);
-      if (c > 0x7e) {
-        asciiOnly = false;
-        break;
-      }
-      if (c === 0x20 || (c >= 0x09 && c <= 0x0d)) {
+      if (c > 0x20 && c <= 0x7e) {
+        if (segStart === -1) segStart = i;
+      } else if (c === 0x20 || (c >= 0x09 && c <= 0x0d)) {
         if (segStart !== -1) {
           out = out.length === 0 ? value.slice(segStart, i) : out + ' ' + value.slice(segStart, i);
           segStart = -1;
         }
+      } else if (c > 0x7e) {
+        asciiOnly = false;
+        break;
       } else if (segStart === -1) {
         segStart = i;
       }
@@ -244,7 +253,11 @@ function cleanText(value: unknown): string | null {
 }
 
 function validPort(value: unknown): number | null {
-  return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0 && value <= 15 ? value : null;
+  return typeof value === 'number' && (value | 0) === value && value >= 0 && value <= 15 ? value : null;
+}
+
+function isNonNegSafeInt(value: number): boolean {
+  return typeof value === 'number' && ((value | 0) === value ? value >= 0 : Number.isSafeInteger(value) && value >= 0);
 }
 
 function safeCall(fn: (() => void) | undefined): void {
@@ -345,16 +358,22 @@ export function cleanCardAsk(
     const rawPicture = overHasPicture ? rawOver.picture : undefined;
     const rawView = overHasView ? rawOver.view : undefined;
     let over: CardRequest['over'];
-    if (rawPicture === true && !overHasView) over = Object.freeze({ picture: true as const });
-    else if (!overHasPicture && validPort(rawView) !== null) over = Object.freeze({ view: rawView as number });
-    else return null;
+    if (rawPicture === true && !overHasView) over = FROZEN_OVER_PICTURE;
+    else if (!overHasPicture) {
+      const viewPort = validPort(rawView);
+      if (viewPort === null) return null;
+      over = FROZEN_OVER_VIEW[viewPort]!;
+    } else return null;
 
     // Walked by index, up to the limit: no iterator of the plugin's runs.
     if (!Array.isArray(rawShow)) return null;
     const length: unknown = rawShow.length;
-    if (typeof length !== 'number' || !Number.isSafeInteger(length) || length < 1 || length > CARD_MAX_FACES) return null;
+    if (typeof length !== 'number' || (length | 0) !== length || length < 1 || length > CARD_MAX_FACES) return null;
     let seatMask = 0;
-    const show: Array<Readonly<{ seat: number; source: 'snap'; label: string | null }>> = new Array(length);
+    let f0: Readonly<{ seat: number; source: 'snap'; label: string | null }> | undefined;
+    let f1: Readonly<{ seat: number; source: 'snap'; label: string | null }> | undefined;
+    let f2: Readonly<{ seat: number; source: 'snap'; label: string | null }> | undefined;
+    let f3: Readonly<{ seat: number; source: 'snap'; label: string | null }> | undefined;
     for (let i = 0; i < length; i++) {
       const face: unknown = rawShow[i];
       if (!isRecord(face)) return null;
@@ -372,11 +391,23 @@ export function cleanCardAsk(
       if (rawLabel !== undefined) {
         const clean = cleanText(rawLabel);
         if (!clean) return null;
-        label = cutText(clean, CARD_LABEL_LEN).trimEnd();
+        label = clean.length <= CARD_LABEL_LEN ? clean : cutText(clean, CARD_LABEL_LEN).trimEnd();
         if (!label) return null;
       }
-      show[i] = Object.freeze({ seat, source: 'snap' as const, label });
+      const frozenFace = Object.freeze({ seat, source: 'snap' as const, label });
+      if (i === 0) f0 = frozenFace;
+      else if (i === 1) f1 = frozenFace;
+      else if (i === 2) f2 = frozenFace;
+      else f3 = frozenFace;
     }
+    const show =
+      length === 1
+        ? Object.freeze([f0!])
+        : length === 2
+          ? Object.freeze([f0!, f1!])
+          : length === 3
+            ? Object.freeze([f0!, f1!, f2!])
+            : Object.freeze([f0!, f1!, f2!, f3!]);
 
     let words = '';
     if (rawWords !== undefined) {
@@ -391,7 +422,7 @@ export function cleanCardAsk(
       if (!isRecord(rawUntil)) return null;
       const rawKind = rawUntil.kind;
       const rawOn = rawUntil.on;
-      if (typeof rawKind !== 'string' || !KIND_RE.test(rawKind)) return null;
+      if (typeof rawKind !== 'string' || !isValidKind(rawKind)) return null;
       const on = rawOn === null || rawOn === undefined ? null : validPort(rawOn);
       if (on === null && rawOn !== null && rawOn !== undefined) return null;
       until = Object.freeze({ kind: rawKind, on });
@@ -404,7 +435,7 @@ export function cleanCardAsk(
     }
     return {
       over,
-      show: Object.freeze(show),
+      show,
       words,
       missing: 'black',
       until,
@@ -440,10 +471,9 @@ export function createMomentPlugins(options: MomentPluginHostOptions) {
   } = options;
 
   const plugins = new Map<string, PluginEntry>();
-  // Immutable snapshot rebuilt only when plugins are registered or retired,
-  // preserving iteration-snapshot semantics with zero per-moment array copies.
+  // Immutable snapshot rebuilt eagerly on register/retire (rare),
+  // preserving iteration-snapshot semantics with zero per-moment checks or copies.
   let pluginSnapshot: readonly PluginEntry[] = [];
-  let snapshotDirty = false;
   let closed = false;
   let lastSeq = 0;
   let roundStart = -1;
@@ -451,14 +481,6 @@ export function createMomentPlugins(options: MomentPluginHostOptions) {
   let faults = 0;
   let delivered = 0;
   let actions = 0;
-
-  function getPluginSnapshot(): readonly PluginEntry[] {
-    if (snapshotDirty) {
-      pluginSnapshot = Array.from(plugins.values());
-      snapshotDirty = false;
-    }
-    return pluginSnapshot;
-  }
 
   function resolveLabel(port: number | null, frame: number): string | null {
     if (port === null) return null;
@@ -475,7 +497,7 @@ export function createMomentPlugins(options: MomentPluginHostOptions) {
     if (!entry) return;
     entry.alive = false;
     plugins.delete(id);
-    snapshotDirty = true;
+    pluginSnapshot = Array.from(plugins.values());
     safeCall(() => entry.plugin.close?.());
     safeCall(() => onRetire?.(id));
   }
@@ -488,7 +510,7 @@ export function createMomentPlugins(options: MomentPluginHostOptions) {
     if (plugins.has(plugin.id)) retire(plugin.id);
     const entry: PluginEntry = { id: plugin.id, plugin, alive: true };
     plugins.set(plugin.id, entry);
-    snapshotDirty = true;
+    pluginSnapshot = Array.from(plugins.values());
     if (roundStart >= 0 && plugin.onRoundStart) {
       try {
         plugin.onRoundStart(roundStart);
@@ -521,14 +543,16 @@ export function createMomentPlugins(options: MomentPluginHostOptions) {
 
   function receive(message: ConfirmedEvent, delivery: MomentDelivery = 'live'): ConfirmedMoment | null {
     if (closed || !message || typeof message !== 'object') return null;
+    const seq = message.seq;
+    const msgRoundStart = message.roundStart;
+    const frame = message.frame;
     if (
-      !Number.isSafeInteger(message.seq) ||
-      message.seq <= lastSeq ||
-      !Number.isSafeInteger(message.roundStart) ||
-      message.roundStart < 0 ||
-      message.roundStart < roundStart ||
-      !Number.isSafeInteger(message.frame) ||
-      message.frame < message.roundStart
+      !isNonNegSafeInt(seq) ||
+      seq <= lastSeq ||
+      !isNonNegSafeInt(msgRoundStart) ||
+      msgRoundStart < roundStart ||
+      !isNonNegSafeInt(frame) ||
+      frame < msgRoundStart
     ) {
       return null;
     }
@@ -537,11 +561,10 @@ export function createMomentPlugins(options: MomentPluginHostOptions) {
       return null;
     }
 
-    const newRound = message.roundStart > roundStart;
-    if (newRound) {
-      roundStart = message.roundStart;
+    if (msgRoundStart > roundStart) {
+      roundStart = msgRoundStart;
       roundIdStr = String(roundStart);
-      const entries = getPluginSnapshot();
+      const entries = pluginSnapshot;
       for (let i = 0; i < entries.length; i++) {
         const entry = entries[i]!;
         if (!entry.plugin.onRoundStart) continue;
@@ -554,11 +577,12 @@ export function createMomentPlugins(options: MomentPluginHostOptions) {
       }
     }
 
-    lastSeq = message.seq;
+    lastSeq = seq;
     const rawRecord = rawEvent as Record<string, unknown>;
     const by = validPort(rawRecord.by);
     const on = validPort(rawRecord.on);
-    const n = typeof rawRecord.n === 'number' && Number.isFinite(rawRecord.n) ? rawRecord.n : null;
+    const rawN = rawRecord.n;
+    const n = typeof rawN === 'number' && Number.isFinite(rawN) ? rawN : null;
 
     const envelope: ConfirmedMoment = Object.freeze({
       version: 1,
@@ -566,15 +590,15 @@ export function createMomentPlugins(options: MomentPluginHostOptions) {
       roundId: roundIdStr,
       generation,
       game,
-      seq: message.seq,
-      frame: message.frame,
+      seq,
+      frame,
       roundStart,
       delivery,
       kind: rawEvent.kind,
       by,
-      byLabel: resolveLabel(by, message.frame),
+      byLabel: resolveLabel(by, frame),
       on,
-      onLabel: resolveLabel(on, message.frame),
+      onLabel: resolveLabel(on, frame),
       n,
       event: frozenCopyEvent(rawRecord),
     });
@@ -588,7 +612,7 @@ export function createMomentPlugins(options: MomentPluginHostOptions) {
       } catch {}
     }
 
-    const entries = getPluginSnapshot();
+    const entries = pluginSnapshot;
     if (!live) {
       for (let i = 0; i < entries.length; i++) {
         const entry = entries[i]!;
@@ -655,12 +679,9 @@ export function createMomentPlugins(options: MomentPluginHostOptions) {
           actions++;
           if (onHaptic) {
             const cleanKind = kind === undefined ? 'moment' : (cleanText(kind) ?? 'moment');
-            const cleanSeat =
-              typeof seat === 'number' && Number.isSafeInteger(seat) && seat >= 0 && seat <= 15
-                ? seat
-                : undefined;
+            const cleanSeat = validPort(seat);
             const req: HapticRequest =
-              cleanSeat === undefined
+              cleanSeat === null
                 ? Object.freeze({ pluginId: entry.id, kind: cleanKind, frame: envelope.frame })
                 : Object.freeze({ pluginId: entry.id, kind: cleanKind, frame: envelope.frame, seat: cleanSeat });
             try {
@@ -682,7 +703,12 @@ export function createMomentPlugins(options: MomentPluginHostOptions) {
               frame: envelope.frame,
               seq: envelope.seq,
               kind: envelope.kind,
-              ...clean,
+              over: clean.over,
+              show: clean.show,
+              words: clean.words,
+              missing: clean.missing,
+              until: clean.until,
+              longestMs: clean.longestMs,
             });
             try {
               onCard(req);

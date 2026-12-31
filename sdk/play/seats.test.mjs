@@ -535,3 +535,92 @@ test('deliverFrames isolates channel-mutated rows across rejections, retries, cu
   deliverFrames(plainPeer, arrHist);
   assert.equal(lastRows[0][0], 999);
 });
+
+test('distribution handles NaN fallback and large inputs, sanitize ignores inherited keys, comparisons handles mode transitions and >32-bit frames', async () => {
+  const { comparisons, distribution, sanitize } = await import('./metrics.mjs');
+
+  // distribution: NaN fallback matches TypedArray sort, large inputs (>128 and >4096) match exact quantiles
+  const withNan = [10, NaN, 20, 5, 18];
+  const dNan = distribution(withNan);
+  assert.equal(dNan.steps, 5);
+  assert.equal(dNan.p50, 18);
+  assert.equal(Number.isNaN(dNan.worst), true);
+  assert.equal(dNan.overBudget, 2);
+
+  const big200 = Array.from({ length: 200 }, (_, i) => ((i * 37) % 200) * 0.25);
+  const bigSorted = Float64Array.from(big200).sort();
+  const d200 = distribution(big200);
+  assert.equal(d200.p50, bigSorted[Math.ceil(200 * 0.5) - 1]);
+  assert.equal(d200.p95, bigSorted[Math.ceil(200 * 0.95) - 1]);
+  assert.equal(d200.p99, bigSorted[Math.ceil(200 * 0.99) - 1]);
+  assert.equal(d200.worst, bigSorted[199]);
+
+  const huge5000 = Array.from({ length: 5000 }, (_, i) => (i * 19) % 100);
+  const hugeSorted = Float64Array.from(huge5000).sort();
+  const d5000 = distribution(huge5000);
+  assert.equal(d5000.p50, hugeSorted[Math.ceil(5000 * 0.5) - 1]);
+  assert.equal(d5000.p95, hugeSorted[Math.ceil(5000 * 0.95) - 1]);
+  assert.equal(d5000.p99, hugeSorted[Math.ceil(5000 * 0.99) - 1]);
+  assert.equal(d5000.worst, hugeSorted[4999]);
+
+  // sanitize: ignores inherited enumerable properties and rounds floats accurately
+  const proto = { frame: 999, p50: 12.345 };
+  const derived = Object.assign(Object.create(proto), { phase: 'play', steps: 60, p95: 12.345, rttMs: Infinity });
+  assert.deepEqual(sanitize(derived), { phase: 'play', steps: 60, p95: 12.35 });
+
+  // comparisons: single-entry collision on promotion (0 & 64), >32-bit safe integer frames, and return to idle mode
+  const cmp = comparisons();
+  cmp.record(0, 0, 'a', false);
+  cmp.record(0, 64, 'b', false); // collides with slot 0 on promotion -> flushes to pending Map
+  cmp.record(1, 0, 'a', false);
+  cmp.record(1, 64, 'c', false); // empties pending Map -> returns to idle mode 0
+  const bigFrame = 0x1_0000_0005;
+  cmp.record(0, bigFrame, 'x', false);
+  cmp.record(1, bigFrame, 'x', false);
+  cmp.record(0, bigFrame + 1, 'r', true);
+  cmp.record(1, bigFrame + 1, 'r', true);
+  assert.deepEqual(cmp.counts, { compared: 3, mismatches: 1, fullChecks: 1, fullMismatch: 0, firstMismatch: 64 });
+});
+
+test('valid() and sanitize() reject malformed objects without throwing; comparisons supports string sides; detached methods work', async () => {
+  const { valid } = await import('./seats.mjs');
+  const { comparisons } = await import('./metrics.mjs');
+
+  // Bitwise coercion guards: malformed JSON objects with null toString must return false, never throw.
+  assert.equal(valid([0, { toString: null }, 0]), false);
+  assert.equal(valid([{ toString: null }, 0, 0]), false);
+  assert.equal(valid([0, 0, { toString: null }]), false);
+  assert.equal(valid([0, 0, 0, { toString: null }, 0]), false);
+  assert.equal(valid([0, 0, 0, 0, { toString: null }]), false);
+  assert.equal(valid([0, '0', 0]), false);
+
+  // sanitize() must require string phase/failure (reject arrays and { toString: null }).
+  assert.equal(sanitize({ phase: ['play'] }), null);
+  assert.equal(sanitize({ phase: { toString: null } }), null);
+  assert.deepEqual(sanitize({ phase: 'error', failure: ['wasm'] }), { phase: 'error' });
+  assert.deepEqual(sanitize({ phase: 'error', failure: { toString: null } }), { phase: 'error' });
+
+  // comparisons() with string side IDs across ring64 promotion and spillover past 64 frames.
+  const cmp = comparisons();
+  const { record, counts } = cmp; // detached record method must work without receiver
+  for (let f = 1; f <= 70; f++) record('host', f, 'h' + f, false);
+  // Duplicate same-side records must be ignored (not treated as matching against 'host').
+  record('host', 2, 'different', false);
+  assert.equal(counts.compared, 0);
+  // Matching/mismatching guest side records across both ring and Map spillover.
+  for (let f = 1; f <= 70; f++) record('guest', f, f === 10 ? 'BAD' : 'h' + f, false);
+  assert.deepEqual(counts, { compared: 70, mismatches: 1, fullChecks: 0, fullMismatch: 0, firstMismatch: 10 });
+  // String frame keys work cleanly alongside string sides.
+  record('host', 'frame-a', 'x', false);
+  record('guest', 'frame-a', 'x', false);
+  assert.equal(counts.compared, 71);
+
+  // InputHistory push/at/slice/release work cleanly after valid() hardening and hidden-class retention.
+  const hist = inputHistory();
+  for (let i = 0; i < 80; i++) hist.push(i);
+  assert.equal(hist.at(5), 5);
+  assert.deepEqual(hist.slice(10, 14), [10, 11, 12, 13]);
+  hist.release(65);
+  assert.equal(hist.first, 65);
+  assert.equal(hist.at(65), 65);
+});

@@ -42,8 +42,19 @@ export function createCall({
     nextId = 0,
     lastRemote = 0,
     closed = false,
-    faults = 0,
-    counters = {};
+    faults = 0;
+  // Counter bitmask: 1=video (frames/drops/freezes), 2=audio (samples/concealed), 4=recoveries
+  let counterMask = 0;
+  let cVideoFrames = 0;
+  let cVideoDrops = 0;
+  let cVideoFreezes = 0;
+  let cAudioSamples = 0;
+  let cAudioConcealed = 0;
+  let cVideoRecoveries = 0;
+  const resetCounters = () => {
+    counterMask = 0;
+    cVideoFrames = cVideoDrops = cVideoFreezes = cAudioSamples = cAudioConcealed = cVideoRecoveries = 0;
+  };
   let phase = 'idle',
     message = 'Join to share your camera and microphone.';
   function show(next = phase, text = message) {
@@ -92,7 +103,8 @@ export function createCall({
   }
   function signal(s, kind, extra) {
     if (current !== s) return;
-    if (!transmit({ kind, id: s.id, ...extra })) fail(s);
+    const payload = extra === undefined ? { kind, id: s.id } : { kind, id: s.id, ...extra };
+    if (!transmit(payload)) fail(s);
   }
   async function play() {
     const s = current;
@@ -112,28 +124,34 @@ export function createCall({
 
   // Store only inbound counters. Never pass raw RTC stats, candidates, device
   // labels or browser exception text into gameplay reports.
+  let decodedVideoFrames = -1;
   async function sample(s) {
     if (s.sampling) return;
     s.sampling = true;
     try {
       const report = await s.pc.getStats();
       if (current !== s) return;
-      s.decodedVideoFrames = undefined;
+      decodedVideoFrames = -1;
       if (!s.onInboundVideo) {
         s.onInboundVideo = (row) => {
-          s.decodedVideoFrames = row.framesDecoded;
-          counters.callVideoFrames = row.framesDecoded ?? 0;
-          counters.callVideoDrops = row.framesDropped ?? 0;
-          counters.callVideoFreezes = row.freezeCount ?? 0;
+          const fd = row.framesDecoded;
+          if (Number.isFinite(fd)) decodedVideoFrames = fd;
+          cVideoFrames = fd ?? 0;
+          cVideoDrops = row.framesDropped ?? 0;
+          cVideoFreezes = row.freezeCount ?? 0;
+          counterMask |= 1;
         };
         s.onInboundAudio = (row) => {
-          counters.callAudioSamples = row.totalSamplesReceived ?? 0;
-          counters.callAudioConcealed = row.concealedSamples ?? 0;
+          cAudioSamples = row.totalSamplesReceived ?? 0;
+          cAudioConcealed = row.concealedSamples ?? 0;
+          counterMask |= 2;
         };
+        s.videoWatch = {};
       }
       s.path = sampleCallReport(report, s.videoLink, s.onInboundVideo, s.onInboundAudio);
-      if (watchRemoteVideo((s.videoWatch ??= {}), remoteVideo, s.decodedVideoFrames, play, s.needsPlay)) {
-        counters.callVideoRecoveries = (counters.callVideoRecoveries ?? 0) + 1;
+      if (watchRemoteVideo(s.videoWatch, remoteVideo, decodedVideoFrames, play, s.needsPlay)) {
+        cVideoRecoveries++;
+        counterMask |= 4;
       }
     } catch {
       // A missing stats API cannot interrupt play or the call.
@@ -212,8 +230,8 @@ export function createCall({
         if (!s.camera && s.rxBudget?.tier) {
           transmit({ kind: 'quality', id: s.id, to: remote.id, tier: s.rxBudget.tier });
         }
-        s.poll = setInterval(() => void sample(s), 1000);
-        void sample(s);
+        s.poll = setInterval(() => sample(s), 1000);
+        sample(s);
         show('live', s.voiceOnly ? 'Voice chat connected (camera unavailable).' : 'Video chat connected.');
       };
       for (const track of s.stream.getTracks()) {
@@ -230,7 +248,7 @@ export function createCall({
   async function join() {
     if (closed || current) return;
     const s = (current = { id: ++nextId, muted: false });
-    counters = {};
+    resetCounters();
     show('requesting', 'Allow camera and microphone access.');
     signal(s, 'invite');
     if (current !== s) return;
@@ -351,9 +369,11 @@ export function createCall({
     mute(value) {
       if (!current) return;
       current.muted = !!value;
-      current.stream?.getAudioTracks().forEach((t) => {
-        t.enabled = !current.muted;
-      });
+      const tracks = current.stream?.getAudioTracks();
+      if (tracks) {
+        const en = !current.muted;
+        for (let i = 0; i < tracks.length; i++) tracks[i].enabled = en;
+      }
       show();
     },
     observe(data, ms) {
@@ -365,16 +385,65 @@ export function createCall({
     stats() {
       const isLive = phase === 'live';
       const path = isLive ? current?.path : null;
-      return {
-        ...(current?.camera?.stats() ?? current?.rxBudget?.stats()),
-        callDirect: isLive && path === 'direct' ? 1 : 0,
-        callRelay: isLive && path === 'relay' ? 1 : 0,
-        callUnknown: isLive && path !== 'direct' && path !== 'relay' ? 1 : 0,
-        callLive: Number(isLive),
-        callMuted: Number(!!current?.muted),
+      const callDirect = isLive && path === 'direct' ? 1 : 0;
+      const callRelay = isLive && path === 'relay' ? 1 : 0;
+      const callUnknown = isLive && path !== 'direct' && path !== 'relay' ? 1 : 0;
+      const callLive = isLive ? 1 : 0;
+      const callMuted = current?.muted ? 1 : 0;
+      const cam = current?.camera;
+      if (cam && counterMask === 3) {
+        const s = cam.computeStats();
+        return {
+          callTier: s.callTier,
+          callChanges: s.callChanges,
+          callTargetFps: s.callTargetFps,
+          callSendTier: s.callSendTier,
+          callNetTier: s.callNetTier,
+          callRateErrors: s.callRateErrors,
+          callOverCap: s.callOverCap,
+          callBasicCaps: s.callBasicCaps,
+          callTxFps: s.callTxFps,
+          callTxHeight: s.callTxHeight,
+          callTxKbps: s.callTxKbps,
+          callDirect,
+          callRelay,
+          callUnknown,
+          callLive,
+          callMuted,
+          callFaults: faults,
+          callVideoFrames: cVideoFrames,
+          callVideoDrops: cVideoDrops,
+          callVideoFreezes: cVideoFreezes,
+          callAudioSamples: cAudioSamples,
+          callAudioConcealed: cAudioConcealed,
+        };
+      }
+      /** @type {any} */
+      const out = {
+        callDirect,
+        callRelay,
+        callUnknown,
+        callLive,
+        callMuted,
         callFaults: faults,
-        ...counters,
       };
+      const ctrl = cam ?? current?.rxBudget;
+      if (ctrl) ctrl.fillStats(out);
+      if (counterMask !== 0) {
+        if ((counterMask & 1) !== 0) {
+          out.callVideoFrames = cVideoFrames;
+          out.callVideoDrops = cVideoDrops;
+          out.callVideoFreezes = cVideoFreezes;
+        }
+        if ((counterMask & 2) !== 0) {
+          out.callAudioSamples = cAudioSamples;
+          out.callAudioConcealed = cAudioConcealed;
+        }
+        if ((counterMask & 4) !== 0) {
+          out.callVideoRecoveries = cVideoRecoveries;
+        }
+      }
+      return out;
     },
     leave() {
       if (current) finish('idle', 'You left video chat.');

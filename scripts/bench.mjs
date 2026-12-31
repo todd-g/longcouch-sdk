@@ -31,6 +31,9 @@ export const SCENARIO_NAMES = Object.freeze([
   "bots.workerEndpoint.roundtrip",
   "plugins.pictures.surfacesAndAsks",
   "calls.lifecycle.churn",
+  "haptics.rumbleAndPresets.60hz",
+  "plugins.achievements.matchAndResults",
+  "plugins.catalogAndModPacks.resolve",
 ]);
 
 export function parseOnlyFilter(onlyArg, knownNames = SCENARIO_NAMES) {
@@ -378,6 +381,11 @@ async function runSingleBench() {
     botsMod,
     recorderCoreMod,
     padMod,
+    hapticsMod,
+    momentHapticsMod,
+    achievementsMod,
+    modPacksMod,
+    catalogMod,
   ] = await Promise.all([
     imp('play/seats.mjs'),
     imp('play/lobby.mjs'),
@@ -392,6 +400,11 @@ async function runSingleBench() {
     imp('bots/index.mjs'),
     imp('bots/recorder-core.mjs'),
     imp('pad.js'),
+    imp('play/haptics.mjs'),
+    imp('extensions/moment-haptics.mjs'),
+    imp('extensions/achievements.mjs'),
+    imp('extensions/mod-packs.mjs'),
+    imp('extensions/catalog.mjs'),
   ]);
 
   const { ZERO_INPUT } = padMod;
@@ -2257,6 +2270,334 @@ const scenarios = {
       globalThis.MediaStream = prevMS;
       Object.defineProperty(navigator, 'mediaDevices', { configurable: true, writable: true, value: prevMD });
     }
+  },
+
+  // 19. 4-seat 60Hz N64 Rumble Pak bridge + preset playback + moment-haptics plugin bridge
+  'haptics.rumbleAndPresets.60hz'(scale = 1) {
+    let h = fnvInit();
+    let nowMs = 0;
+    let nextTimer = 1;
+    const timers = new Map();
+    const setTimer = (fn, ms) => {
+      const id = nextTimer++;
+      timers.set(id, { at: nowMs + ms, fn });
+      return id;
+    };
+    const clearTimer = (id) => {
+      timers.delete(id);
+    };
+    const flushTimers = (upToMs) => {
+      while (true) {
+        let dueId = 0;
+        let dueAt = upToMs + 1;
+        for (const [id, entry] of timers) {
+          if (entry.at <= upToMs && (entry.at < dueAt || (entry.at === dueAt && id < dueId))) {
+            dueAt = entry.at;
+            dueId = id;
+          }
+        }
+        if (dueId === 0) break;
+        const entry = timers.get(dueId);
+        timers.delete(dueId);
+        entry.fn();
+      }
+    };
+
+    const pads = [0, 1, 2, 3].map((index) => ({
+      index,
+      id: `SynthPad-${index}`,
+      connected: true,
+      vibrationActuator: {
+        effects: ['dual-rumble'],
+        playEffect(_type, params) {
+          h = fnvInt(
+            h,
+            (index << 24) ^
+              (params.duration << 12) ^
+              Math.round(params.strongMagnitude * 1000) ^
+              (Math.round(params.weakMagnitude * 1000) << 16),
+          );
+        },
+        reset() {
+          h = fnvInt(h, index + 0x700);
+        },
+      },
+    }));
+
+    const haptics = hapticsMod.createGamepadHaptics({
+      getGamepads: () => pads,
+      defaultSeats: [0, 1, 2, 3],
+      now: () => nowMs,
+      setTimeout: setTimer,
+      clearTimeout: clearTimer,
+    });
+    const bridge = hapticsMod.createRumblePakBridge({
+      haptics,
+      seats: [0, 1, 2, 3],
+      windowSize: 5,
+      watchdogMs: 250,
+      now: () => nowMs,
+      setTimeout: setTimer,
+      clearTimeout: clearTimer,
+    });
+
+    const bus = pluginsMod.createMomentPlugins({
+      matchId: 'synth-haptics-match',
+      game: 'synth-arena',
+      onHaptic: haptics.handleRequest,
+    });
+    bus.register(momentHapticsMod.createMomentHapticsPlugin());
+
+    const ticks = Math.round(9000 * scale);
+    const presetNames = ['tap', 'moment', 'lead', 'streak', 'hit', 'ko', 'countdown', 'win', 'unlock', 'achievement', 'unknown-cue'];
+    const momentKinds = ['tackle', 'touchdown', 'kill', 'lead', 'finish', 'huddle'];
+    let seq = 0;
+
+    for (let f = 1; f <= ticks; f++) {
+      nowMs = f * 16;
+      flushTimers(nowMs);
+      const isReplay = (f & 31) === 31;
+      const mask = (f % 11 < 7 ? 1 : 0) | ((f >> 1) % 7 < 4 ? 2 : 0) | ((f >> 2) % 5 < 2 ? 4 : 0) | (f % 13 < 3 ? 8 : 0);
+      bridge.update(mask, { isReplay, nowMs });
+
+      if ((f & 7) === 0) {
+        const preset = hapticsMod.resolveHapticPattern(presetNames[f % presetNames.length]);
+        h = fnvInt(h, preset.length ^ preset[0].durationMs);
+        haptics.play(presetNames[(f >> 3) % presetNames.length], f & 3);
+      }
+
+      if ((f & 15) === 0) {
+        seq++;
+        const kind = momentKinds[seq % momentKinds.length];
+        const event =
+          (seq & 3) === 0
+            ? { kind: 'custom-hit', by: seq & 3, on: (seq + 1) & 3, n: null, haptic: 'ko' }
+            : (seq & 3) === 1
+              ? { kind: 'custom-tap', by: seq & 3, on: null, n: null, haptic: { kind: 'tap', target: (seq + 2) & 3 } }
+              : (seq & 3) === 2
+                ? { kind: 'tackle', by: seq & 3, on: (seq + 1) & 3, n: null, haptic: false }
+                : { kind, by: seq & 3, on: (seq + 1) & 3, n: seq };
+        bus.receive({ seq, frame: f, roundStart: 1, event }, seq <= 40 ? 'history' : 'live');
+      }
+    }
+    // Advance past remaining delayed pulses and watchdog timeouts so scheduled callbacks run deterministically.
+    nowMs += 500;
+    flushTimers(nowMs);
+
+    const hs = haptics.stats();
+    const bs = bridge.stats();
+    h = fnvInt(h, hs.pulsesSent ^ (hs.activeTimers << 8) ^ (bs.pulsesSent << 16) ^ bs.suppressedReplays);
+    bus.close();
+    bridge.close();
+    haptics.close();
+    return { hash: h.toString(16), extra: { pulsesSent: hs.pulsesSent, bridgePulses: bs.pulsesSent } };
+  },
+
+  // 20. Casual Achievements engine across multi-round live moments + settled match results
+  'plugins.achievements.matchAndResults'(scale = 1) {
+    let h = fnvInit();
+    let unlockCount = 0;
+    const plugin = achievementsMod.createCasualAchievementsPlugin({
+      onUnlock(u) {
+        unlockCount++;
+        h = fnvStr(h, u.id);
+        h = fnvInt(h, (u.seat ?? 99) ^ u.frame);
+      },
+    });
+    const labels = ['Jo', 'Sam', 'Alex', 'Kai'];
+    const actorLabel = (p) => labels[p] ?? null;
+    const bus = pluginsMod.createMomentPlugins({
+      matchId: 'synth-ach-match',
+      game: 'rally-sprint',
+      actorLabel,
+      onBanner: (r) => {
+        h = fnvStr(h, r.text);
+      },
+      onSound: (r) => {
+        h = fnvStr(h, r.cue);
+      },
+      onHaptic: (r) => {
+        h = fnvStr(h, r.kind);
+      },
+      onClipMark: (r) => {
+        h = fnvStr(h, r.text);
+      },
+    });
+    bus.register(plugin);
+
+    const totalMoments = Math.round(12000 * scale);
+    const histCutoff = Math.round(400 * scale);
+    let roundStart = 10;
+    for (let seq = 1; seq <= totalMoments; seq++) {
+      if (seq % 120 === 1 && seq > 1) roundStart = seq * 10;
+      const inRound = (seq - 1) % 120;
+      let event;
+      if (inRound < 6) {
+        event = { kind: 'kill', by: Math.floor(seq / 120) & 3, on: ((Math.floor(seq / 120) + 1) & 3), n: null };
+      } else if (inRound === 40 || inRound === 80) {
+        event = { kind: 'lap', by: inRound === 40 ? 0 : 1, on: null, n: inRound === 40 ? 1 : 2 };
+      } else if (inRound === 95) {
+        event = { kind: 'lead', by: (seq >> 4) & 3, on: ((seq >> 4) + 1) & 3, n: null };
+      } else if (inRound === 110) {
+        event = { kind: 'finish', by: (seq >> 4) & 3, on: null, n: 1 };
+      } else if (inRound === 60) {
+        event = { kind: 'ace', by: (seq >> 3) & 3, on: ((seq >> 3) + 1) & 3, n: null };
+      } else {
+        event = { kind: 'pop', by: seq & 3, on: (seq + 2) & 3, n: seq };
+      }
+      bus.receive({ seq, frame: roundStart + inRound * 12, roundStart, event }, seq <= histCutoff ? 'history' : 'live');
+    }
+
+    const matchCount = Math.round(1200 * scale);
+    const timelineComeback = [
+      { f: 100, kind: 'lead', by: 1, on: 0, n: null },
+      { f: 750, kind: 'lead', by: 0, on: 1, n: null },
+      { f: 1000, kind: 'finish', by: 0, on: null, n: 1 },
+    ];
+    for (let m = 0; m < matchCount; m++) {
+      const winner = (m >> 2) & 3;
+      const runnerUp = (winner + 1) & 3;
+      const margin = (m & 1) === 0 ? 140 : 420;
+      const res = {
+        game: 'rally-sprint',
+        mode: 'versus',
+        verified: true,
+        players: [
+          { port: winner, place: 1, team: null, stats: { finishTimeMs: 60000 } },
+          { port: runnerUp, place: 2, team: null, stats: { finishTimeMs: 60000 + margin } },
+          { port: (winner + 2) & 3, place: 3, team: null, stats: { finishTimeMs: 63000 } },
+          { port: (winner + 3) & 3, place: 4, team: null, stats: { finishTimeMs: 65000 } },
+        ],
+        winners: [winner],
+        summary: 'Synthetic finish',
+        timeline: (m & 3) === 0 ? timelineComeback : undefined,
+      };
+      const unlocked = plugin.evaluateResult(res, { frame: 1000 + m * 60, matchId: `m-${m}`, actorLabel });
+      h = fnvInt(h, unlocked.length ^ m);
+    }
+
+    h = fnvInt(h, unlockCount ^ plugin.unlocks().length);
+    bus.close();
+    return { hash: h.toString(16), extra: { unlockCount } };
+  },
+
+  // 21. Extension catalog + declarative RAM-patch mod packs validation, lookup, patch merging & room sync
+  'plugins.catalogAndModPacks.resolve'(scale = 1) {
+    let h = fnvInit();
+    const romA = '00000000000000000000000000000000000000000000000000000000000000a1';
+    const romB = '00000000000000000000000000000000000000000000000000000000000000b2';
+    const rawPacks = [];
+    for (let i = 0; i < 12; i++) {
+      const patches = [];
+      for (let p = 0; p < 8; p++) {
+        const addr = 0x000100 + ((i * 4 + p * 2) & 0x3fe);
+        patches.push({
+          address: (p & 1) === 0 ? addr : modPacksMod.KSEG0_BASE + addr,
+          width: (p & 1) === 0 ? 1 : 2,
+          value: (p & 1) === 0 ? (i * 17 + p) & 0xff : (i * 257 + p * 13) & 0xffff,
+        });
+      }
+      rawPacks.push({
+        meta: {
+          id: `mod.synth-${String(12 - i).padStart(2, '0')}`,
+          name: `Synth Pack ${i}`,
+          summary: `Synthetic RAM patch pack ${i}`,
+          type: 'mod-pack',
+          scope: i % 3 === 0 ? { kind: 'all' } : { kind: 'games', games: ['synth-racer', 'synth-arena'] },
+          defaultEnabled: (i & 1) === 0,
+        },
+        category: i % 3 === 0 ? 'unlock' : i % 3 === 1 ? 'fix' : 'mutator',
+        applyAt: (i & 1) === 0 ? 'boot' : 'every-frame',
+        ...(i % 4 === 0 ? { romHashes: [romA] } : {}),
+        patches,
+      });
+    }
+
+    const validatedPacks = rawPacks.map((p) => modPacksMod.validateModPack(p));
+    const entries = validatedPacks.map((p) => catalogMod.catalogEntryFromModPack(p));
+    for (let i = 0; i < 8; i++) {
+      entries.push({
+        meta: {
+          id: `plugin.synth-${i}`,
+          name: `Synth Plugin ${i}`,
+          summary: `Presentation plugin ${i}`,
+          type: i % 2 === 0 ? 'moment-plugin' : 'result-plugin',
+          scope: i % 3 === 0 ? { kind: 'all' } : { kind: 'games', games: ['synth-racer'] },
+          defaultEnabled: i < 4,
+        },
+        authority: i === 7 ? 'host' : 'local',
+      });
+    }
+
+    const host = catalogMod.createExtensionCatalog(entries);
+    const guest = catalogMod.createExtensionCatalog(entries);
+    const ctxA = { game: 'synth-racer', romHash: romA.toUpperCase(), role: 'host', matchRunning: false };
+    const ctxB = { game: 'synth-racer', romHash: romB, role: 'guest', matchRunning: true };
+
+    const hashPatches = (acc, list) => {
+      acc = fnvInt(acc, list.length);
+      for (let j = 0; j < list.length; j++) {
+        const p = list[j];
+        acc = fnvInt(acc, p.address ^ (p.width << 24) ^ p.value);
+      }
+      return acc;
+    };
+
+    const iters = Math.round(1500 * scale);
+    for (let i = 0; i < iters; i++) {
+      const ctx = (i & 3) === 0 ? ctxB : ctxA;
+      const view = host.forGame(ctx);
+      h = fnvInt(h, view.entries.length ^ (view.activeCount << 6) ^ (view.syncModCount << 12));
+      if ((i & 15) === 0) {
+        for (let k = 0; k < view.entries.length; k++) {
+          const item = view.entries[k];
+          h = fnvStr(h, item.meta.id);
+          h = fnvInt(h, (item.enabled ? 1 : 0) | (item.locked ? 2 : 0) | (item.source === 'user' ? 4 : 0));
+        }
+      }
+
+      const mods = host.activeModPacks(ctx);
+      const ids = host.activeCheatIds(ctx);
+      const bootPatches = host.activeRamPatches(ctx, 'boot');
+      const framePatches = host.activeRamPatches(ctx, 'every-frame');
+      h = fnvInt(h, mods.length ^ (ids.length << 4));
+      if (ids.length > 0) {
+        h = fnvStr(h, ids[0]);
+        h = fnvStr(h, ids[ids.length - 1]);
+      }
+      h = hashPatches(h, bootPatches);
+      h = hashPatches(h, framePatches);
+
+      const mergedDirect = modPacksMod.collectRamPatches(validatedPacks, (i & 1) === 0 ? 'boot' : 'every-frame');
+      const directIds = modPacksMod.activeCheatIds(validatedPacks);
+      h = hashPatches(h, mergedDirect);
+      h = fnvInt(h, directIds.length);
+      if ((i & 31) === 0) {
+        for (let k = 0; k < directIds.length; k++) h = fnvStr(h, directIds[k]);
+        for (let k = 0; k < mergedDirect.length; k++) {
+          const p = mergedDirect[k];
+          h = fnvInt(h, p.address ^ (p.width << 24) ^ p.value);
+        }
+      }
+
+      if ((i & 7) === 0) {
+        const targetId = validatedPacks[i % validatedPacks.length].meta.id;
+        const setRes = host.setEnabled(targetId, (i & 8) === 0, { role: 'host', matchRunning: false });
+        h = fnvInt(h, setRes.ok ? (setRes.changed ? 3 : 2) : 1);
+        const snap = host.exportRoomSelection();
+        const applied = guest.applyRoomSelection(snap);
+        h = fnvInt(h, applied.applied.length ^ (applied.ignored.length << 8));
+        for (let k = 0; k < applied.applied.length; k++) h = fnvStr(h, applied.applied[k]);
+        const guestIds = guest.activeCheatIds(ctxA);
+        for (let k = 0; k < guestIds.length; k++) h = fnvStr(h, guestIds[k]);
+        h = hashPatches(h, guest.activeRamPatches(ctxA, 'boot'));
+      }
+      if ((i & 63) === 63) {
+        const valid = modPacksMod.validateModPack(rawPacks[i % rawPacks.length]);
+        h = hashPatches(h, valid.patches);
+      }
+    }
+    return { hash: h.toString(16) };
   },
 };
 

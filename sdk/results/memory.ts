@@ -32,6 +32,46 @@ export interface Mem {
 /** True for a word-aligned KSEG0 address inside the 8 MiB of RDRAM. */
 export const isRdramPointer = (p: number): boolean => p >= 0x80000000 && p < 0x80800000 && (p & 3) === 0;
 
+/**
+ * Lightweight per-poll Mem wrapper with a single own field (`u32`) and lazy
+ * prototype getters for the remaining accessors. Guarantees distinct object
+ * identity per poll (safe for WeakMap caches and post-poll reads), zero
+ * double-hop on `u32`, and full support for unbound destructured calls.
+ */
+class FastMem implements Mem {
+  readonly u32: (addr: number) => number;
+  constructor(u32: (addr: number) => number) {
+    this.u32 = u32;
+  }
+  get u8(): (addr: number) => number {
+    const w = this.u32;
+    return (addr: number) => (w(addr) >>> (24 - 8 * (addr & 3))) & 0xff;
+  }
+  get s8(): (addr: number) => number {
+    const w = this.u32;
+    return (addr: number) => (((w(addr) >>> (24 - 8 * (addr & 3))) & 0xff) << 24) >> 24;
+  }
+  get u16(): (addr: number) => number {
+    const w = this.u32;
+    return (addr: number) => (w(addr) >>> (addr & 2 ? 0 : 16)) & 0xffff;
+  }
+  get s16(): (addr: number) => number {
+    const w = this.u32;
+    return (addr: number) => (((w(addr) >>> (addr & 2 ? 0 : 16)) & 0xffff) << 16) >> 16;
+  }
+  get s32(): (addr: number) => number {
+    const w = this.u32;
+    return (addr: number) => w(addr) | 0;
+  }
+  get ptr(): (addr: number) => number | null {
+    const w = this.u32;
+    return (addr: number) => {
+      const p = w(addr);
+      return isRdramPointer(p) ? p : null;
+    };
+  }
+}
+
 /** A Mem for one poll. Words are cached, so a reader may read a field twice for free. */
 export const createMem = (read32: Read32): Mem => {
   // Inline 8-slot cache covers typical polls without allocating a Map; spills to Map past 8 unique words.
@@ -54,98 +94,74 @@ export const createMem = (read32: Read32): Mem => {
   let count = 0;
   let overflow: Map<number, number> | null = null;
   const word = (addr: number): number => {
-    const aligned = (addr & ~3) >>> 0;
-    if (count > 0) {
-      if (aligned === k0) return v0;
-      if (count > 1) {
-        if (aligned === k1) return v1;
-        if (count > 2) {
-          if (aligned === k2) return v2;
-          if (count > 3) {
-            if (aligned === k3) return v3;
-            if (count > 4) {
-              if (aligned === k4) return v4;
-              if (count > 5) {
-                if (aligned === k5) return v5;
-                if (count > 6) {
-                  if (aligned === k6) return v6;
-                  if (count > 7) {
-                    if (aligned === k7) return v7;
-                    if (overflow !== null) {
-                      const hit = overflow.get(aligned);
-                      if (hit !== undefined) return hit;
-                    }
-                  }
-                }
-              }
-            }
-          }
-        }
+    // Shifting right by 2 maps every 32-bit word address (including 0x80xxxxxx KSEG0)
+    // bijectively into a 30-bit non-negative V8 Smi, avoiding HeapNumber boxing in cache slots.
+    const key = addr >>> 2;
+    if (key === k0) return v0;
+    if (key === k1) return v1;
+    if (key === k2) return v2;
+    if (key === k3) return v3;
+    if (count > 4) {
+      if (key === k4) return v4;
+      if (key === k5) return v5;
+      if (key === k6) return v6;
+      if (key === k7) return v7;
+      if (overflow !== null) {
+        const hit = overflow.get(key);
+        if (hit !== undefined) return hit;
       }
     }
+    const aligned = (addr & ~3) >>> 0;
     const w = read32(aligned);
     if (w === null) throw new Unreadable(aligned);
     const u = w >>> 0;
     switch (count) {
       case 0:
-        k0 = aligned;
+        k0 = key;
         v0 = u;
         count = 1;
         break;
       case 1:
-        k1 = aligned;
+        k1 = key;
         v1 = u;
         count = 2;
         break;
       case 2:
-        k2 = aligned;
+        k2 = key;
         v2 = u;
         count = 3;
         break;
       case 3:
-        k3 = aligned;
+        k3 = key;
         v3 = u;
         count = 4;
         break;
       case 4:
-        k4 = aligned;
+        k4 = key;
         v4 = u;
         count = 5;
         break;
       case 5:
-        k5 = aligned;
+        k5 = key;
         v5 = u;
         count = 6;
         break;
       case 6:
-        k6 = aligned;
+        k6 = key;
         v6 = u;
         count = 7;
         break;
       case 7:
-        k7 = aligned;
+        k7 = key;
         v7 = u;
         count = 8;
         break;
       default:
         if (overflow === null) overflow = new Map<number, number>();
-        overflow.set(aligned, u);
+        overflow.set(key, u);
         break;
     }
     return u;
   };
-  const u8 = (addr: number) => (word(addr) >>> (24 - 8 * (addr & 3))) & 0xff;
-  const u16 = (addr: number) => (word(addr) >>> (addr & 2 ? 0 : 16)) & 0xffff;
-  return {
-    u8,
-    s8: (addr) => (u8(addr) << 24) >> 24,
-    u16,
-    s16: (addr) => (u16(addr) << 16) >> 16,
-    u32: word,
-    s32: (addr) => word(addr) | 0,
-    ptr: (addr) => {
-      const p = word(addr);
-      return isRdramPointer(p) ? p : null;
-    },
-  };
+  return new FastMem(word);
 };

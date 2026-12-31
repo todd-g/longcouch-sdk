@@ -29,9 +29,10 @@ export const keepRace = (seen: Map<string, number>, of: number, laps: number, pl
   forgetNow(seen, RACE);
   seen.set(`${RACE}of`, of);
   seen.set(`${RACE}laps`, laps);
-  for (const { port, place, lap } of places) {
-    seen.set(`${RACE}place:${port}`, place);
-    if (lap !== undefined) seen.set(`${RACE}lap:${port}`, lap);
+  for (let i = 0; i < places.length; i++) {
+    const p = places[i]!;
+    seen.set(`${RACE}place:${p.port}`, p.place);
+    if (p.lap !== undefined) seen.set(`${RACE}lap:${p.port}`, p.lap);
   }
 };
 

@@ -179,3 +179,55 @@ test('blockingSeat supports non-array iterables such as Set and Map.values()', (
   assert.equal(blockingSeat(peerMap.values(), 67), undefined);
   assert.equal(blockingSeat(peerMap.values(), 60 + maxLead), 3);
 });
+
+test('MaskRaceLobby handles 30-seat boundary, checked() listing, and drift after first valid digest', () => {
+  const room30 = raceLobby(30);
+  room30.check(1, true);
+  room30.check(30, true);
+  room30.check(30, true);
+  assert.deepEqual(room30.checked(), [1, 30]);
+  assert.equal(room30.ready, false);
+  assert.equal(room30.lock([1, 30, 30, 31]), true);
+  assert.deepEqual(room30.expected(), [1, 30]);
+  assert.equal(room30.loaded(1, hash), 'waiting');
+  assert.equal(room30.loaded(30, 'not-hex'), 'drift');
+  assert.equal(room30.loaded(30, hash), 'go');
+  assert.equal(room30.phase, 'racing');
+});
+
+test('raceLobby rejects malformed seats without throwing, preserves insertion order, and supports detached methods', () => {
+  const lobby = raceLobby(4);
+  const { check, lock, loaded, checked, expected } = lobby;
+
+  // Malformed seat inputs must be ignored cleanly, never throw via bitwise coercion.
+  check({ toString: null }, true);
+  assert.equal(lock([1, { toString: null }]), true);
+  const lobbyBad = raceLobby(4);
+  lobbyBad.check({ toString: null }, true);
+  assert.deepEqual(lobbyBad.checked(), []);
+  assert.equal(lobbyBad.lock([{ toString: null }]), false);
+  assert.equal(lobbyBad.lock([4, 1, { toString: null }]), true);
+  assert.deepEqual(lobbyBad.expected(), [4, 1]);
+  assert.equal(lobbyBad.loaded({ toString: null }, hash), undefined);
+
+  // Exact insertion order preservation for checked() and expected(), using detached methods.
+  const ordered = raceLobby(4);
+  const { check: oCheck, lock: oLock, loaded: oLoaded, checked: oChecked, expected: oExpected } = ordered;
+  oCheck(4, true);
+  oCheck(1, true);
+  oCheck(3, true);
+  assert.deepEqual(oChecked(), [4, 1, 3]);
+  oCheck(4, false);
+  oCheck(4, true);
+  assert.deepEqual(oChecked(), [1, 3, 4]);
+  assert.equal(oLock([4, 1]), true);
+  assert.deepEqual(oExpected(), [4, 1]);
+  assert.equal(oLoaded(4, hash), 'waiting');
+  assert.equal(oLoaded(1, hash), 'go');
+  assert.equal(ordered.phase, 'racing');
+
+  // Detached methods on first lobby remain valid.
+  assert.equal(loaded(1, hash), 'go');
+  assert.equal(checked().length, 0);
+  assert.deepEqual(expected(), [1]);
+});
