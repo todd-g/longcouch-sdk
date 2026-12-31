@@ -2536,13 +2536,9 @@ const scenarios = {
 
     const hashPatches = (acc, list) => {
       acc = fnvInt(acc, list.length);
-      if (list.length > 0) {
-        const first = list[0];
-        const mid = list[list.length >> 1];
-        const last = list[list.length - 1];
-        acc = fnvInt(acc, first.address ^ (first.width << 24) ^ first.value);
-        acc = fnvInt(acc, mid.address ^ (mid.width << 24) ^ mid.value);
-        acc = fnvInt(acc, last.address ^ (last.width << 24) ^ last.value);
+      for (let j = 0; j < list.length; j++) {
+        const p = list[j];
+        acc = fnvInt(acc, p.address ^ (p.width << 24) ^ p.value);
       }
       return acc;
     };

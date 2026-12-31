@@ -922,11 +922,16 @@ export function createBotControllerProvider(options: BotProviderOptions = {}): B
         return { ok: false, seat, reason: 'pending-exists' };
       }
 
+      const boundGeneration = state.generation;
+      const endpoint = state.endpoint;
+      if (!endpoint) return { ok: false, seat, reason: 'unassigned' };
+
       const rawObservation = request.observation;
       const expectedSchema = state.observationSchema;
+      const expectedView = state.view;
       let obs =
         expectedSchema !== null
-          ? validateObservationDirect(rawObservation, expectedSchema, state.view, bounds)
+          ? validateObservationDirect(rawObservation, expectedSchema, expectedView, bounds)
           : null;
       if (obs === null) {
         const validated = validateObservation(rawObservation, bounds);
@@ -936,18 +941,40 @@ export function createBotControllerProvider(options: BotProviderOptions = {}): B
         if (validated.value.schema !== expectedSchema) {
           return { ok: false, seat, reason: 'schema-mismatch' };
         }
-        if (validated.value.view !== state.view) {
+        if (validated.value.view !== expectedView) {
           return { ok: false, seat, reason: 'view-mismatch' };
         }
         obs = validated.value;
       }
 
-      const endpoint = state.endpoint;
-      if (!endpoint) return { ok: false, seat, reason: 'unassigned' };
+      // Re-verify seat binding, status, pending slot, and recording state after observation
+      // validation (which may have triggered synchronous reentrant callbacks via custom inputs).
+      if (closed) return { ok: false, seat, reason: 'closed' };
+      if (state.status !== 'active') return { ok: false, seat, reason: state.status };
+      if (state.endpoint !== endpoint || state.generation !== boundGeneration) {
+        return { ok: false, seat, reason: 'unassigned' };
+      }
+      if (
+        internalRecorder !== null
+          ? internalRecorder.hasTrusted(seat, targetFrame)
+          : recorder.has(seat, targetFrame)
+      ) {
+        return { ok: false, seat, reason: 'already-recorded' };
+      }
+      if (state.pending !== null) {
+        return { ok: false, seat, reason: 'pending-exists' };
+      }
 
       const sentAt = clock();
+      if (closed) return { ok: false, seat, reason: 'closed' };
+      if (state.status !== 'active') return { ok: false, seat, reason: state.status };
+      if (state.endpoint !== endpoint || state.generation !== boundGeneration) {
+        return { ok: false, seat, reason: 'unassigned' };
+      }
+      if (state.pending !== null) {
+        return { ok: false, seat, reason: 'pending-exists' };
+      }
       const deadlineAt = sentAt + deadlineMs;
-      const boundGeneration = state.generation;
       // Allocate a fresh pending decision object per dispatch so a reentrant or
       // superseded callback holding a prior PendingDecision reference can never
       // mutate a later dispatch's decision (LLP 0010 D1).

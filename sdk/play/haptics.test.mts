@@ -755,4 +755,33 @@ test('createGamepadHaptics: synchronous mute stops subsequent seats, actuator th
   assert.equal(explicitCalls, 1);
   assert.equal(positionalCalls, 0);
   hapticsOrder.close();
+
+  // 5. Shared throwing actuator is deduplicated BEFORE playEffect so it is attempted once and fallback fires at most once.
+  let throwAttempts = 0;
+  let sharedVibrateCalls = 0;
+  const throwingSharedActuator = {
+    effects: ['dual-rumble'],
+    playEffect() {
+      throwAttempts++;
+      throw new Error('boom');
+    },
+  };
+  const throwingPadA: GamepadLike = { index: 0, connected: true, vibrationActuator: throwingSharedActuator };
+  const throwingPadB: GamepadLike = { index: 1, connected: true, vibrationActuator: throwingSharedActuator };
+  const hapticsSharedThrow = createGamepadHaptics({
+    defaultSeats: [0, 1],
+    getGamepads: () => [throwingPadA, throwingPadB],
+    gamepadForSeat: () => [throwingPadA, throwingPadB],
+    vibrate: () => {
+      sharedVibrateCalls++;
+      return true;
+    },
+    now: clock.now,
+    setTimeout: clock.setTimeout,
+    clearTimeout: clock.clearTimeout,
+  });
+  hapticsSharedThrow.play('tap', null);
+  assert.equal(throwAttempts, 1);
+  assert.equal(sharedVibrateCalls, 1);
+  hapticsSharedThrow.close();
 });

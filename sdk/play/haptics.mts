@@ -595,21 +595,27 @@ export function createGamepadHaptics(options: GamepadHapticsOptions = {}): Gamep
     } catch {}
   }
 
+  interface DispatchDedup {
+    readonly actuators: Map<GamepadVibrationActuatorLike, boolean>;
+    vibrated: boolean;
+  }
+
   function dispatchSinglePadPulse(
     seat: number,
     pad: GamepadLike | null,
     durationMs: number,
     scaledStrong: number,
     scaledWeak: number,
-    dispatchedActuators?: Set<GamepadVibrationActuatorLike> | null,
+    dedup?: DispatchDedup | null,
   ): boolean {
     if (closed || !enabled || intensity <= 0) return false;
     if (pad !== null) {
       if (isDualRumbleSupported(pad)) {
         const actuator = pad.vibrationActuator!;
-        if (dispatchedActuators && dispatchedActuators.has(actuator)) {
-          return true;
+        if (dedup && dedup.actuators.has(actuator)) {
+          return dedup.actuators.get(actuator)!;
         }
+        if (dedup) dedup.actuators.set(actuator, false);
         const state = getSeatState(seat);
         state.actuators.add(actuator);
         try {
@@ -619,7 +625,7 @@ export function createGamepadHaptics(options: GamepadHapticsOptions = {}): Gamep
             weakMagnitude: scaledWeak,
             strongMagnitude: scaledStrong,
           });
-          if (dispatchedActuators) dispatchedActuators.add(actuator);
+          if (dedup) dedup.actuators.set(actuator, true);
           swallowPromise(result, () => {
             errors++;
           });
@@ -639,8 +645,10 @@ export function createGamepadHaptics(options: GamepadHapticsOptions = {}): Gamep
       return false;
     }
 
+    if (dedup && dedup.vibrated) return true;
     try {
       vibrateFallback(durationMs);
+      if (dedup) dedup.vibrated = true;
       vibrateSeats.add(seat);
       pulsesSent++;
       recordPulseTimestamp();
@@ -654,7 +662,7 @@ export function createGamepadHaptics(options: GamepadHapticsOptions = {}): Gamep
   function dispatchPulseToSeat(
     seat: number,
     pulse: HapticPulse,
-    dispatchedActuators?: Set<GamepadVibrationActuatorLike> | null,
+    dispatchedActuators?: DispatchDedup | null,
     cachedRawPads?: readonly (GamepadLike | null | undefined)[],
     cachedPads?: readonly GamepadLike[],
   ): boolean {
@@ -673,7 +681,9 @@ export function createGamepadHaptics(options: GamepadHapticsOptions = {}): Gamep
     const state = getSeatState(seat);
     let sent = false;
     let sawUnsupportedPad = false;
-    const dedup = dispatchedActuators ?? (pads.length > 1 ? new Set<GamepadVibrationActuatorLike>() : null);
+    const dedup =
+      dispatchedActuators ??
+      (pads.length > 1 ? { actuators: new Map<GamepadVibrationActuatorLike, boolean>(), vibrated: false } : null);
 
     for (let i = 0; i < pads.length; i++) {
       if (closed || !enabled || intensity <= 0) return sent;
@@ -684,10 +694,11 @@ export function createGamepadHaptics(options: GamepadHapticsOptions = {}): Gamep
         continue;
       }
       const actuator = pad.vibrationActuator!;
-      if (dedup && dedup.has(actuator)) {
-        sent = true;
+      if (dedup && dedup.actuators.has(actuator)) {
+        if (dedup.actuators.get(actuator)) sent = true;
         continue;
       }
+      if (dedup) dedup.actuators.set(actuator, false);
       state.actuators.add(actuator);
       try {
         const params: DualRumbleEffectParams = {
@@ -697,7 +708,7 @@ export function createGamepadHaptics(options: GamepadHapticsOptions = {}): Gamep
           strongMagnitude: scaledStrong,
         };
         const result = actuator.playEffect!('dual-rumble', params);
-        if (dedup) dedup.add(actuator);
+        if (dedup) dedup.actuators.set(actuator, true);
         swallowPromise(result, () => {
           errors++;
         });
@@ -712,8 +723,10 @@ export function createGamepadHaptics(options: GamepadHapticsOptions = {}): Gamep
     if (!sent) {
       if (closed || !enabled || intensity <= 0) return false;
       if (vibrateFallback) {
+        if (dedup && dedup.vibrated) return true;
         try {
           vibrateFallback(pulse.durationMs);
+          if (dedup) dedup.vibrated = true;
           vibrateSeats.add(seat);
           pulsesSent++;
           recordPulseTimestamp();
@@ -735,7 +748,7 @@ export function createGamepadHaptics(options: GamepadHapticsOptions = {}): Gamep
     seat: number,
     pattern: HapticPattern,
     rawPads: readonly (GamepadLike | null | undefined)[],
-    dispatchedActuators: Set<GamepadVibrationActuatorLike> | null,
+    dispatchedActuators: DispatchDedup | null,
   ): boolean {
     if (closed || !enabled || intensity <= 0) return false;
     cancelSeatTimers(seat);
@@ -853,7 +866,10 @@ export function createGamepadHaptics(options: GamepadHapticsOptions = {}): Gamep
       return schedulePatternOnSeat(seats[0]!, clean, rawPads, null);
     }
 
-    const dispatchedActuators = new Set<GamepadVibrationActuatorLike>();
+    const dispatchedActuators: DispatchDedup = {
+      actuators: new Map<GamepadVibrationActuatorLike, boolean>(),
+      vibrated: false,
+    };
     let any = false;
     for (let i = 0; i < seats.length; i++) {
       if (schedulePatternOnSeat(seats[i]!, clean, rawPads, dispatchedActuators)) {

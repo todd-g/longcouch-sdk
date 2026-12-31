@@ -1997,3 +1997,56 @@ test('parseTape does not read inherited Object.prototype getters on malformed pa
   assert.throws(() => ep.emitMessage(proxyPayload));
   assert.equal(protoTraps, 0);
 });
+
+test('dispatch rejects stale old-schema attempt if seat is reassigned during observation validation', async () => {
+  const provider = createBotControllerProvider({ clock: () => 100 });
+  const ep1 = createMemoryEndpoint(() => {}, { clone: false });
+  const ep2 = createMemoryEndpoint(
+    (msg: any) => {
+      if (msg?.kind === 'bot.step') {
+        ep2.emitMessage({
+          version: PROTOCOL_VERSION,
+          kind: 'bot.input',
+          seat: msg.seat,
+          generation: msg.generation,
+          targetFrame: msg.targetFrame,
+          pad: { buttons: 2, lx: 0, ly: 0, cx: 0, cy: 0 },
+        });
+      }
+    },
+    { clone: false },
+  );
+  provider.assignSeat(0, { endpoint: ep1.endpoint, observationSchema: 'schema-v1', view: 'public' });
+
+  let swapped = false;
+  const trickyObs = new Proxy(
+    { schema: 'schema-v1', view: 'public', fields: {} },
+    {
+      getOwnPropertyDescriptor(target, prop) {
+        if (!swapped && prop === 'schema') {
+          swapped = true;
+          provider.assignSeat(0, { endpoint: ep2.endpoint, observationSchema: 'schema-v2', view: 'public' });
+          const r2 = provider.dispatch(0, {
+            sourceFrame: 1,
+            targetFrame: 1,
+            observation: { schema: 'schema-v2', view: 'public', fields: {} },
+          });
+          assert.equal(r2.ok, true);
+        }
+        return Reflect.getOwnPropertyDescriptor(target, prop);
+      },
+    },
+  );
+
+  // Even if validation finishes on the old schema, the stale dispatch must never overwrite ep2's accepted decision.
+  const r1 = provider.dispatch(0, {
+    sourceFrame: 1,
+    targetFrame: 1,
+    observation: trickyObs as unknown as BotObservation,
+  });
+  assert.equal(r1.ok, false);
+  const collected = provider.collect(0, 1);
+  assert.equal(collected.source, 'bot');
+  assert.equal(collected.pad.buttons, 2);
+  await provider.close();
+});
