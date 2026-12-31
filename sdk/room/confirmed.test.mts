@@ -5,6 +5,8 @@ import { keepRace, raceNow } from '../results/kept.ts';
 import type { Mem } from '../results/memory.ts';
 import type { GameReader } from '../results/types.ts';
 import { confirmedReader, type ConfirmedEvent, type ReaderCheckpoint } from './confirmed.mts';
+import { createMomentPlugins } from '../extensions/moments.mts';
+import { createMomentHapticsPlugin } from '../extensions/moment-haptics.mts';
 
 const reader: GameReader = {
   game: 'race',
@@ -874,4 +876,155 @@ test('Smi-keyed Mem cache distinguishes high-bit addresses and TrackedMap preser
   assert.equal(reads.get(0x80000000), 3);
   assert.equal(reads.get(0x00000000), 3);
   assert.equal(reads.get(0xfffffffc), 3);
+});
+
+test('reader methods preserve `this` receiver and tolerate undefined observations in both observer and confirmedReader', () => {
+  class StatefulReader implements GameReader {
+    readonly game = 'stateful';
+    readonly signature = [] as const;
+    private readonly tag = 7;
+    observeCalls = 0;
+    watchCalls = 0;
+    keepCalls = 0;
+    viewsCalls = 0;
+    nowCalls = 0;
+
+    observe(mem: Mem) {
+      assert.equal(this.tag, 7);
+      this.observeCalls++;
+      if (mem.u32(0) === 99) return undefined as unknown as ReturnType<GameReader['observe']>;
+      return { phase: 'play' as const };
+    }
+
+    watch(mem: Mem, seen: Map<string, number>, emit: (m: { kind: string; by: number | null; on: number | null; n: number | null }) => void) {
+      assert.equal(this.tag, 7);
+      this.watchCalls++;
+      const v = mem.u32(0);
+      if (seen.get('v') !== v) {
+        seen.set('v', v);
+        emit({ kind: 'lead', by: v, on: null, n: this.tag });
+      }
+    }
+
+    keep(_mem: Mem, seen: Map<string, number>) {
+      assert.equal(this.tag, 7);
+      this.keepCalls++;
+      seen.set('now:tag', this.tag);
+    }
+
+    views(seen: ReadonlyMap<string, number>) {
+      assert.equal(this.tag, 7);
+      this.viewsCalls++;
+      return seen.has('v') ? 2 : null;
+    }
+
+    now(seen: ReadonlyMap<string, number>, _port: number | null) {
+      assert.equal(this.tag, 7);
+      this.nowCalls++;
+      return seen.get('now:tag') === 7 ? { kind: 'score' as const, scores: [7, 0] } : null;
+    }
+  }
+
+  const r1 = new StatefulReader();
+  const obs = createResultsObserver(r1, () => {});
+  obs.observe(8, () => 99); // undefined observation must not throw
+  obs.observe(16, () => 1);
+  assert.deepEqual(obs.now(0), { kind: 'score', scores: [7, 0] });
+  assert.ok(r1.observeCalls === 2 && r1.watchCalls === 1 && r1.keepCalls === 1 && r1.nowCalls === 1);
+
+  const r2 = new StatefulReader();
+  const published: ConfirmedEvent[] = [];
+  const journal = confirmedReader(r2, (ev) => published.push(ev));
+  for (let f = 1; f <= 8; f++) journal.step(f, () => 99);
+  journal.confirm(8);
+  assert.equal(published.length, 0);
+  for (let f = 9; f <= 16; f++) journal.step(f, () => 2);
+  journal.confirm(16);
+  assert.equal(published.length, 1);
+  assert.equal(published[0]!.views, 2);
+  assert.deepEqual(journal.now(0), { kind: 'score', scores: [7, 0] });
+  assert.ok(
+    r2.observeCalls === 2 && r2.watchCalls === 1 && r2.keepCalls === 1 && r2.viewsCalls === 1 && r2.nowCalls === 1,
+  );
+});
+
+test('reader-supplied extra moment fields (haptic: false, custom haptic cues, custom metadata) survive confirmedReader to moment-haptics end to end', () => {
+  const r: GameReader = {
+    game: 'haptic-e2e',
+    signature: [],
+    observe(mem) {
+      if (mem.u32(4) === 1) {
+        return {
+          phase: 'final',
+          result: { game: 'haptic-e2e', mode: 'vs', verified: true, players: [], summary: null, winners: [0] },
+        };
+      }
+      return { phase: 'play' };
+    },
+    watch(mem, seen, emit) {
+      const step = mem.u32(0);
+      if (seen.get('step') === step) return;
+      seen.set('step', step);
+      if (step === 1) {
+        // Explicit haptic: false opt-out on a default-mapped moment kind ('tackle').
+        emit({ kind: 'tackle', by: 0, on: 1, n: null, haptic: false } as unknown as Parameters<typeof emit>[0]);
+      } else if (step === 2) {
+        // Explicit custom string cue + extra metadata.
+        emit({ kind: 'custom-smash', by: 0, on: 1, n: 42, haptic: 'ko', tag: 'big' } as unknown as Parameters<typeof emit>[0]);
+      } else if (step === 3) {
+        // Explicit object cue targeting seat 2.
+        emit({
+          kind: 'custom-ping',
+          by: 0,
+          on: 1,
+          n: null,
+          haptic: { kind: 'tap', target: 2 },
+        } as unknown as Parameters<typeof emit>[0]);
+      }
+    },
+  };
+
+  const hapticsFired: Array<{ kind: string; seat: number | null }> = [];
+  const bus = createMomentPlugins({
+    matchId: 'e2e-haptic',
+    game: 'haptic-e2e',
+    onHaptic: (req) => hapticsFired.push({ kind: req.kind, seat: req.seat }),
+  });
+  bus.register(createMomentHapticsPlugin());
+
+  const confirmed: ConfirmedEvent[] = [];
+  const journal = confirmedReader(r, (ev) => {
+    confirmed.push(ev);
+    if (ev.event.kind !== 'match.completed') bus.receive(ev, 'live');
+  });
+
+  let step = 1;
+  let final = 0;
+  const read = (addr: number) => (addr === 0 ? step : final);
+  for (let f = 1; f <= 8; f++) journal.step(f, read);
+  journal.confirm(8);
+  step = 2;
+  for (let f = 9; f <= 16; f++) journal.step(f, read);
+  journal.confirm(16);
+  step = 3;
+  for (let f = 17; f <= 24; f++) journal.step(f, read);
+  journal.confirm(24);
+  final = 1;
+  for (let f = 25; f <= 128; f++) {
+    journal.step(f, read);
+    if (f % 8 === 0) journal.confirm(f);
+  }
+
+  assert.equal((confirmed[0]!.event as Record<string, unknown>).haptic, false);
+  assert.equal((confirmed[1]!.event as Record<string, unknown>).haptic, 'ko');
+  assert.equal((confirmed[1]!.event as Record<string, unknown>).tag, 'big');
+  assert.deepEqual((confirmed[2]!.event as Record<string, unknown>).haptic, { kind: 'tap', target: 2 });
+  assert.deepEqual(hapticsFired, [
+    { kind: 'ko', seat: 1 },
+    { kind: 'tap', seat: 2 },
+  ]);
+  const completed = confirmed.find((c) => c.event.kind === 'match.completed');
+  assert.ok(completed && completed.event.kind === 'match.completed');
+  assert.equal((completed.event.result.timeline?.[1] as Record<string, unknown>)?.tag, 'big');
+  bus.close();
 });

@@ -194,3 +194,40 @@ test('MaskRaceLobby handles 30-seat boundary, checked() listing, and drift after
   assert.equal(room30.loaded(30, hash), 'go');
   assert.equal(room30.phase, 'racing');
 });
+
+test('raceLobby rejects malformed seats without throwing, preserves insertion order, and supports detached methods', () => {
+  const lobby = raceLobby(4);
+  const { check, lock, loaded, checked, expected } = lobby;
+
+  // Malformed seat inputs must be ignored cleanly, never throw via bitwise coercion.
+  check({ toString: null }, true);
+  assert.equal(lock([1, { toString: null }]), true);
+  const lobbyBad = raceLobby(4);
+  lobbyBad.check({ toString: null }, true);
+  assert.deepEqual(lobbyBad.checked(), []);
+  assert.equal(lobbyBad.lock([{ toString: null }]), false);
+  assert.equal(lobbyBad.lock([4, 1, { toString: null }]), true);
+  assert.deepEqual(lobbyBad.expected(), [4, 1]);
+  assert.equal(lobbyBad.loaded({ toString: null }, hash), undefined);
+
+  // Exact insertion order preservation for checked() and expected(), using detached methods.
+  const ordered = raceLobby(4);
+  const { check: oCheck, lock: oLock, loaded: oLoaded, checked: oChecked, expected: oExpected } = ordered;
+  oCheck(4, true);
+  oCheck(1, true);
+  oCheck(3, true);
+  assert.deepEqual(oChecked(), [4, 1, 3]);
+  oCheck(4, false);
+  oCheck(4, true);
+  assert.deepEqual(oChecked(), [1, 3, 4]);
+  assert.equal(oLock([4, 1]), true);
+  assert.deepEqual(oExpected(), [4, 1]);
+  assert.equal(oLoaded(4, hash), 'waiting');
+  assert.equal(oLoaded(1, hash), 'go');
+  assert.equal(ordered.phase, 'racing');
+
+  // Detached methods on first lobby remain valid.
+  assert.equal(loaded(1, hash), 'go');
+  assert.equal(checked().length, 0);
+  assert.deepEqual(expected(), [1]);
+});

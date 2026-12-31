@@ -64,16 +64,13 @@ class FastMem implements Mem {
     return (addr: number) => w(addr) | 0;
   }
   get ptr(): (addr: number) => number | null {
-    const w = this === _fastMemAnchor ? _fastMemAnchor.u32 : this.u32;
+    const w = this.u32;
     return (addr: number) => {
       const p = w(addr);
       return isRdramPointer(p) ? p : null;
     };
   }
 }
-
-// Keep one inert instance alive so V8 retains FastMem's hidden class across major GCs.
-const _fastMemAnchor = new FastMem(() => 0);
 
 /** A Mem for one poll. Words are cached, so a reader may read a field twice for free. */
 export const createMem = (read32: Read32): Mem => {

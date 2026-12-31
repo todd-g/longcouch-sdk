@@ -13,32 +13,42 @@ export function validCallSdp(sdp, maxSdp = 32768) {
   let pos = 0;
   while (pos < len) {
     if (sdp.charCodeAt(pos) === 109 && sdp.charCodeAt(pos + 1) === 61) {
-      // Line starts with 'm='
-      let end = pos + 2;
-      while (end < len) {
-        const ch = sdp.charCodeAt(end);
-        if (ch <= 32) break;
-        end++;
-      }
-      if (end === pos + 2) return false;
-      const tokenLen = end - pos;
-      if (tokenLen === 7) {
-        if (sdp.startsWith('m=audio', pos)) {
-          if (hasAudio) return false;
-          hasAudio = true;
-        } else if (sdp.startsWith('m=video', pos)) {
-          if (hasVideo) return false;
-          hasVideo = true;
-        } else {
+      // Line starts with 'm=': only 'm=audio' or 'm=video' terminated by ASCII space (0x20) or EOL/EOF.
+      if (pos + 7 > len) return false;
+      const end = pos + 7;
+      if (end < len) {
+        const delim = sdp.charCodeAt(end);
+        if (delim !== 32 && delim !== 10 && delim !== 13 && delim !== 0x2028 && delim !== 0x2029) {
           return false;
         }
+      }
+      if (sdp.startsWith('m=audio', pos)) {
+        if (hasAudio) return false;
+        hasAudio = true;
+      } else if (sdp.startsWith('m=video', pos)) {
+        if (hasVideo) return false;
+        hasVideo = true;
       } else {
         return false;
       }
+      pos = end;
     }
-    const nl = sdp.indexOf('\n', pos);
-    if (nl === -1) break;
-    pos = nl + 1;
+    while (pos < len) {
+      const ch = sdp.charCodeAt(pos);
+      if (ch === 10) {
+        pos++;
+        break;
+      }
+      if (ch === 13) {
+        pos += sdp.charCodeAt(pos + 1) === 10 ? 2 : 1;
+        break;
+      }
+      if (ch === 0x2028 || ch === 0x2029) {
+        pos++;
+        break;
+      }
+      pos++;
+    }
   }
   return hasAudio;
 }
@@ -317,7 +327,7 @@ class CameraLink {
   }
 
   close() {
-    if (!this.active || this === _cameraLinkAnchor) return;
+    if (!this.active) return;
     this.active = false;
     const list = this._ctrl.linkList;
     const idx = list.indexOf(this);
@@ -325,20 +335,17 @@ class CameraLink {
   }
 }
 
-// Keep one inert instance alive so V8 retains CameraLink's stabilized hidden class across major GCs.
-const _cameraLinkAnchor = new CameraLink({ local: 0, changes: 0, errors: 0, linkList: [] }, () => {}, 0);
-_cameraLinkAnchor.fps = 0.5;
-_cameraLinkAnchor.kbps = 0.5;
-_cameraLinkAnchor.netBusy = 0.5;
-_cameraLinkAnchor.netSevere = 0.5;
-_cameraLinkAnchor.netEasy = 0.5;
-_cameraLinkAnchor._prevTs = 0.5;
-_cameraLinkAnchor.fps = -1;
-_cameraLinkAnchor.kbps = -1;
-_cameraLinkAnchor.netBusy = 0;
-_cameraLinkAnchor.netSevere = 0;
-_cameraLinkAnchor.netEasy = 0;
-_cameraLinkAnchor._prevTs = 0;
+// Pre-transition floating-point telemetry fields to Double representation once so
+// steady-state sampleCallReport never triggers mid-call Smi->Double map deopts.
+{
+  const w = new CameraLink({ local: 0, changes: 0, errors: 0, linkList: [] }, () => {}, 0);
+  w.fps = 0.5;
+  w.kbps = 0.5;
+  w.netBusy = 0.5;
+  w.netSevere = 0.5;
+  w.netEasy = 0.5;
+  w._prevTs = 0.5;
+}
 
 export function cameraControl(track, group = false, { floorTier = 0 } = {}) {
   const ctrl = {
@@ -370,10 +377,19 @@ export function cameraControl(track, group = false, { floorTier = 0 } = {}) {
       ctrl.changes++;
       void capture(tier);
       const linkList = ctrl.linkList;
-      for (let i = 0; i < linkList.length; i++) {
-        const link = linkList[i];
+      const len = linkList.length;
+      if (len === 1) {
+        const link = linkList[0];
         link.update();
         link.request(tier);
+      } else if (len > 1) {
+        const snapshot = linkList.slice();
+        for (let i = 0; i < snapshot.length; i++) {
+          const link = snapshot[i];
+          if (!link.active) continue;
+          link.update();
+          link.request(tier);
+        }
       }
     },
     { floorTier: ctrl.local },

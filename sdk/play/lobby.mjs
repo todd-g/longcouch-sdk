@@ -87,109 +87,92 @@ export function blockingSeat(peers, frame, adaptive = true) {
   }
 }
 
-function maskToSeats(mask, maxSeat) {
-  const out = [];
-  for (let s = 1; s <= maxSeat; s++) {
-    if ((mask & (1 << s)) !== 0) out.push(s);
-  }
-  return out;
-}
-
-class MaskRaceLobby {
-  constructor(players) {
-    this._players = players;
-    this._phase = 'lobby';
-    this._firstDigest = null;
-    this._checkedMask = 0;
-    this._checkedCount = 0;
-    this._expectedMask = players === 0 ? 0 : ((1 << players) - 1) << 1;
-    this._expectedCount = players;
-    this._loadedMask = 0;
-    this._loadedCount = 0;
-  }
-
-  get phase() {
-    return this._phase;
-  }
-
-  get ready() {
-    return this._phase === 'lobby' && this._checkedCount === this._players;
-  }
-
-  checked() {
-    return maskToSeats(this._checkedMask, this._players);
-  }
-
-  expected() {
-    return maskToSeats(this._expectedMask, this._players);
-  }
-
-  check(seat, ok) {
-    if (this._phase !== 'lobby' || (seat | 0) !== seat || seat < 1 || seat > this._players) return;
-    const bit = 1 << seat;
-    if (ok) {
-      if ((this._checkedMask & bit) === 0) {
-        this._checkedMask |= bit;
-        this._checkedCount++;
-      }
-    } else if ((this._checkedMask & bit) !== 0) {
-      this._checkedMask &= ~bit;
-      this._checkedCount--;
-    }
-  }
-
-  /** @param {number[]} [seats] */
-  lock(seats) {
-    if (this._phase !== 'lobby') return false;
-    if (Array.isArray(seats)) {
-      const players = this._players;
-      let nextMask = 0;
-      let nextCount = 0;
-      for (let i = 0; i < seats.length; i++) {
-        const s = seats[i];
-        if ((s | 0) === s && s >= 1 && s <= players) {
-          const bit = 1 << s;
-          if ((nextMask & bit) === 0) {
-            nextMask |= bit;
-            nextCount++;
-          }
-        }
-      }
-      if (nextCount === 0 || (nextMask & 2) === 0) return false;
-      this._expectedMask = nextMask;
-      this._expectedCount = nextCount;
-    }
-    this._phase = 'loading';
-    return true;
-  }
-
-  // Compare the frame-four RAM image on every machine before the race clock runs.
-  loaded(seat, digest) {
-    if (this._phase !== 'loading' || (seat | 0) !== seat || seat < 1 || seat > this._players) return;
-    const bit = 1 << seat;
-    if ((this._expectedMask & bit) === 0 || (this._loadedMask & bit) !== 0) return;
-    if (this._firstDigest !== null) {
-      if (digest !== this._firstDigest) return 'drift';
-    } else {
-      if (!isHex64(digest)) return 'drift';
-      this._firstDigest = digest;
-    }
-    this._loadedMask |= bit;
-    this._loadedCount++;
-    if (this._loadedCount === this._expectedCount) {
-      this._phase = 'racing';
-      return 'go';
-    }
-    return 'waiting';
-  }
-}
-
-// Keep one inert instance alive so V8 retains MaskRaceLobby's hidden class across major GCs.
-const _maskLobbyAnchor = new MaskRaceLobby(4);
-
 export function raceLobby(players) {
-  if ((players | 0) === players && players >= 0 && players <= 30 && _maskLobbyAnchor._players > 0) {
-    return new MaskRaceLobby(players);
+  if (typeof players === 'number' && (players | 0) === players && players >= 0 && players <= 30) {
+    let phase = 'lobby';
+    let firstDigest = null;
+    let checkedMask = 0;
+    const checkedOrder = [];
+    let expectedMask = players === 0 ? 0 : ((1 << players) - 1) << 1;
+    let expectedCount = players;
+    /** @type {number[] | null} */
+    let expectedOrder = null;
+    let loadedMask = 0;
+    let loadedCount = 0;
+
+    return {
+      get phase() {
+        return phase;
+      },
+      get ready() {
+        return phase === 'lobby' && checkedOrder.length === players;
+      },
+      checked: () => checkedOrder.slice(),
+      expected: () => {
+        if (expectedOrder !== null) return expectedOrder.slice();
+        const out = new Array(players);
+        for (let i = 0; i < players; i++) out[i] = i + 1;
+        return out;
+      },
+      check(seat, ok) {
+        if (phase !== 'lobby' || typeof seat !== 'number' || (seat | 0) !== seat || seat < 1 || seat > players) return;
+        const bit = 1 << seat;
+        if (ok) {
+          if ((checkedMask & bit) === 0) {
+            checkedMask |= bit;
+            checkedOrder.push(seat);
+          }
+        } else if ((checkedMask & bit) !== 0) {
+          checkedMask &= ~bit;
+          const idx = checkedOrder.indexOf(seat);
+          if (idx !== -1) checkedOrder.splice(idx, 1);
+        }
+      },
+      /** @param {number[]} [seats] */
+      lock(seats) {
+        if (phase !== 'lobby') return false;
+        if (Array.isArray(seats)) {
+          let nextMask = 0;
+          const nextOrder = [];
+          for (let i = 0; i < seats.length; i++) {
+            const s = seats[i];
+            if (typeof s === 'number' && (s | 0) === s && s >= 1 && s <= players) {
+              const bit = 1 << s;
+              if ((nextMask & bit) === 0) {
+                nextMask |= bit;
+                nextOrder.push(s);
+              }
+            }
+          }
+          if (nextOrder.length === 0 || (nextMask & 2) === 0) return false;
+          expectedMask = nextMask;
+          expectedCount = nextOrder.length;
+          expectedOrder = nextOrder;
+        }
+        phase = 'loading';
+        return true;
+      },
+      // Compare the frame-four RAM image on every machine before the race clock runs.
+      loaded(seat, digest) {
+        if (phase !== 'loading' || typeof seat !== 'number' || (seat | 0) !== seat || seat < 1 || seat > players)
+          return;
+        const bit = 1 << seat;
+        if ((expectedMask & bit) === 0 || (loadedMask & bit) !== 0) return;
+        if (firstDigest !== null) {
+          if (digest !== firstDigest) return 'drift';
+        } else {
+          if (!isHex64(digest)) return 'drift';
+          firstDigest = digest;
+        }
+        loadedMask |= bit;
+        loadedCount++;
+        if (loadedCount === expectedCount) {
+          phase = 'racing';
+          return 'go';
+        }
+        return 'waiting';
+      },
+    };
   }
   let phase = 'lobby';
   let firstDigest = null;

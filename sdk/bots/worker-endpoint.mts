@@ -23,7 +23,7 @@ function clonePlainFast(v: unknown, depth: number): unknown {
   const t = typeof v;
   if (t !== 'object') return t === 'function' || t === 'symbol' ? CLONE_BAIL : v;
   const obj = v as object;
-  if (depth > 4 || Array.isArray(obj) || Object.getPrototypeOf(obj) !== Object.prototype || isProxyFn!(obj)) {
+  if (depth > 4 || isProxyFn!(obj) || Array.isArray(obj) || Object.getPrototypeOf(obj) !== Object.prototype) {
     return CLONE_BAIL;
   }
   for (let i = 0; i < cloneSeenN; i++) if (cloneSeen[i] === obj) return CLONE_BAIL;
@@ -35,7 +35,7 @@ function clonePlainFast(v: unknown, depth: number): unknown {
     const k = keys[i]!;
     if (k === '__proto__') return CLONE_BAIL;
     const d = Object.getOwnPropertyDescriptor(obj, k);
-    if (!d || !('value' in d)) return CLONE_BAIL;
+    if (!d || !Object.hasOwn(d, 'value')) return CLONE_BAIL;
     const fv = d.value;
     if (fv !== null && typeof fv === 'object') hasNested = true;
     else if (typeof fv === 'function' || typeof fv === 'symbol') return CLONE_BAIL;

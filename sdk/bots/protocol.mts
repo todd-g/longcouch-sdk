@@ -172,7 +172,8 @@ function isPlainObject(value: UntrustedPayload): value is object {
 
 // Reading via the descriptor never invokes a getter or an inherited field.
 function field<T extends object>(obj: T, key: string): UntrustedPayload {
-  return Object.getOwnPropertyDescriptor(obj, key)?.value;
+  const desc = gOPD(obj, key);
+  return desc && Object.hasOwn(desc, 'value') ? desc.value : undefined;
 }
 
 export function isValidSchemaName(schema: UntrustedPayload): schema is string {
@@ -256,9 +257,9 @@ export function validateObservation(
   if (!dSchema || !dView || !dFields || !dSchema.enumerable || !dView.enumerable || !dFields.enumerable) {
     return { ok: false, reason: 'observation must have only schema, view, and fields' };
   }
-  if (dSchema.writable === undefined) return { ok: false, reason: 'observation.schema must be a data property' };
-  if (dView.writable === undefined) return { ok: false, reason: 'observation.view must be a data property' };
-  if (dFields.writable === undefined) return { ok: false, reason: 'observation.fields must be a data property' };
+  if (!Object.hasOwn(dSchema, 'value')) return { ok: false, reason: 'observation.schema must be a data property' };
+  if (!Object.hasOwn(dView, 'value')) return { ok: false, reason: 'observation.view must be a data property' };
+  if (!Object.hasOwn(dFields, 'value')) return { ok: false, reason: 'observation.fields must be a data property' };
 
   const schema = dSchema.value;
   const view = dView.value;
@@ -284,7 +285,7 @@ export function validatePadInput(raw: UntrustedPayload, controls: ControlLimits)
   for (let i = 0; i < 5; i++) {
     const key = keys[i]!;
     const desc = Object.getOwnPropertyDescriptor(raw, key);
-    if (!desc || !('value' in desc)) return { ok: false, reason: `pad.${key} missing or accessor` };
+    if (!desc || !Object.hasOwn(desc, 'value')) return { ok: false, reason: `pad.${key} missing or accessor` };
     switch (key) {
       case 'buttons':
         buttons = desc.value;
@@ -390,7 +391,7 @@ export function parseBotEnvelope(raw: UntrustedPayload): ParsedBotEnvelope {
   for (let i = 0; i < keyCount; i++) {
     const key = keys[i]!;
     const desc = Object.getOwnPropertyDescriptor(raw, key);
-    if (!desc || !('value' in desc)) return { ok: false, reason: `message.${key} must be a data property` };
+    if (!desc || !Object.hasOwn(desc, 'value')) return { ok: false, reason: `message.${key} must be a data property` };
     switch (key) {
       case 'version':
         version = desc.value;

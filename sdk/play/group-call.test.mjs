@@ -491,3 +491,46 @@ test('delayed or rejected getStats after detach/rejoin on same seat never pollut
   await tick();
   assert.ok(devices.every(stopped), 'all captured media tracks must stop on close');
 });
+
+test('setPeers synchronizes peerList before synchronous announce signaling runs', async (t) => {
+  const { people, devices } = room(t);
+  const [a, b] = people;
+  // Initially only seat 2 is in the room with seat 1.
+  a.call.setPeers([2]);
+  b.call.setPeers([1]);
+  await Promise.all([a.call.join(), b.call.join()]);
+  await tick();
+
+  // Create a fresh call whose send() synchronously echoes peer 3's ready message back during setPeers([2, 3]).
+  const seenPhases = [];
+  let hostCall;
+  const remoteVideos = new Map([
+    [2, { parentElement: { hidden: false }, play: async () => {} }],
+    [3, { parentElement: { hidden: false }, play: async () => {} }],
+  ]);
+  const { createGroupCall } = await import('./group-call.mjs');
+  hostCall = createGroupCall({
+    seat: 1,
+    send(to, payload) {
+      if (to === 3 && payload.kind === 'ready') {
+        // Synchronously deliver peer 3's ready while setPeers([3]) is still running!
+        // If peerList were still empty (stale), refresh() inside receive() would leave() the call!
+        hostCall.receive(3, { kind: 'ready', id: 1 });
+      }
+      return true;
+    },
+    localVideo: { play: async () => {} },
+    remoteVideos,
+    onState: (s) => seenPhases.push(s.phase),
+  });
+  hostCall.setPeers([2]);
+  await hostCall.join();
+  // Now replace peers [2] -> [3]: peerList MUST already include 3 before announce(3) fires.
+  hostCall.setPeers([3]);
+  assert.equal(hostCall.media().live || seenPhases[seenPhases.length - 1] !== 'idle', true);
+  assert.equal(seenPhases.includes('connecting'), true);
+  hostCall.close();
+  for (const p of people) p.call.close();
+  await tick();
+  assert.ok(devices.every(stopped));
+});

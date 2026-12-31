@@ -173,9 +173,11 @@ const FAILURES_MAP = Object.create(null);
 for (const f of failures) FAILURES_MAP[f] = 1;
 
 export function sanitize(input) {
-  if (!input || PHASES_MAP[input.phase] !== 1) return null;
+  if (!input || typeof input.phase !== 'string' || PHASES_MAP[input.phase] !== 1) return null;
   const sample = { phase: input.phase };
-  if (input.phase === 'error' && FAILURES_MAP[input.failure] === 1) sample.failure = input.failure;
+  if (input.phase === 'error' && typeof input.failure === 'string' && FAILURES_MAP[input.failure] === 1) {
+    sample.failure = input.failure;
+  }
   const browser = input.browser;
   if (browser === 'chromium' || browser === 'webkit' || browser === 'firefox' || browser === 'other') {
     sample.browser = browser;
@@ -289,10 +291,41 @@ class Comparisons {
     this._pending = null;
     this._slotFrame = null;
     this._slotSide = null;
+    this._slotSideIsTyped = true;
     this._slotHash = null;
     this._slotSeq = null;
     this._slotCount = 0;
     this._seq = 0;
+    const self = this;
+    this.record = (side, frame, hash, full = false) => {
+      const mode = self._mode;
+      if (!full) {
+        if (mode === 0) {
+          if (typeof frame === 'number' && (frame >>> 0) === frame) {
+            self._mode = 1;
+            self._f = frame;
+            self._s = side;
+            self._h = hash;
+            return;
+          }
+        } else if (mode === 1 && self._f === frame) {
+          if (self._s === side) return;
+          self._mode = 0;
+          const prevHash = self._h;
+          self._h = undefined;
+          const counts = self.counts;
+          counts.compared++;
+          if (prevHash !== hash) {
+            counts.mismatches++;
+            if (counts.firstMismatch === undefined || frame < counts.firstMismatch) {
+              counts.firstMismatch = frame;
+            }
+          }
+          return;
+        }
+      }
+      self._recordSlow(side, frame, hash, full);
+    };
   }
 
   _ensurePending() {
@@ -304,13 +337,27 @@ class Comparisons {
     return map;
   }
 
-  _ensureRing() {
+  _ensureRing(intSides) {
     if (this._slotFrame === null) {
       this._slotFrame = new Array(64).fill(-1);
-      this._slotSide = new Int32Array(64);
+      this._slotSideIsTyped = intSides;
+      this._slotSide = intSides ? new Int32Array(64) : new Array(64);
       this._slotHash = new Array(64);
       this._slotSeq = new Float64Array(64);
+    } else if (!intSides && this._slotSideIsTyped) {
+      this._demoteSlotSide();
     }
+  }
+
+  _demoteSlotSide() {
+    const oldSide = this._slotSide;
+    const slotFrame = this._slotFrame;
+    const nextSide = new Array(64);
+    for (let i = 0; i < 64; i++) {
+      if (slotFrame[i] !== -1) nextSide[i] = oldSide[i];
+    }
+    this._slotSide = nextSide;
+    this._slotSideIsTyped = false;
   }
 
   _flushToPending() {
@@ -327,6 +374,7 @@ class Comparisons {
       const slotSide = this._slotSide;
       const slotHash = this._slotHash;
       const slotSeq = this._slotSeq;
+      const clearSide = this._slotSideIsTyped ? 0 : undefined;
       const occupied = [];
       for (let i = 0; i < 64; i++) {
         if (slotFrame[i] !== -1) occupied.push(i);
@@ -336,7 +384,7 @@ class Comparisons {
         const idx = occupied[i];
         map.set(slotFrame[idx] * 2, { side: slotSide[idx], hash: slotHash[idx] });
         slotFrame[idx] = -1;
-        slotSide[idx] = 0;
+        slotSide[idx] = clearSide;
         slotHash[idx] = undefined;
       }
       this._slotCount = 0;
@@ -345,40 +393,11 @@ class Comparisons {
     return map;
   }
 
-  record(side, frame, hash, full = false) {
-    const mode = this._mode;
-    if (!full) {
-      if (mode === 0) {
-        if ((frame >>> 0) === frame) {
-          this._mode = 1;
-          this._f = frame;
-          this._s = side;
-          this._h = hash;
-          return;
-        }
-      } else if (mode === 1 && this._f === frame) {
-        if (this._s === side) return;
-        this._mode = 0;
-        const prevHash = this._h;
-        this._h = undefined;
-        const counts = this.counts;
-        counts.compared++;
-        if (prevHash !== hash) {
-          counts.mismatches++;
-          if (counts.firstMismatch === undefined || frame < counts.firstMismatch) {
-            counts.firstMismatch = frame;
-          }
-        }
-        return;
-      }
-    }
-    this._recordSlow(side, frame, hash, full);
-  }
-
   _recordSlow(side, frame, hash, full) {
     const isNum =
-      (frame >>> 0) === frame ||
-      (Number.isSafeInteger(frame) && frame >= 0 && frame <= MAX_NUMERIC_COMPARE_FRAME);
+      typeof frame === 'number' &&
+      ((frame >>> 0) === frame ||
+        (Number.isSafeInteger(frame) && frame >= 0 && frame <= MAX_NUMERIC_COMPARE_FRAME));
     const mode = this._mode;
     if (isNum && mode !== 4) {
       if (!full) {
@@ -393,7 +412,12 @@ class Comparisons {
           const prevIdx = this._f & 63;
           const idx = frame & 63;
           if (prevIdx !== idx) {
-            this._ensureRing();
+            const intSides =
+              typeof this._s === 'number' &&
+              (this._s | 0) === this._s &&
+              typeof side === 'number' &&
+              (side | 0) === side;
+            this._ensureRing(intSides);
             const sf = this._slotFrame;
             const ss = this._slotSide;
             const sh = this._slotHash;
@@ -419,7 +443,7 @@ class Comparisons {
             if (this._slotSide[idx] === side) return;
             slotFrame[idx] = -1;
             const prevHash = this._slotHash[idx];
-            this._slotSide[idx] = 0;
+            this._slotSide[idx] = this._slotSideIsTyped ? 0 : undefined;
             this._slotHash[idx] = undefined;
             if (--this._slotCount === 0) this._mode = 0;
             const counts = this.counts;
@@ -433,6 +457,9 @@ class Comparisons {
             return;
           }
           if (sf === -1) {
+            if (this._slotSideIsTyped && (typeof side !== 'number' || (side | 0) !== side)) {
+              this._demoteSlotSide();
+            }
             slotFrame[idx] = frame;
             this._slotSide[idx] = side;
             this._slotHash[idx] = hash;
@@ -495,10 +522,6 @@ class Comparisons {
   }
 }
 
-// Keep one inert instance alive so V8 retains Comparisons' hidden class across major GCs.
-const _comparisonsAnchor = new Comparisons();
-
 export function comparisons() {
-  if (_comparisonsAnchor._mode < 0) return _comparisonsAnchor;
   return new Comparisons();
 }

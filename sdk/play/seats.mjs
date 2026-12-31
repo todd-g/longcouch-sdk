@@ -289,14 +289,36 @@ export const valid = (a) => {
   const len = a.length;
   if (len !== 3 && len !== 5) return false;
   const b = a[0];
-  if ((b & 0xffff) !== b) return false;
+  if (typeof b !== 'number' || (b & 0xffff) !== b) return false;
   const lx = a[1];
   const ly = a[2];
-  if ((lx | 0) !== lx || lx < -83 || lx > 83 || (ly | 0) !== ly || ly < -83 || ly > 83) return false;
+  if (
+    typeof lx !== 'number' ||
+    (lx | 0) !== lx ||
+    lx < -83 ||
+    lx > 83 ||
+    typeof ly !== 'number' ||
+    (ly | 0) !== ly ||
+    ly < -83 ||
+    ly > 83
+  ) {
+    return false;
+  }
   if (len === 5) {
     const cx = a[3];
     const cy = a[4];
-    if ((cx | 0) !== cx || cx < -83 || cx > 83 || (cy | 0) !== cy || cy < -83 || cy > 83) return false;
+    if (
+      typeof cx !== 'number' ||
+      (cx | 0) !== cx ||
+      cx < -83 ||
+      cx > 83 ||
+      typeof cy !== 'number' ||
+      (cy | 0) !== cy ||
+      cy < -83 ||
+      cy > 83
+    ) {
+      return false;
+    }
   }
   return true;
 };
@@ -321,7 +343,52 @@ class InputHistory {
     this._headChunk = new Array(CHUNK_SIZE);
     this._tailChunk = this._headChunk;
     this._chunks[0] = this._headChunk;
-    this._sliceBatch = (start, len) => sliceHistoryRange(this, start, len);
+    const self = this;
+    this._sliceBatch = (start, len) => sliceHistoryRange(self, start, len);
+    /** @param {...any} _batch */
+    this.push = function () {
+      const n = arguments.length;
+      if (n === 1) {
+        if (self._tailOff === CHUNK_SIZE) self._appendChunk();
+        self._tailChunk[self._tailOff++] = arguments[0];
+        self._count++;
+        return;
+      }
+      if (n === 0) return;
+      let i = 0;
+      while (i < n) {
+        if (self._tailOff === CHUNK_SIZE) self._appendChunk();
+        const tailOff = self._tailOff;
+        const tailChunk = self._tailChunk;
+        const avail = CHUNK_SIZE - tailOff;
+        const take = n - i < avail ? n - i : avail;
+        for (let j = 0; j < take; j++) tailChunk[tailOff + j] = arguments[i + j];
+        self._tailOff = tailOff + take;
+        i += take;
+      }
+      self._count += n;
+    };
+    this.at = (frame) => {
+      const idx = frame - self._first;
+      if (idx < 0 || idx >= self._count || (idx | 0) !== idx) return undefined;
+      const absOff = self._headOff + idx;
+      if (absOff < CHUNK_SIZE) return self._headChunk[absOff];
+      return self._chunks[(self._cHead + (absOff >>> CHUNK_SHIFT)) & self._cMask][absOff & CHUNK_MASK];
+    };
+    this.slice = (from, end) => {
+      const first = self._first;
+      if (from < first) throw Error('Input cursor behind retained history');
+      const start = from - first;
+      const count = self._count;
+      if (start >= count) return [];
+      const stop = end === undefined ? 0 : Math.min(count, end - first);
+      if (!(stop > start)) return [];
+      return sliceHistoryRange(self, start, stop - start);
+    };
+    /** @param {number} consumed @param {Map<number, { connected: boolean, reader: number }> | Array<{ connected: boolean, reader: number }>} [peers] */
+    this.release = (consumed, peers) => {
+      self._release(consumed, peers);
+    };
   }
 
   get first() {
@@ -357,54 +424,6 @@ class InputHistory {
     this._tailChunk = nextChunk;
     this._chunks[this._cTail] = nextChunk;
     this._tailOff = 0;
-  }
-
-  /** @param {...any} _batch */
-  push() {
-    const n = arguments.length;
-    if (n === 1) {
-      if (this._tailOff === CHUNK_SIZE) this._appendChunk();
-      this._tailChunk[this._tailOff++] = arguments[0];
-      this._count++;
-      return;
-    }
-    if (n === 0) return;
-    let i = 0;
-    while (i < n) {
-      if (this._tailOff === CHUNK_SIZE) this._appendChunk();
-      const tailOff = this._tailOff;
-      const tailChunk = this._tailChunk;
-      const avail = CHUNK_SIZE - tailOff;
-      const take = n - i < avail ? n - i : avail;
-      for (let j = 0; j < take; j++) tailChunk[tailOff + j] = arguments[i + j];
-      this._tailOff = tailOff + take;
-      i += take;
-    }
-    this._count += n;
-  }
-
-  at(frame) {
-    const idx = frame - this._first;
-    if (idx < 0 || idx >= this._count || (idx | 0) !== idx) return undefined;
-    const absOff = this._headOff + idx;
-    if (absOff < CHUNK_SIZE) return this._headChunk[absOff];
-    return this._chunks[(this._cHead + (absOff >>> CHUNK_SHIFT)) & this._cMask][absOff & CHUNK_MASK];
-  }
-
-  _sliceRange(start, len) {
-    return sliceHistoryRange(this, start, len);
-  }
-
-  slice(from, end) {
-    if (this === _inputHistoryAnchor) return [];
-    const first = this._first;
-    if (from < first) throw Error('Input cursor behind retained history');
-    const start = from - first;
-    const count = this._count;
-    if (start >= count) return [];
-    const stop = end === undefined ? 0 : Math.min(count, end - first);
-    if (!(stop > start)) return [];
-    return this._sliceRange(start, stop - start);
   }
 
   _clearAll() {
@@ -456,7 +475,7 @@ class InputHistory {
   }
 
   /** @param {number} consumed @param {Map<number, { connected: boolean, reader: number }> | Array<{ connected: boolean, reader: number }>} [peers] */
-  release(consumed, peers) {
+  _release(consumed, peers) {
     const first = this._first;
     const minConsumed = first + 60;
     if (consumed < minConsumed) return;
@@ -513,26 +532,22 @@ class InputHistory {
   }
 }
 
-// Keep one inert instance with stabilized mutable fields so V8 retains InputHistory's
-// hidden class across major GCs and avoids mid-catchup const-field or cross-chunk deopts.
-const _inputHistoryAnchor = new InputHistory();
-_inputHistoryAnchor._first = 1;
-_inputHistoryAnchor._chunks = new Array(16);
-_inputHistoryAnchor._cMask = 15;
-_inputHistoryAnchor._cHead = 0;
-_inputHistoryAnchor._cTail = 1;
-_inputHistoryAnchor._headOff = CHUNK_SIZE - 1;
-_inputHistoryAnchor._tailOff = 1;
-_inputHistoryAnchor._count = 2;
-_inputHistoryAnchor._headChunk = new Array(CHUNK_SIZE);
-_inputHistoryAnchor._tailChunk = new Array(CHUNK_SIZE);
-_inputHistoryAnchor._chunks[0] = _inputHistoryAnchor._headChunk;
-_inputHistoryAnchor._chunks[1] = _inputHistoryAnchor._tailChunk;
-_inputHistoryAnchor._sliceRange(0, 2);
-_inputHistoryAnchor._cMask = 31;
-_inputHistoryAnchor._cHead = 1;
-_inputHistoryAnchor._chunks[0] = undefined;
-_inputHistoryAnchor._chunks[1] = undefined;
+// Warm cross-chunk slice path and mutable field transitions once at module load
+// (no retained anchor or runtime branch) to prevent mid-catchup V8 deopts.
+{
+  const w = new InputHistory();
+  w._first = 1;
+  w._cMask = 15;
+  w._cTail = 1;
+  w._headOff = CHUNK_SIZE - 1;
+  w._tailOff = 1;
+  w._count = 2;
+  w._tailChunk = new Array(CHUNK_SIZE);
+  w._chunks[1] = w._tailChunk;
+  sliceHistoryRange(w, 0, 2);
+  w._cMask = 31;
+  w._cHead = 1;
+}
 
 export function inputHistory() {
   return new InputHistory();

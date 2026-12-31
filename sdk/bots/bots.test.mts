@@ -1252,7 +1252,13 @@ test('pad cache and validateObservation walk-state cleanup stay immune to Array.
   const ly = -19;
   const cx = 11;
   const cy = -7;
-  const cacheIdx = (Math.imul(b, 31) + Math.imul(lx + 128, 17) + Math.imul(ly + 128, 7) + cx + cy) & 511;
+  // Exact 4096-entry padHashIndex from inspect-internal.mts
+  let h = Math.imul(b ^ 0x9e3779b9, 2654435761);
+  h = Math.imul(h ^ (lx + 128), 2246822519);
+  h = Math.imul(h ^ (ly + 128), 3266489917);
+  h = Math.imul(h ^ (cx + 128), 668265263);
+  h = Math.imul(h ^ (cy + 128), 374761393);
+  const cacheIdx = ((h ^ (h >>> 15)) >>> 0) & 4095;
   let padProtoHits = 0;
   Object.defineProperty(Array.prototype, cacheIdx, {
     configurable: true,
@@ -1707,4 +1713,287 @@ test('parseTape fast streaming scanner handles all InputSources, full axes, unso
       '{"version":1,"tracks":[{"seat":0,"firstFrame":0,"lastFrame":2,"changes":[{"seat":0,"frame":0,"generation":1,"pad":{"buttons":0,"lx":0,"ly":0,"cx":0,"cy":0},"source":"bot"},{"seat":0,"frame":0,"generation":1,"pad":{"buttons":0,"lx":0,"ly":0,"cx":0,"cy":0},"source":"bot"}]}]}',
     ),
   );
+});
+
+test('reentrant callback during onMessage cannot mutate a newly dispatched pending decision (LLP 0010 D1)', async () => {
+  let reenter = false;
+  let provider!: ReturnType<typeof createBotControllerProvider>;
+  const ep1 = createMemoryEndpoint(undefined, { clone: false });
+  const ep2 = createMemoryEndpoint(undefined, { clone: false });
+
+  provider = createBotControllerProvider({
+    clock() {
+      if (reenter) {
+        reenter = false;
+        // Synchronously collect frame 0 (neutral timeout), reassign seat 0 to ep2, and dispatch frame 1.
+        const d0 = provider.collect(0, 0);
+        assert.equal(d0.source, 'neutral-timeout');
+        provider.assignSeat(0, { endpoint: ep2.endpoint, observationSchema: LANE_PILOT_SCHEMA });
+        const disp = provider.dispatch(0, { sourceFrame: 1, targetFrame: 1, observation: trackObs() });
+        assert.equal(disp.ok, true);
+      }
+      return 0;
+    },
+  });
+
+  const { generation: gen1 } = provider.assignSeat(0, {
+    endpoint: ep1.endpoint,
+    observationSchema: LANE_PILOT_SCHEMA,
+  });
+  assert.equal(provider.dispatch(0, { sourceFrame: 0, targetFrame: 0, observation: trackObs() }).ok, true);
+
+  // Trigger ep1 reply whose clock() call collects frame 0, reassigns to ep2, and dispatches frame 1.
+  reenter = true;
+  ep1.emitMessage({
+    version: PROTOCOL_VERSION,
+    kind: 'bot.input',
+    seat: 0,
+    generation: gen1,
+    targetFrame: 0,
+    pad: { buttons: 7, lx: 40, ly: 0, cx: 0, cy: 0 },
+  });
+
+  // Frame 1 on ep2 MUST NOT receive ep1's pad (7, 40) — it has not replied yet, so it must time out neutral.
+  const d1 = provider.collect(0, 1);
+  assert.equal(d1.source, 'neutral-timeout');
+  assert.deepEqual(d1.pad, NEUTRAL_PAD);
+
+  // Also test same-generation reentrant collect + re-dispatch on frame 2 -> 3 without pendingPool aliasing.
+  assert.equal(provider.dispatch(0, { sourceFrame: 2, targetFrame: 2, observation: trackObs() }).ok, true);
+  let sameGenReenter = true;
+  const gen2 = provider.seatInfo(0).generation;
+  const proxyPad = new Proxy(
+    { buttons: 9, lx: 15, ly: 0, cx: 0, cy: 0 },
+    {
+      getOwnPropertyDescriptor(target, prop) {
+        if (sameGenReenter && prop === 'buttons') {
+          sameGenReenter = false;
+          provider.collect(0, 2);
+          provider.dispatch(0, { sourceFrame: 3, targetFrame: 3, observation: trackObs() });
+        }
+        return Reflect.getOwnPropertyDescriptor(target, prop);
+      },
+    },
+  );
+  ep2.emitMessage({
+    version: PROTOCOL_VERSION,
+    kind: 'bot.input',
+    seat: 0,
+    generation: gen2,
+    targetFrame: 2,
+    pad: proxyPad,
+  });
+  const d3 = provider.collect(0, 3);
+  assert.equal(d3.source, 'neutral-timeout');
+  assert.deepEqual(d3.pad, NEUTRAL_PAD);
+  await provider.close();
+});
+
+test('reentrant 4-seat collectFrame does not throw when seat 0 bot.stop synchronously collects seat 1 or seat 0', async () => {
+  const provider = createBotControllerProvider({ clock: () => 0, maxConsecutiveTimeouts: 1 });
+  let stopTriggered = false;
+  const ep0 = createMemoryEndpoint(
+    (msg) => {
+      if (msg.kind === 'bot.stop') {
+        stopTriggered = true;
+        // Reentrantly collect seat 1 AND seat 0 mid-collectFrame!
+        const r1 = provider.collect(1, 0);
+        assert.equal(r1.source, 'bot');
+        const r0 = provider.collect(0, 0);
+        assert.equal(r0.source, 'neutral-timeout');
+        assert.equal(r0.replayed, true);
+      }
+    },
+    { clone: false },
+  );
+  const eps = [
+    ep0,
+    createMemoryEndpoint(undefined, { clone: false }),
+    createMemoryEndpoint(undefined, { clone: false }),
+    createMemoryEndpoint(undefined, { clone: false }),
+  ];
+  const gens = eps.map((ep, seat) =>
+    provider.assignSeat(seat as 0 | 1 | 2 | 3, {
+      endpoint: ep.endpoint,
+      observationSchema: LANE_PILOT_SCHEMA,
+      maxConsecutiveTimeouts: 1,
+    }).generation,
+  );
+  for (let s = 0; s < 4; s++) {
+    assert.equal(provider.dispatch(s as 0 | 1 | 2 | 3, { sourceFrame: 0, targetFrame: 0, observation: trackObs() }).ok, true);
+  }
+  // Seats 1..3 reply normally; seat 0 times out and triggers bot.stop.
+  for (let s = 1; s < 4; s++) {
+    eps[s]!.emitMessage({
+      version: PROTOCOL_VERSION,
+      kind: 'bot.input',
+      seat: s,
+      generation: gens[s]!,
+      targetFrame: 0,
+      pad: { buttons: s, lx: s * 10, ly: 0, cx: 0, cy: 0 },
+    });
+  }
+
+  const collected = provider.collectFrame(0);
+  assert.equal(stopTriggered, true);
+  assert.equal(collected.decisions.length, 4);
+  assert.equal(collected.decisions[0]!.source, 'neutral-timeout');
+  assert.equal(collected.decisions[1]!.source, 'bot');
+  assert.equal(collected.decisions[1]!.replayed, true);
+  assert.equal(collected.decisions[2]!.source, 'bot');
+  assert.equal(collected.decisions[3]!.source, 'bot');
+  await provider.close();
+});
+
+test('polluted Object.prototype.writable and Object.prototype.value cannot bypass descriptor checks or leak mutable objects', async () => {
+  const leaked = { secret: 'mutable' };
+  let getterHits = 0;
+  // Build getter-bearing fixtures BEFORE polluting Object.prototype so Object.defineProperty itself succeeds.
+  const obsWithGetter: Record<string, unknown> = {
+    schema: LANE_PILOT_SCHEMA,
+    view: 'player',
+    fields: Object.defineProperty({}, 'x', {
+      enumerable: true,
+      get() {
+        getterHits++;
+        return 1;
+      },
+    }),
+  };
+  const getterPad = { lx: 0, ly: 0, cx: 0, cy: 0 };
+  Object.defineProperty(getterPad, 'buttons', {
+    enumerable: true,
+    get() {
+      getterHits++;
+      return 1;
+    },
+  });
+  const arrWithGetter: unknown[] = [1];
+  Object.defineProperty(arrWithGetter, 0, {
+    enumerable: true,
+    get() {
+      getterHits++;
+      return 1;
+    },
+  });
+
+  Object.defineProperty(Object.prototype, 'writable', { value: true, configurable: true });
+  Object.defineProperty(Object.prototype, 'value', { value: leaked, configurable: true });
+  try {
+    const res = validateObservation(obsWithGetter);
+    assert.equal(res.ok, false);
+    assert.equal(getterHits, 0);
+
+    // Provider dispatch fast path (validateObservationDirect) must also reject accessor fields.
+    const provider = createBotControllerProvider({ clock: () => 0 });
+    const ep = createMemoryEndpoint(undefined, { clone: false });
+    const { generation } = provider.assignSeat(0, { endpoint: ep.endpoint, observationSchema: LANE_PILOT_SCHEMA });
+    const dRes = provider.dispatch(0, {
+      sourceFrame: 0,
+      targetFrame: 0,
+      observation: obsWithGetter as unknown as BotObservation,
+    });
+    assert.equal(dRes.ok, false);
+    assert.equal(dRes.reason, 'invalid-observation');
+    assert.equal(getterHits, 0);
+
+    // Valid dispatch followed by getter pad and getter envelope must be rejected cleanly.
+    assert.equal(provider.dispatch(0, { sourceFrame: 0, targetFrame: 0, observation: trackObs() }).ok, true);
+    ep.emitMessage({
+      version: PROTOCOL_VERSION,
+      kind: 'bot.input',
+      seat: 0,
+      generation,
+      targetFrame: 0,
+      pad: getterPad,
+    });
+    const d0 = provider.collect(0, 0);
+    assert.equal(d0.source, 'neutral-invalid');
+    assert.equal(getterHits, 0);
+
+    // Array getter element under polluted Object.prototype must also reject.
+    const arrRes = validateObservation({ schema: LANE_PILOT_SCHEMA, view: 'player', fields: { arr: arrWithGetter } });
+    assert.equal(arrRes.ok, false);
+    assert.equal(getterHits, 0);
+
+    await provider.close();
+  } finally {
+    delete (Object.prototype as Record<string, unknown>).writable;
+    delete (Object.prototype as Record<string, unknown>).value;
+  }
+});
+
+test('assignSeat snapshots observationSchema once and dispatch snapshots request.observation once', async () => {
+  const provider = createBotControllerProvider({ clock: () => 0 });
+  const received: unknown[] = [];
+  const ep = createMemoryEndpoint(
+    (msg) => {
+      received.push(msg);
+    },
+    { clone: false },
+  );
+  let schemaReads = 0;
+  const config = {
+    endpoint: ep.endpoint,
+    get observationSchema() {
+      schemaReads++;
+      return schemaReads === 1 ? LANE_PILOT_SCHEMA : 'invalid schema!!';
+    },
+  };
+  provider.assignSeat(0, config);
+  assert.equal(schemaReads, 1);
+  assert.equal((received[0] as { observationSchema: string }).observationSchema, LANE_PILOT_SCHEMA);
+
+  let obsReads = 0;
+  const req = {
+    sourceFrame: 0,
+    targetFrame: 0,
+    get observation() {
+      obsReads++;
+      if (obsReads > 1) throw new Error('observation getter read twice');
+      return { schema: LANE_PILOT_SCHEMA, view: 'player' as const, fields: { nested: { a: 1 } } };
+    },
+  };
+  const d = provider.dispatch(0, req);
+  assert.equal(d.ok, true);
+  assert.equal(obsReads, 1);
+  await provider.close();
+});
+
+test('parseTape does not read inherited Object.prototype getters on malformed pads and worker-endpoint does not trigger Proxy getPrototypeOf trap', async () => {
+  let protoButtonHits = 0;
+  Object.defineProperty(Object.prototype, 'buttons', {
+    configurable: true,
+    get() {
+      protoButtonHits++;
+      return 1;
+    },
+  });
+  try {
+    assert.throws(
+      () =>
+        parseTape(
+          '{"version":1,"tracks":[{"seat":0,"firstFrame":0,"lastFrame":0,"changes":[{"seat":0,"frame":0,"generation":1,"pad":{"lx":0,"ly":0,"cx":0,"cy":0},"source":"bot"}]}]}',
+        ),
+      /pad must contain exactly/,
+    );
+    assert.equal(protoButtonHits, 0);
+  } finally {
+    delete (Object.prototype as Record<string, unknown>).buttons;
+  }
+
+  let protoTraps = 0;
+  const ep = createMemoryEndpoint(() => {}, { clone: true });
+  const proxyPayload = new Proxy(
+    { a: 1 },
+    {
+      getPrototypeOf(target) {
+        protoTraps++;
+        return Object.getPrototypeOf(target);
+      },
+    },
+  );
+  // structuredClone rejects Proxy with DataCloneError, and our fast clone must bail BEFORE touching getPrototypeOf.
+  assert.throws(() => ep.emitMessage(proxyPayload));
+  assert.equal(protoTraps, 0);
 });

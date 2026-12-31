@@ -622,3 +622,137 @@ test('createRumblePakBridge: tracks unsupportedCalls accurately without double-c
   bridge.close();
   haptics.close();
 });
+
+test('createGamepadHaptics: synchronous mute stops subsequent seats, actuator throw falls back to vibrate, shared actuator dedups on single seat, explicit pad.index wins', () => {
+  const clock = createFakeClock(0);
+
+  // 1. Synchronous mute from seat 0 actuator stops seat 1 immediately on multi-seat play.
+  let seat1Calls = 0;
+  let seat1Resets = 0;
+  let hapticsRef!: ReturnType<typeof createGamepadHaptics>;
+  const pad0Mute: GamepadLike = {
+    index: 0,
+    connected: true,
+    vibrationActuator: {
+      effects: ['dual-rumble'],
+      playEffect() {
+        hapticsRef.setEnabled(false);
+        return Promise.resolve('complete');
+      },
+      reset() {
+        return Promise.resolve('complete');
+      },
+    },
+  };
+  const pad1Mute: GamepadLike = {
+    index: 1,
+    connected: true,
+    vibrationActuator: {
+      effects: ['dual-rumble'],
+      playEffect() {
+        seat1Calls++;
+        return Promise.resolve('complete');
+      },
+      reset() {
+        seat1Resets++;
+        return Promise.resolve('complete');
+      },
+    },
+  };
+  hapticsRef = createGamepadHaptics({
+    getGamepads: () => [pad0Mute, pad1Mute],
+    defaultSeats: [0, 1],
+    now: clock.now,
+    setTimeout: clock.setTimeout,
+    clearTimeout: clock.clearTimeout,
+  });
+  hapticsRef.play('tap');
+  assert.equal(seat1Calls, 0);
+  assert.equal(seat1Resets, 1);
+  hapticsRef.close();
+
+  // 2. Synchronous actuator throw on single-seat default path falls through to vibrate fallback.
+  const vibrated: number[] = [];
+  const throwingPad: GamepadLike = {
+    index: 0,
+    connected: true,
+    vibrationActuator: {
+      effects: ['dual-rumble'],
+      playEffect() {
+        throw new Error('hardware busy');
+      },
+    },
+  };
+  const hapticsFallback = createGamepadHaptics({
+    getGamepads: () => [throwingPad],
+    vibrate: (pattern) => {
+      vibrated.push(typeof pattern === 'number' ? pattern : pattern[0] ?? 0);
+      return true;
+    },
+    now: clock.now,
+    setTimeout: clock.setTimeout,
+    clearTimeout: clock.clearTimeout,
+  });
+  assert.equal(hapticsFallback.play('tap', 0), true);
+  assert.equal(vibrated.length, 1);
+  assert.equal(hapticsFallback.stats().errors, 1);
+  assert.equal(hapticsFallback.stats().pulsesSent, 1);
+  hapticsFallback.close();
+
+  // 3. Single-seat multi-pad dispatch deduplicates shared vibrationActuator.
+  let sharedCalls = 0;
+  const sharedActuator = {
+    effects: ['dual-rumble'],
+    playEffect() {
+      sharedCalls++;
+      return Promise.resolve('complete');
+    },
+  };
+  const padA: GamepadLike = { index: 0, connected: true, vibrationActuator: sharedActuator };
+  const padB: GamepadLike = { index: 1, connected: true, vibrationActuator: sharedActuator };
+  const hapticsDedup = createGamepadHaptics({
+    getGamepads: () => [padA, padB],
+    gamepadForSeat: () => [padA, padB],
+    now: clock.now,
+    setTimeout: clock.setTimeout,
+    clearTimeout: clock.clearTimeout,
+  });
+  assert.equal(hapticsDedup.play('tap', 0), true);
+  assert.equal(sharedCalls, 1);
+  hapticsDedup.close();
+
+  // 4. Explicit pad.index === 0 takes priority over positional rawPads[0] when rawPads[0].index is undefined.
+  let positionalCalls = 0;
+  let explicitCalls = 0;
+  const positionalPad: GamepadLike = {
+    connected: true,
+    vibrationActuator: {
+      effects: ['dual-rumble'],
+      playEffect() {
+        positionalCalls++;
+        return Promise.resolve('complete');
+      },
+    },
+  };
+  const explicitPad: GamepadLike = {
+    index: 0,
+    connected: true,
+    vibrationActuator: {
+      effects: ['dual-rumble'],
+      playEffect() {
+        explicitCalls++;
+        return Promise.resolve('complete');
+      },
+    },
+  };
+  const hapticsOrder = createGamepadHaptics({
+    getGamepads: () => [positionalPad, explicitPad],
+    now: clock.now,
+    setTimeout: clock.setTimeout,
+    clearTimeout: clock.clearTimeout,
+  });
+  assert.equal(hapticsOrder.play('tap', 0), true);
+  assert.equal(explicitCalls, 1);
+  assert.equal(positionalCalls, 0);
+  hapticsOrder.close();
+});

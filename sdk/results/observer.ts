@@ -147,7 +147,6 @@ class TrackedMap extends Map<string, number> {
   }
 
   override clear(): void {
-    if (this === _trackedMapAnchor) return;
     if (this.size > 0) {
       super.clear();
       this.version = 0;
@@ -207,9 +206,6 @@ class TrackedMap extends Map<string, number> {
   }
 }
 
-// Keep one inert instance alive so V8 retains TrackedMap's hidden class across major GCs.
-const _trackedMapAnchor = new TrackedMap();
-
 export const createInternalResultsObserver = (
   reader: GameReader,
   emit: (event: ResultEvent) => void,
@@ -230,9 +226,6 @@ export const createInternalResultsObserver = (
   // stay in `timeline` so a confirmed reader publishes them in order, and
   // have their own allowance so they never cut the result's timeline short.
   const passing = reader.passing;
-  const watchFn = reader.watch;
-  const keepFn = reader.keep;
-  const observeFn = reader.observe;
   const isPassing = (kind: string): boolean => passing !== undefined && passing.has(kind);
   let kept = 0;
   const countKept = (list: readonly Moment[]): number => {
@@ -256,18 +249,18 @@ export const createInternalResultsObserver = (
   const emitMoment = (m: MomentDraft): void => {
     if (passing !== undefined && passing.has(m.kind)) {
       if (timeline.length < 2 * TIMELINE_MAX) {
-        timeline.push({ f: currentOffset, kind: m.kind, by: m.by, on: m.on, n: m.n });
+        timeline.push({ f: currentOffset, ...m });
       }
     } else if (kept < TIMELINE_MAX) {
-      timeline.push({ f: currentOffset, kind: m.kind, by: m.by, on: m.on, n: m.n });
+      timeline.push({ f: currentOffset, ...m });
       kept++;
     } else cut = true;
   };
   const watch = (mem: Mem, frame: number, again = true): void => {
-    if (watchFn === undefined) return;
+    if (reader.watch === undefined) return;
     currentOffset = frame - startFrame;
     try {
-      const said = watchFn(mem, seen, emitMoment);
+      const said = reader.watch(mem, seen, emitMoment);
       if (said === 'restart' && again) {
         // A new match began before the last one finished: start its timeline over.
         start(frame);
@@ -279,15 +272,15 @@ export const createInternalResultsObserver = (
     }
   };
   /** One look's phase: arm on play; on a final, keep watching and emit it once it settles. */
-  const settle = (frame: number, mem: Mem, observation: Observation | null): void => {
-    if (observation === null || observation.phase !== 'final') {
+  const settle = (frame: number, mem: Mem, observation: Observation | null | undefined): void => {
+    if (!observation || observation.phase !== 'final') {
       pendingKey = null;
-      if (observation !== null && observation.phase === 'play') {
+      if (observation && observation.phase === 'play') {
         lastPlay = frame;
         if (!armed) start(frame);
         armed = true;
         if (memo.size > 0) memo.clear();
-        if (watchFn !== undefined) watch(mem, frame);
+        if (reader.watch !== undefined) watch(mem, frame);
       }
       return;
     }
@@ -295,7 +288,7 @@ export const createInternalResultsObserver = (
     // Keep watching while the result settles: a race goes straight to final
     // when the last person crosses the line, so their last lap and finish
     // are only seen here. Readers never report past the end of a match.
-    if (watchFn !== undefined) watch(mem, frame);
+    if (reader.watch !== undefined) watch(mem, frame);
     const key = JSON.stringify(observation.result);
     if (key !== pendingKey) {
       pendingKey = key;
@@ -308,7 +301,7 @@ export const createInternalResultsObserver = (
     // Always decouple emitted result.timeline from the live append-only array.
     const shown = passing ? timeline.filter((m) => !isPassing(m.kind)) : timeline.slice();
     const result =
-      watchFn === undefined
+      reader.watch === undefined
         ? observation.result
         : cut
           ? { ...observation.result, timeline: shown, timelineCut: true }
@@ -317,9 +310,9 @@ export const createInternalResultsObserver = (
   };
   /** What `now` will say, from this look: after `watch`, which never reads what it keeps. */
   const keep = (mem: Mem): void => {
-    if (keepFn === undefined) return;
+    if (reader.keep === undefined) return;
     try {
-      keepFn(mem, seen);
+      reader.keep(mem, seen);
     } catch {
       // A look it can't read, or anything else: `now` says nothing until a look it can.
       forgetNow(seen);
@@ -490,15 +483,15 @@ export const createInternalResultsObserver = (
             }
           }
         }
-        observation = matches ? observeFn(mem, memo) : null;
+        observation = matches ? reader.observe(mem, memo) : null;
       } catch (err) {
         forgetNow(seen);
         if (err instanceof Unreadable) return;
         throw err;
       }
       settle(frame, mem, observation);
-      if (armed && observation !== null) {
-        if (keepFn !== undefined) keep(mem);
+      if (armed && observation) {
+        if (reader.keep !== undefined) keep(mem);
       } else if (seen.size > 0) {
         forgetNow(seen);
       }

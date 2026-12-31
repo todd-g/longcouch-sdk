@@ -100,6 +100,7 @@ interface ObservationWalkState {
   maxArrayLength: number;
   maxStringLength: number;
   maxNodes: number;
+  protoClean: boolean;
 }
 
 const SHARED_WALK_STATE: ObservationWalkState = {
@@ -117,6 +118,7 @@ const SHARED_WALK_STATE: ObservationWalkState = {
   maxArrayLength: 0,
   maxStringLength: 0,
   maxNodes: 0,
+  protoClean: false,
 };
 let sharedWalkInUse = false;
 
@@ -202,7 +204,7 @@ function clonePlainObjectBody(
     if (isForbiddenKey(key)) return failAt(st, 'is forbidden', key);
     if (key.length > maxStringLength) return failAt(st, 'key exceeds maxStringLength');
     const desc = gOPD(obj, key);
-    if (!desc || desc.writable === undefined) return failAt(st, 'must be a data property', key);
+    if (!desc || !Object.hasOwn(desc, 'value')) return failAt(st, 'must be a data property', key);
     upperBoundBytes += 4 + key.length * 6;
     const v = desc.value;
     const t = typeof v;
@@ -353,12 +355,16 @@ function clonePlainObject(
     return failAbsolute(st, `observation exceeds maxNodes (${st.maxNodes})`);
   }
   st.nodes = nextNodes;
-  if (CAN_FAST_INSPECT && !isProxyFn!(obj)) {
-    const prevBytes = st.upperBoundBytes;
-    const fast = clonePlainObjectSpreadFast(obj, depth, st);
-    if (fast !== VALIDATE_BAIL) return fast;
-    st.nodes = nextNodes;
-    st.upperBoundBytes = prevBytes;
+  if (CAN_FAST_INSPECT) {
+    if (isProxyFn!(obj)) {
+      st.protoClean = false;
+    } else if (st.protoClean) {
+      const prevBytes = st.upperBoundBytes;
+      const fast = clonePlainObjectSpreadFast(obj, depth, st);
+      if (fast !== VALIDATE_BAIL) return fast;
+      st.nodes = nextNodes;
+      st.upperBoundBytes = prevBytes;
+    }
   }
   const keys = Object.keys(obj);
   if (keys.length > st.maxKeysPerObject) {
@@ -421,7 +427,7 @@ function cloneArrayFast(
     } else {
       if (v === undefined) {
         const desc = gOPD(obj, i);
-        if (desc?.get || desc?.set) return failAt(st, 'must be a data property', i);
+        if (desc && !Object.hasOwn(desc, 'value')) return failAt(st, 'must be a data property', i);
       }
       if (++nodes > maxNodes) return failAbsolute(st, `observation exceeds maxNodes (${maxNodes})`);
       return failAt(st, `has unsupported type ${vt}`, i);
@@ -446,7 +452,7 @@ function cloneArraySlow(
   for (let i = 0; i < len; i++) {
     const desc = gOPD(obj, i);
     if (!desc) return failAt(st, 'must not be sparse', i);
-    if (desc.get || desc.set) return failAt(st, 'must be a data property', i);
+    if (!Object.hasOwn(desc, 'value')) return failAt(st, 'must be a data property', i);
     const v = desc.value;
     const vt = typeof v;
     if (vt === 'number') {
@@ -513,8 +519,10 @@ function cloneNestedObjectOrArray(
     pushAncestor(st, obj);
     st.upperBoundBytes += 2 + len;
     const arr = obj as readonly unknown[];
+    const arrIsProxy = CAN_FAST_INSPECT && isProxyFn!(obj);
+    if (arrIsProxy) st.protoClean = false;
     const res =
-      CAN_FAST_INSPECT && !isProxyFn!(obj) && Object.getPrototypeOf(obj) === Array.prototype
+      CAN_FAST_INSPECT && !arrIsProxy && Object.getPrototypeOf(obj) === Array.prototype
         ? cloneArrayFast(arr, len, depth, st)
         : cloneArraySlow(arr, len, depth, st);
     popAncestor(st);
@@ -600,6 +608,7 @@ function initSharedWalkState(
   nodes: number,
   upperBoundBytes: number,
   bounds: ObservationBounds,
+  protoClean: boolean,
 ): ObservationWalkState {
   const st = SHARED_WALK_STATE;
   st.nodes = nodes;
@@ -615,6 +624,7 @@ function initSharedWalkState(
   st.maxArrayLength = bounds.maxArrayLength;
   st.maxStringLength = bounds.maxStringLength;
   st.maxNodes = bounds.maxNodes;
+  st.protoClean = protoClean;
   return st;
 }
 
@@ -623,6 +633,7 @@ function allocWalkState(
   nodes: number,
   upperBoundBytes: number,
   bounds: ObservationBounds,
+  protoClean: boolean,
 ): ObservationWalkState {
   return {
     nodes,
@@ -638,6 +649,7 @@ function allocWalkState(
     maxArrayLength: bounds.maxArrayLength,
     maxStringLength: bounds.maxStringLength,
     maxNodes: bounds.maxNodes,
+    protoClean,
   };
 }
 
@@ -678,7 +690,7 @@ function validateFieldsSlow(
       if (isForbiddenKey(key)) return { ok: false, reason: `fields.${key} is forbidden` };
       if (key.length > maxStringLength) return { ok: false, reason: 'fields key exceeds maxStringLength' };
       const desc = gOPD(rawFields, key);
-      if (!desc || desc.writable === undefined) return { ok: false, reason: `fields.${key} must be a data property` };
+      if (!desc || !Object.hasOwn(desc, 'value')) return { ok: false, reason: `fields.${key} must be a data property` };
       upperBoundBytes += 4 + key.length * 6;
       const v = desc.value;
       const t = typeof v;
@@ -704,12 +716,13 @@ function validateFieldsSlow(
         out[key] = null;
       } else {
         if (st === null) {
+          const protoClean = CAN_FAST_INSPECT && !Object.hasOwn(Object.prototype, 'writable');
           if (!sharedWalkInUse) {
             sharedWalkInUse = true;
             usingShared = true;
-            st = initSharedWalkState(rawFields, nodes, upperBoundBytes, bounds);
+            st = initSharedWalkState(rawFields, nodes, upperBoundBytes, bounds, protoClean);
           } else {
-            st = allocWalkState(rawFields, nodes, upperBoundBytes, bounds);
+            st = allocWalkState(rawFields, nodes, upperBoundBytes, bounds, protoClean);
           }
         } else {
           st.nodes = nodes;
@@ -749,15 +762,15 @@ export function validateObservationFields(
   if (1 > bounds.maxNodes) return { ok: false, reason: `observation exceeds maxNodes (${bounds.maxNodes})` };
   const baseBytes = 33 + schema.length + view.length; // +2 added by clonePlainObjectSpreadFast for `{}`
 
-  if (CAN_FAST_INSPECT && !isProxyFn!(rawFields)) {
+  if (CAN_FAST_INSPECT && !isProxyFn!(rawFields) && !Object.hasOwn(Object.prototype, 'writable')) {
     let usingShared = false;
     let st: ObservationWalkState;
     if (!sharedWalkInUse) {
       sharedWalkInUse = true;
       usingShared = true;
-      st = initSharedWalkState(rawFields, 1, baseBytes, bounds);
+      st = initSharedWalkState(rawFields, 1, baseBytes, bounds, true);
     } else {
-      st = allocWalkState(rawFields, 1, baseBytes, bounds);
+      st = allocWalkState(rawFields, 1, baseBytes, bounds, true);
     }
     let fields: ObservationRecord | typeof VALIDATE_FAIL | typeof VALIDATE_BAIL;
     let upperBoundBytes = 0;
@@ -796,7 +809,16 @@ export function validateObservationDirect(
   expectedView: ObservationView,
   bounds: ObservationBounds,
 ): BotObservation | null {
-  if (!CAN_FAST_INSPECT || !isPlainObject(input) || isProxyFn!(input)) return null;
+  if (
+    !CAN_FAST_INSPECT ||
+    Object.hasOwn(Object.prototype, 'writable') ||
+    typeof input !== 'object' ||
+    input === null ||
+    isProxyFn!(input) ||
+    !isPlainObject(input)
+  ) {
+    return null;
+  }
   if (gOPN(input).length !== 3) return null;
   const dSchema = gOPD(input, 'schema');
   const dView = gOPD(input, 'view');
@@ -816,7 +838,9 @@ export function validateObservationDirect(
   }
   if (dSchema.value !== expectedSchema || dView.value !== expectedView) return null;
   const rawFields = dFields.value;
-  if (!isPlainObject(rawFields) || isProxyFn!(rawFields)) return null;
+  if (typeof rawFields !== 'object' || rawFields === null || isProxyFn!(rawFields) || !isPlainObject(rawFields)) {
+    return null;
+  }
 
   const names = gOPN(rawFields);
   const len = names.length;
@@ -883,34 +907,59 @@ export function extractMatchingBotInputRawPad(
     }
     return UNMATCHED_BOT_INPUT;
   }
+  if (typeof raw !== 'object' || raw === null) return UNMATCHED_BOT_INPUT;
+  if (CAN_FAST_INSPECT && isProxyFn!(raw)) return UNMATCHED_BOT_INPUT;
   if (!isPlainObject(raw)) return UNMATCHED_BOT_INPUT;
-  if (CAN_FAST_INSPECT && !isProxyFn!(raw)) {
+  if (CAN_FAST_INSPECT) {
+    if (Object.hasOwn(Object.prototype, 'writable')) return UNMATCHED_BOT_INPUT;
     if (gOPN(raw).length !== 6 && Object.keys(raw).length !== 6) return UNMATCHED_BOT_INPUT;
-  } else if (Object.keys(raw).length !== 6) {
-    return UNMATCHED_BOT_INPUT;
+    const dKind = gOPD(raw, 'kind');
+    if (!dKind || !dKind.enumerable || dKind.writable === undefined || dKind.value !== 'bot.input') {
+      return UNMATCHED_BOT_INPUT;
+    }
+    const dVer = gOPD(raw, 'version');
+    if (!dVer || !dVer.enumerable || dVer.writable === undefined || dVer.value !== PROTOCOL_VERSION) {
+      return UNMATCHED_BOT_INPUT;
+    }
+    const dSeat = gOPD(raw, 'seat');
+    if (!dSeat || !dSeat.enumerable || dSeat.writable === undefined || dSeat.value !== expectedSeat) {
+      return UNMATCHED_BOT_INPUT;
+    }
+    const dGen = gOPD(raw, 'generation');
+    if (!dGen || !dGen.enumerable || dGen.writable === undefined || dGen.value !== expectedGeneration) {
+      return UNMATCHED_BOT_INPUT;
+    }
+    const dTf = gOPD(raw, 'targetFrame');
+    if (!dTf || !dTf.enumerable || dTf.writable === undefined || dTf.value !== expectedTargetFrame) {
+      return UNMATCHED_BOT_INPUT;
+    }
+    const dPad = gOPD(raw, 'pad');
+    if (!dPad || !dPad.enumerable || dPad.writable === undefined) return UNMATCHED_BOT_INPUT;
+    return dPad.value;
   }
+  if (Object.keys(raw).length !== 6) return UNMATCHED_BOT_INPUT;
   const dKind = gOPD(raw, 'kind');
-  if (!dKind || !dKind.enumerable || dKind.writable === undefined || dKind.value !== 'bot.input') {
+  if (!dKind || !dKind.enumerable || !Object.hasOwn(dKind, 'value') || dKind.value !== 'bot.input') {
     return UNMATCHED_BOT_INPUT;
   }
   const dVer = gOPD(raw, 'version');
-  if (!dVer || !dVer.enumerable || dVer.writable === undefined || dVer.value !== PROTOCOL_VERSION) {
+  if (!dVer || !dVer.enumerable || !Object.hasOwn(dVer, 'value') || dVer.value !== PROTOCOL_VERSION) {
     return UNMATCHED_BOT_INPUT;
   }
   const dSeat = gOPD(raw, 'seat');
-  if (!dSeat || !dSeat.enumerable || dSeat.writable === undefined || dSeat.value !== expectedSeat) {
+  if (!dSeat || !dSeat.enumerable || !Object.hasOwn(dSeat, 'value') || dSeat.value !== expectedSeat) {
     return UNMATCHED_BOT_INPUT;
   }
   const dGen = gOPD(raw, 'generation');
-  if (!dGen || !dGen.enumerable || dGen.writable === undefined || dGen.value !== expectedGeneration) {
+  if (!dGen || !dGen.enumerable || !Object.hasOwn(dGen, 'value') || dGen.value !== expectedGeneration) {
     return UNMATCHED_BOT_INPUT;
   }
   const dTf = gOPD(raw, 'targetFrame');
-  if (!dTf || !dTf.enumerable || dTf.writable === undefined || dTf.value !== expectedTargetFrame) {
+  if (!dTf || !dTf.enumerable || !Object.hasOwn(dTf, 'value') || dTf.value !== expectedTargetFrame) {
     return UNMATCHED_BOT_INPUT;
   }
   const dPad = gOPD(raw, 'pad');
-  if (!dPad || !dPad.enumerable || dPad.writable === undefined) return UNMATCHED_BOT_INPUT;
+  if (!dPad || !dPad.enumerable || !Object.hasOwn(dPad, 'value')) return UNMATCHED_BOT_INPUT;
   return dPad.value;
 }
 
@@ -992,12 +1041,39 @@ export function validatePadDirect(rawPad: unknown, controls: ControlLimits): Rea
     }
     return p;
   }
+  if (typeof rawPad !== 'object' || rawPad === null) return null;
+  if (CAN_FAST_INSPECT && isProxyFn!(rawPad)) return null;
   if (!isPlainObject(rawPad)) return null;
-  if (CAN_FAST_INSPECT && !isProxyFn!(rawPad)) {
+  if (CAN_FAST_INSPECT) {
+    if (Object.hasOwn(Object.prototype, 'writable')) return null;
     if (gOPN(rawPad).length !== 5 && Object.keys(rawPad).length !== 5) return null;
-  } else if (Object.keys(rawPad).length !== 5) {
-    return null;
+    const dB = gOPD(rawPad, 'buttons');
+    const dLx = gOPD(rawPad, 'lx');
+    const dLy = gOPD(rawPad, 'ly');
+    const dCx = gOPD(rawPad, 'cx');
+    const dCy = gOPD(rawPad, 'cy');
+    if (
+      !dB ||
+      !dLx ||
+      !dLy ||
+      !dCx ||
+      !dCy ||
+      !dB.enumerable ||
+      !dLx.enumerable ||
+      !dLy.enumerable ||
+      !dCx.enumerable ||
+      !dCy.enumerable ||
+      dB.writable === undefined ||
+      dLx.writable === undefined ||
+      dLy.writable === undefined ||
+      dCx.writable === undefined ||
+      dCy.writable === undefined
+    ) {
+      return null;
+    }
+    return checkPadValues(dB.value, dLx.value, dLy.value, dCx.value, dCy.value, controls);
   }
+  if (Object.keys(rawPad).length !== 5) return null;
   const dB = gOPD(rawPad, 'buttons');
   const dLx = gOPD(rawPad, 'lx');
   const dLy = gOPD(rawPad, 'ly');
@@ -1014,11 +1090,11 @@ export function validatePadDirect(rawPad: unknown, controls: ControlLimits): Rea
     !dLy.enumerable ||
     !dCx.enumerable ||
     !dCy.enumerable ||
-    dB.writable === undefined ||
-    dLx.writable === undefined ||
-    dLy.writable === undefined ||
-    dCx.writable === undefined ||
-    dCy.writable === undefined
+    !Object.hasOwn(dB, 'value') ||
+    !Object.hasOwn(dLx, 'value') ||
+    !Object.hasOwn(dLy, 'value') ||
+    !Object.hasOwn(dCx, 'value') ||
+    !Object.hasOwn(dCy, 'value')
   ) {
     return null;
   }

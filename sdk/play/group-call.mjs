@@ -132,8 +132,9 @@ export function createGroupCall({
     clearInterval(s.poll);
     stop(s.stream);
     localVideo.srcObject = null;
-    for (let i = 0; i < peerList.length; i++) {
-      const p = peerList[i];
+    const snapshot = peerList.slice();
+    for (let i = 0; i < snapshot.length; i++) {
+      const p = snapshot[i];
       if (s.stream) transmit(p, { kind: 'leave', id: s.id });
       detach(p);
     }
@@ -395,22 +396,29 @@ export function createGroupCall({
       seats.filter((n) => Number.isInteger(n) && n >= 1 && n <= 4 && n !== seat && remoteVideos.has(n)),
     );
     let changed = false;
+    const removed = [];
+    const added = [];
     for (const [n, p] of peers)
       if (!allowed.has(n)) {
         peers.delete(n);
-        detach(p);
+        removed.push(p);
         changed = true;
       }
     for (const n of allowed)
       if (!peers.has(n)) {
         const p = { seat: n, video: remoteVideos.get(n), seen: 0, id: 0 };
         peers.set(n, p);
+        added.push(p);
         changed = true;
-        announce(p);
       }
     if (changed) {
       peerList.length = 0;
       for (const p of peers.values()) peerList.push(p);
+    }
+    for (let i = 0; i < removed.length; i++) detach(removed[i]);
+    for (let i = 0; i < added.length; i++) {
+      if (closed) return;
+      if (peers.get(added[i].seat) === added[i]) announce(added[i]);
     }
     refresh();
   }

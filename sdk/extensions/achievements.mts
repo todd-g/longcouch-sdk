@@ -968,20 +968,27 @@ export function createCasualAchievementsPlugin(
         : 'final';
     const frame = resolveResultFrame(result, context);
 
-    // Update consecutive win streaks for the session.
+    // Update consecutive win streaks for the session while preserving winners insertion order.
     let winnerMask = 0;
-    if (Array.isArray(result.winners)) {
-      for (let i = 0; i < result.winners.length; i++) {
-        const w = result.winners[i]!;
+    const winners = Array.isArray(result.winners) ? result.winners : null;
+    if (winners !== null) {
+      for (let i = 0; i < winners.length; i++) {
+        const w = winners[i]!;
         if (isValidPort(w)) winnerMask |= 1 << w;
       }
     }
     for (const seat of winStreaks.keys()) {
       if ((winnerMask & (1 << seat)) === 0) winStreaks.set(seat, 0);
     }
-    for (let mask = winnerMask, seat = 0; mask !== 0; mask >>>= 1, seat++) {
-      if ((mask & 1) !== 0) {
-        winStreaks.set(seat, (winStreaks.get(seat) ?? 0) + 1);
+    if (winnerMask !== 0 && winners !== null) {
+      let appliedMask = 0;
+      for (let i = 0; i < winners.length; i++) {
+        const w = winners[i]!;
+        if (!isValidPort(w)) continue;
+        const bit = 1 << w;
+        if ((appliedMask & bit) !== 0) continue;
+        appliedMask |= bit;
+        winStreaks.set(w, (winStreaks.get(w) ?? 0) + 1);
       }
     }
 

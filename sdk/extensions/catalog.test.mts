@@ -427,3 +427,29 @@ test('exportRoomSelection / applyRoomSelection sync host mods, ignore tampering,
   assert.equal(afterResetView.entries.find((e) => e.id === 'plugin.combo-banners')!.enabled, false);
   assert.equal(afterResetView.entries.find((e) => e.id === 'plugin.combo-banners')!.source, 'user');
 });
+
+test('applyRoomSelection checks Object.hasOwn immediately before reading each selection key', () => {
+  const guest = createExtensionCatalog(makeFixtureEntries());
+  const ctx = { game: 'synth-racer', romHash: SYNTH_ROM_A, role: 'guest' as const, matchRunning: false };
+  // Pollute Object.prototype for 'mod.turbo-lap' so if a getter deletes it from selections,
+  // reading rawSelections['mod.turbo-lap'] without Object.hasOwn would read inherited `true`!
+  Object.defineProperty(Object.prototype, 'mod.turbo-lap', { value: true, configurable: true });
+  try {
+    const selections: Record<string, unknown> = { 'mod.turbo-lap': false };
+    Object.defineProperty(selections, 'mod.aaa-delete-sibling', {
+      enumerable: true,
+      configurable: true,
+      get() {
+        delete selections['mod.turbo-lap'];
+        return false;
+      },
+    });
+    const res = guest.applyRoomSelection({ version: 1, selections });
+    assert.equal(res.ok, true);
+    assert.deepEqual(res.applied, []);
+    assert.deepEqual(res.ignored, ['mod.aaa-delete-sibling', 'mod.turbo-lap']);
+    assert.equal(guest.forGame(ctx).entries.find((e) => e.id === 'mod.turbo-lap')!.enabled, false);
+  } finally {
+    delete (Object.prototype as Record<string, unknown>)['mod.turbo-lap'];
+  }
+});

@@ -521,4 +521,46 @@ test('validCallSdp enforces v=0 header, unique audio/video media lines, and size
   assert.equal(validCallSdp('v=0\r\nm=audio 9\r\nm= 9\r\n'), false);
   assert.equal(validCallSdp('m=audio 9\r\n'), false);
   assert.equal(validCallSdp('v=0\r\nm=audio 9\r\n', 10), false);
+  // Bare \r, \u2028, \u2029 line terminators and control-char delimiters (NUL/tab) must be handled strictly.
+  assert.equal(validCallSdp('v=0\rm=audio 9\rm=application 9'), false);
+  assert.equal(validCallSdp('v=0\nm=audio 9\u2028m=application 9'), false);
+  assert.equal(validCallSdp('v=0\nm=audio 9\u2029m=application 9'), false);
+  assert.equal(validCallSdp('v=0\rm=audio 9\rm=audio 9'), false);
+  assert.equal(validCallSdp('v=0\nm=audio\0 9\n'), false);
+  assert.equal(validCallSdp('v=0\nm=audio\t9\n'), false);
+  assert.equal(validCallSdp('v=0\nm=audio 9\nm=video\0 9\n'), false);
+  assert.equal(validCallSdp('v=0\rm=audio 9\rm=video 9'), true);
+  assert.equal(validCallSdp('v=0\u2028m=audio 9\u2029m=video 9'), true);
+  assert.equal(validCallSdp('v=0\nm=audio'), true);
+});
+
+test('cameraControl quality callback does not skip surviving links when an earlier link closes mid-callback', () => {
+  const s1 = sender();
+  const s2 = sender();
+  const s3 = sender();
+  const camera = cameraControl({ getSettings: () => ({ height: 180 }), applyConstraints: async () => {} }, true);
+  const tiers1 = [];
+  const tiers2 = [];
+  const tiers3 = [];
+  let link1;
+  let link3;
+  link1 = camera.attach(s1, (tier) => {
+    tiers1.push(tier);
+    // Close link1 itself AND close link3 mid-callback: link2 must still be called, link3 must be skipped!
+    link1.close();
+    link3.close();
+  });
+  const link2 = camera.attach(s2, (tier) => {
+    tiers2.push(tier);
+  });
+  link3 = camera.attach(s3, (tier) => {
+    tiers3.push(tier);
+  });
+
+  // Drive local policy to tier 1 (3 sustained slow samples).
+  observe(camera, slow, 3);
+  assert.deepEqual(tiers1, [1]);
+  assert.deepEqual(tiers2, [1]);
+  assert.deepEqual(tiers3, []);
+  link2.close();
 });

@@ -235,3 +235,49 @@ test('cleanPictureAsks 1-ask tuple cache preserves immutability and rejects inva
   assert.equal(cleanPictureAsks([{ surface: 'mk64.results', show: 'video', who: 'leader' }]), null);
   assert.equal(cleanPictureAsks([{ surface: 'MK64.RESULTS', show: 'video' }]), null);
 });
+
+test('pixelHash ignores overridden .subarray(), subclassed Uint8Array, overridden length, and Proxies without leaking Wasm heap bytes', () => {
+  // Larger than Wasm 128 KiB chunk size so chunked hashing is exercised.
+  const size = 160_000;
+  const bytesA = new Uint8Array(size);
+  const bytesB = new Uint8Array(size);
+  for (let i = 0; i < size; i++) {
+    bytesA[i] = (i * 31 + 7) & 0xff;
+    bytesB[i] = (i * 17 + 131) & 0xff;
+  }
+  const refA = pixelHash(Array.from(bytesA));
+  const refB = pixelHash(Array.from(bytesB));
+  assert.notEqual(refA, refB);
+  // Prime Wasm heap with bytesA first.
+  assert.equal(pixelHash(bytesA), refA);
+
+  // Own overridden .subarray() returning empty array must NOT hash stale bytesA from Wasm memory!
+  const spoofedSubarray = new Uint8Array(bytesB);
+  spoofedSubarray.subarray = () => new Uint8Array(0);
+  assert.equal(pixelHash(spoofedSubarray), refB);
+
+  // Subclassed Uint8Array overriding .subarray() must still produce exact refB.
+  class ExoticUint8Array extends Uint8Array {
+    subarray() {
+      return new Uint8Array(0);
+    }
+  }
+  const exotic = new ExoticUint8Array(bytesB);
+  assert.equal(pixelHash(exotic), refB);
+
+  // Proxy wrapping a Uint8Array must fall back to scalar indexing and produce exact hash.
+  const small = new Uint8Array(512);
+  for (let i = 0; i < small.length; i++) small[i] = (i * 7 + 3) & 0xff;
+  const smallRef = pixelHash(Array.from(small));
+  const proxied = new Proxy(small, {
+    get(target, prop) {
+      return Reflect.get(target, prop, target);
+    },
+  });
+  assert.equal(pixelHash(proxied), smallRef);
+
+  // Overridden .length on a Uint8Array must not read past/mismatch actual length.
+  const shortLen = new Uint8Array(small);
+  Object.defineProperty(shortLen, 'length', { value: 64, configurable: true });
+  assert.equal(pixelHash(shortLen), pixelHash(Array.from(small.subarray(0, 64))));
+});

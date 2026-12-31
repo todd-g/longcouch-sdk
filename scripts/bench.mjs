@@ -2286,6 +2286,22 @@ const scenarios = {
     const clearTimer = (id) => {
       timers.delete(id);
     };
+    const flushTimers = (upToMs) => {
+      while (true) {
+        let dueId = 0;
+        let dueAt = upToMs + 1;
+        for (const [id, entry] of timers) {
+          if (entry.at <= upToMs && (entry.at < dueAt || (entry.at === dueAt && id < dueId))) {
+            dueAt = entry.at;
+            dueId = id;
+          }
+        }
+        if (dueId === 0) break;
+        const entry = timers.get(dueId);
+        timers.delete(dueId);
+        entry.fn();
+      }
+    };
 
     const pads = [0, 1, 2, 3].map((index) => ({
       index,
@@ -2339,6 +2355,7 @@ const scenarios = {
 
     for (let f = 1; f <= ticks; f++) {
       nowMs = f * 16;
+      flushTimers(nowMs);
       const isReplay = (f & 31) === 31;
       const mask = (f % 11 < 7 ? 1 : 0) | ((f >> 1) % 7 < 4 ? 2 : 0) | ((f >> 2) % 5 < 2 ? 4 : 0) | (f % 13 < 3 ? 8 : 0);
       bridge.update(mask, { isReplay, nowMs });
@@ -2363,6 +2380,9 @@ const scenarios = {
         bus.receive({ seq, frame: f, roundStart: 1, event }, seq <= 40 ? 'history' : 'live');
       }
     }
+    // Advance past remaining delayed pulses and watchdog timeouts so scheduled callbacks run deterministically.
+    nowMs += 500;
+    flushTimers(nowMs);
 
     const hs = haptics.stats();
     const bs = bridge.stats();
@@ -2514,21 +2534,55 @@ const scenarios = {
     const ctxA = { game: 'synth-racer', romHash: romA.toUpperCase(), role: 'host', matchRunning: false };
     const ctxB = { game: 'synth-racer', romHash: romB, role: 'guest', matchRunning: true };
 
+    const hashPatches = (acc, list) => {
+      acc = fnvInt(acc, list.length);
+      if (list.length > 0) {
+        const first = list[0];
+        const mid = list[list.length >> 1];
+        const last = list[list.length - 1];
+        acc = fnvInt(acc, first.address ^ (first.width << 24) ^ first.value);
+        acc = fnvInt(acc, mid.address ^ (mid.width << 24) ^ mid.value);
+        acc = fnvInt(acc, last.address ^ (last.width << 24) ^ last.value);
+      }
+      return acc;
+    };
+
     const iters = Math.round(1500 * scale);
     for (let i = 0; i < iters; i++) {
       const ctx = (i & 3) === 0 ? ctxB : ctxA;
       const view = host.forGame(ctx);
       h = fnvInt(h, view.entries.length ^ (view.activeCount << 6) ^ (view.syncModCount << 12));
+      if ((i & 15) === 0) {
+        for (let k = 0; k < view.entries.length; k++) {
+          const item = view.entries[k];
+          h = fnvStr(h, item.meta.id);
+          h = fnvInt(h, (item.enabled ? 1 : 0) | (item.locked ? 2 : 0) | (item.source === 'user' ? 4 : 0));
+        }
+      }
 
       const mods = host.activeModPacks(ctx);
       const ids = host.activeCheatIds(ctx);
       const bootPatches = host.activeRamPatches(ctx, 'boot');
       const framePatches = host.activeRamPatches(ctx, 'every-frame');
-      h = fnvInt(h, mods.length ^ (ids.length << 4) ^ (bootPatches.length << 8) ^ (framePatches.length << 16));
+      h = fnvInt(h, mods.length ^ (ids.length << 4));
+      if (ids.length > 0) {
+        h = fnvStr(h, ids[0]);
+        h = fnvStr(h, ids[ids.length - 1]);
+      }
+      h = hashPatches(h, bootPatches);
+      h = hashPatches(h, framePatches);
 
       const mergedDirect = modPacksMod.collectRamPatches(validatedPacks, (i & 1) === 0 ? 'boot' : 'every-frame');
       const directIds = modPacksMod.activeCheatIds(validatedPacks);
-      h = fnvInt(h, mergedDirect.length ^ (directIds.length << 8));
+      h = hashPatches(h, mergedDirect);
+      h = fnvInt(h, directIds.length);
+      if ((i & 31) === 0) {
+        for (let k = 0; k < directIds.length; k++) h = fnvStr(h, directIds[k]);
+        for (let k = 0; k < mergedDirect.length; k++) {
+          const p = mergedDirect[k];
+          h = fnvInt(h, p.address ^ (p.width << 24) ^ p.value);
+        }
+      }
 
       if ((i & 7) === 0) {
         const targetId = validatedPacks[i % validatedPacks.length].meta.id;
@@ -2537,10 +2591,14 @@ const scenarios = {
         const snap = host.exportRoomSelection();
         const applied = guest.applyRoomSelection(snap);
         h = fnvInt(h, applied.applied.length ^ (applied.ignored.length << 8));
+        for (let k = 0; k < applied.applied.length; k++) h = fnvStr(h, applied.applied[k]);
+        const guestIds = guest.activeCheatIds(ctxA);
+        for (let k = 0; k < guestIds.length; k++) h = fnvStr(h, guestIds[k]);
+        h = hashPatches(h, guest.activeRamPatches(ctxA, 'boot'));
       }
       if ((i & 63) === 63) {
         const valid = modPacksMod.validateModPack(rawPacks[i % rawPacks.length]);
-        h = fnvInt(h, valid.patches.length ^ valid.patches[0].address);
+        h = hashPatches(h, valid.patches);
       }
     }
     return { hash: h.toString(16) };

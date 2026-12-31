@@ -102,13 +102,15 @@ const SEAT_ENTRY_HEADS = [
   '{"seat":3,"frame":',
 ] as const;
 
-let scanPos = 0;
+interface ScanCursor {
+  p: number;
+}
 
-function scanUint(s: string, len: number): number {
-  let p = scanPos;
+function scanUint(s: string, len: number, cur: ScanCursor): number {
+  let p = cur.p;
   const c = s.charCodeAt(p);
   if (c === 48) {
-    scanPos = p + 1;
+    cur.p = p + 1;
     return 0;
   }
   if (c < 49 || c > 57) return -1;
@@ -121,12 +123,12 @@ function scanUint(s: string, len: number): number {
     if (v > MAX_SAFE_INT) return -1;
     p++;
   }
-  scanPos = p;
+  cur.p = p;
   return v;
 }
 
-function scanAxis(s: string, len: number): number {
-  let p = scanPos;
+function scanAxis(s: string, len: number, cur: ScanCursor): number {
+  let p = cur.p;
   let c = s.charCodeAt(p);
   if (c === 45 /* '-' */) {
     p++;
@@ -141,11 +143,11 @@ function scanAxis(s: string, len: number): number {
       if (v > 32768) return BAD_AXIS;
       p++;
     }
-    scanPos = p;
+    cur.p = p;
     return -v;
   }
   if (c === 48) {
-    scanPos = p + 1;
+    cur.p = p + 1;
     return 0;
   }
   if (c < 49 || c > 57) return BAD_AXIS;
@@ -158,35 +160,36 @@ function scanAxis(s: string, len: number): number {
     if (v > 32767) return BAD_AXIS;
     p++;
   }
-  scanPos = p;
+  cur.p = p;
   return v;
 }
 
-function scanNeutralSource(s: string, p: number): InputSource | null {
+function scanNeutralSource(s: string, cur: ScanCursor): InputSource | null {
+  const p = cur.p;
   if (!s.startsWith('neutral-', p)) return null;
   const p8 = p + 8;
   if (s.startsWith('timeout"}', p8)) {
-    scanPos = p8 + 9;
+    cur.p = p8 + 9;
     return 'neutral-timeout';
   }
   if (s.startsWith('missing"}', p8)) {
-    scanPos = p8 + 9;
+    cur.p = p8 + 9;
     return 'neutral-missing';
   }
   if (s.startsWith('invalid"}', p8)) {
-    scanPos = p8 + 9;
+    cur.p = p8 + 9;
     return 'neutral-invalid';
   }
   if (s.startsWith('disabled"}', p8)) {
-    scanPos = p8 + 10;
+    cur.p = p8 + 10;
     return 'neutral-disabled';
   }
   if (s.startsWith('crashed"}', p8)) {
-    scanPos = p8 + 9;
+    cur.p = p8 + 9;
     return 'neutral-crashed';
   }
   if (s.startsWith('unassigned"}', p8)) {
-    scanPos = p8 + 12;
+    cur.p = p8 + 12;
     return 'neutral-unassigned';
   }
   return null;
@@ -200,7 +203,7 @@ function scanNeutralSource(s: string, p: number): InputSource | null {
 function parseTapeFast(json: string, controls: ControlLimits): BotInputTape | null {
   const len = json.length;
   if (!json.startsWith('{"version":1,"tracks":[')) return null;
-  scanPos = 23;
+  const cur: ScanCursor = { p: 23 };
   const buttonMask = controls.buttonMask;
   const stickMin = controls.stickMin;
   const stickMax = controls.stickMax;
@@ -212,86 +215,86 @@ function parseTapeFast(json: string, controls: ControlLimits): BotInputTape | nu
   let sorted = true;
   const tracks: SeatInputTrack[] = [];
 
-  if (scanPos < len && json.charCodeAt(scanPos) !== 93 /* ']' */) {
+  if (cur.p < len && json.charCodeAt(cur.p) !== 93 /* ']' */) {
     while (true) {
-      if (!json.startsWith('{"seat":', scanPos)) return null;
-      scanPos += 8;
-      const seatCode = json.charCodeAt(scanPos++) - 48;
+      if (!json.startsWith('{"seat":', cur.p)) return null;
+      cur.p += 8;
+      const seatCode = json.charCodeAt(cur.p++) - 48;
       if (seatCode < 0 || seatCode > 3 || (seenSeatMask & (1 << seatCode)) !== 0) return null;
       const seat = seatCode as Slot;
       seenSeatMask |= 1 << seat;
       if (seat < prevSeat) sorted = false;
       prevSeat = seat;
 
-      if (!json.startsWith(',"firstFrame":', scanPos)) return null;
-      scanPos += 14;
-      const firstFrame = scanUint(json, len);
-      if (firstFrame < 0 || !json.startsWith(',"lastFrame":', scanPos)) return null;
-      scanPos += 13;
-      const lastFrame = scanUint(json, len);
-      if (lastFrame < firstFrame || !json.startsWith(',"changes":[', scanPos)) return null;
-      scanPos += 12;
-      if (scanPos >= len || json.charCodeAt(scanPos) === 93) return null;
+      if (!json.startsWith(',"firstFrame":', cur.p)) return null;
+      cur.p += 14;
+      const firstFrame = scanUint(json, len, cur);
+      if (firstFrame < 0 || !json.startsWith(',"lastFrame":', cur.p)) return null;
+      cur.p += 13;
+      const lastFrame = scanUint(json, len, cur);
+      if (lastFrame < firstFrame || !json.startsWith(',"changes":[', cur.p)) return null;
+      cur.p += 12;
+      if (cur.p >= len || json.charCodeAt(cur.p) === 93) return null;
 
       const changes: RecordedInput[] = [];
       let prevFrame = -1;
       const entryHead = SEAT_ENTRY_HEADS[seat];
 
       while (true) {
-        if (!json.startsWith(entryHead, scanPos)) return null;
-        scanPos += 18;
-        const frame = scanUint(json, len);
+        if (!json.startsWith(entryHead, cur.p)) return null;
+        cur.p += 18;
+        const frame = scanUint(json, len, cur);
         if (frame <= prevFrame || frame < firstFrame || frame > lastFrame) return null;
         if (changes.length === 0 && frame !== firstFrame) return null;
-        if (!json.startsWith(',"generation":', scanPos)) return null;
-        scanPos += 14;
-        const generation = scanUint(json, len);
-        if (generation < 0 || !json.startsWith(',"pad":{"buttons":', scanPos)) return null;
-        scanPos += 18;
-        const buttons = scanUint(json, len);
+        if (!json.startsWith(',"generation":', cur.p)) return null;
+        cur.p += 14;
+        const generation = scanUint(json, len, cur);
+        if (generation < 0 || !json.startsWith(',"pad":{"buttons":', cur.p)) return null;
+        cur.p += 18;
+        const buttons = scanUint(json, len, cur);
         if (buttons < 0 || buttons > 0xffffffff || ((buttons & buttonMask) >>> 0) !== (buttons >>> 0)) return null;
-        if (!json.startsWith(',"lx":', scanPos)) return null;
-        scanPos += 6;
-        const lx = scanAxis(json, len);
+        if (!json.startsWith(',"lx":', cur.p)) return null;
+        cur.p += 6;
+        const lx = scanAxis(json, len, cur);
         if (lx < stickMin || lx > stickMax) return null;
 
         let ly = 0;
         let cx = 0;
         let cy = 0;
-        if (json.startsWith(',"ly":0,"cx":0,"cy":0},"source":"', scanPos)) {
-          scanPos += 33;
+        if (json.startsWith(',"ly":0,"cx":0,"cy":0},"source":"', cur.p)) {
+          cur.p += 33;
         } else {
-          if (!json.startsWith(',"ly":', scanPos)) return null;
-          scanPos += 6;
-          ly = scanAxis(json, len);
+          if (!json.startsWith(',"ly":', cur.p)) return null;
+          cur.p += 6;
+          ly = scanAxis(json, len, cur);
           if (ly < stickMin || ly > stickMax) return null;
-          if (json.startsWith(',"cx":0,"cy":0},"source":"', scanPos)) {
-            scanPos += 26;
+          if (json.startsWith(',"cx":0,"cy":0},"source":"', cur.p)) {
+            cur.p += 26;
           } else {
-            if (!json.startsWith(',"cx":', scanPos)) return null;
-            scanPos += 6;
-            cx = scanAxis(json, len);
+            if (!json.startsWith(',"cx":', cur.p)) return null;
+            cur.p += 6;
+            cx = scanAxis(json, len, cur);
             if (cx < cStickMin || cx > cStickMax) return null;
-            if (json.startsWith(',"cy":0},"source":"', scanPos)) {
-              scanPos += 19;
+            if (json.startsWith(',"cy":0},"source":"', cur.p)) {
+              cur.p += 19;
             } else {
-              if (!json.startsWith(',"cy":', scanPos)) return null;
-              scanPos += 6;
-              cy = scanAxis(json, len);
+              if (!json.startsWith(',"cy":', cur.p)) return null;
+              cur.p += 6;
+              cy = scanAxis(json, len, cur);
               if (cy < cStickMin || cy > cStickMax) return null;
-              if (!json.startsWith('},"source":"', scanPos)) return null;
-              scanPos += 12;
+              if (!json.startsWith('},"source":"', cur.p)) return null;
+              cur.p += 12;
             }
           }
         }
 
         let source: InputSource;
-        if (json.startsWith('bot"}', scanPos)) {
+        if (json.startsWith('bot"}', cur.p)) {
           source = 'bot';
-          scanPos += 5;
+          cur.p += 5;
         } else {
           if (buttons !== 0 || lx !== 0 || ly !== 0 || cx !== 0 || cy !== 0) return null;
-          const neutralSource = scanNeutralSource(json, scanPos);
+          const neutralSource = scanNeutralSource(json, cur);
           if (neutralSource === null) return null;
           source = neutralSource;
         }
@@ -300,18 +303,18 @@ function parseTapeFast(json: string, controls: ControlLimits): BotInputTape | nu
         prevFrame = frame;
         changes.push(Object.freeze({ seat, frame, generation, pad, source }));
 
-        const sep = json.charCodeAt(scanPos++);
+        const sep = json.charCodeAt(cur.p++);
         if (sep === 44 /* ',' */) continue;
         if (sep === 93 /* ']' */) break;
         return null;
       }
 
-      if (json.charCodeAt(scanPos++) !== 125 /* '}' */) return null;
+      if (json.charCodeAt(cur.p++) !== 125 /* '}' */) return null;
       tracks.push(Object.freeze({ seat, firstFrame, lastFrame, changes: Object.freeze(changes) }));
 
-      const tsep = json.charCodeAt(scanPos);
+      const tsep = json.charCodeAt(cur.p);
       if (tsep === 44 /* ',' */) {
-        scanPos += 1;
+        cur.p += 1;
         continue;
       }
       if (tsep === 93 /* ']' */) break;
@@ -319,7 +322,7 @@ function parseTapeFast(json: string, controls: ControlLimits): BotInputTape | nu
     }
   }
 
-  if (scanPos + 2 !== len || json.charCodeAt(scanPos) !== 93 || json.charCodeAt(scanPos + 1) !== 125) return null;
+  if (cur.p + 2 !== len || json.charCodeAt(cur.p) !== 93 || json.charCodeAt(cur.p + 1) !== 125) return null;
   if (!sorted) tracks.sort((a, b) => a.seat - b.seat);
   return Object.freeze({ version: PROTOCOL_VERSION, tracks: Object.freeze(tracks) });
 }
@@ -330,11 +333,6 @@ function validateParsedPad(raw: unknown, controls: ControlLimits): Readonly<PadI
     throw new RangeError('Invalid recorded pad: pad must be a plain object');
   }
   const rec = raw as Record<string, unknown>;
-  const buttons = rec.buttons;
-  const lx = rec.lx;
-  const ly = rec.ly;
-  const cx = rec.cx;
-  const cy = rec.cy;
   let keyCount = 0;
   for (const k in rec) {
     if (Object.hasOwn(rec, k)) keyCount++;
@@ -349,6 +347,11 @@ function validateParsedPad(raw: unknown, controls: ControlLimits): Readonly<PadI
   ) {
     throw new RangeError('Invalid recorded pad: pad must contain exactly buttons, lx, ly, cx, cy');
   }
+  const buttons = rec.buttons;
+  const lx = rec.lx;
+  const ly = rec.ly;
+  const cx = rec.cx;
+  const cy = rec.cy;
   if (
     typeof buttons !== 'number' ||
     typeof lx !== 'number' ||
@@ -400,37 +403,43 @@ export function parseTape(json: string, controls: ControlLimits = TAPE_LIMITS): 
   if (typeof raw !== 'object' || raw === null || Array.isArray(raw)) {
     throw new TypeError('Tape must be an object');
   }
-  if (!('version' in raw) || raw.version !== PROTOCOL_VERSION || !('tracks' in raw) || !Array.isArray(raw.tracks)) {
+  if (
+    !Object.hasOwn(raw, 'version') ||
+    (raw as Record<string, unknown>).version !== PROTOCOL_VERSION ||
+    !Object.hasOwn(raw, 'tracks') ||
+    !Array.isArray((raw as Record<string, unknown>).tracks)
+  ) {
     throw new TypeError('Unsupported tape version or missing tracks');
   }
   let seenSeatMask = 0;
   const tracks: SeatInputTrack[] = [];
-  const rawTracks: readonly unknown[] = raw.tracks;
+  const rawTracks: readonly unknown[] = (raw as Record<string, unknown>).tracks as readonly unknown[];
   for (let ti = 0; ti < rawTracks.length; ti++) {
     const t = rawTracks[ti];
     if (typeof t !== 'object' || t === null || Array.isArray(t)) {
       throw new TypeError('Track must be an object');
     }
-    if (!('seat' in t) || !isSlot(t.seat) || (seenSeatMask & (1 << t.seat)) !== 0) {
+    const tRec = t as Record<string, unknown>;
+    if (!Object.hasOwn(tRec, 'seat') || !isSlot(tRec.seat) || (seenSeatMask & (1 << tRec.seat)) !== 0) {
       throw new RangeError('Invalid or duplicate track seat');
     }
-    const seat = t.seat;
+    const seat = tRec.seat;
     seenSeatMask |= 1 << seat;
     if (
-      !('firstFrame' in t) ||
-      !('lastFrame' in t) ||
-      !isFrameIndex(t.firstFrame) ||
-      !isFrameIndex(t.lastFrame) ||
-      t.lastFrame < t.firstFrame
+      !Object.hasOwn(tRec, 'firstFrame') ||
+      !Object.hasOwn(tRec, 'lastFrame') ||
+      !isFrameIndex(tRec.firstFrame) ||
+      !isFrameIndex(tRec.lastFrame) ||
+      tRec.lastFrame < tRec.firstFrame
     ) {
       throw new RangeError('Invalid track frame bounds');
     }
-    const firstFrame = t.firstFrame;
-    const lastFrame = t.lastFrame;
-    if (!('changes' in t) || !Array.isArray(t.changes) || t.changes.length === 0) {
+    const firstFrame = tRec.firstFrame;
+    const lastFrame = tRec.lastFrame;
+    if (!Object.hasOwn(tRec, 'changes') || !Array.isArray(tRec.changes) || tRec.changes.length === 0) {
       throw new RangeError('Track changes must be a non-empty array');
     }
-    const rawChanges: readonly unknown[] = t.changes;
+    const rawChanges: readonly unknown[] = tRec.changes;
     const changes = new Array<RecordedInput>(rawChanges.length);
     let prevFrame = -1;
     for (let ci = 0; ci < rawChanges.length; ci++) {
@@ -439,8 +448,8 @@ export function parseTape(json: string, controls: ControlLimits = TAPE_LIMITS): 
         throw new TypeError('Change entry must be an object');
       }
       const rec = c as Record<string, unknown>;
-      if (rec.seat !== seat) throw new RangeError('Change seat mismatch');
-      const frame = rec.frame;
+      if (!Object.hasOwn(rec, 'seat') || rec.seat !== seat) throw new RangeError('Change seat mismatch');
+      const frame = Object.hasOwn(rec, 'frame') ? rec.frame : undefined;
       if (
         typeof frame !== 'number' ||
         frame <= prevFrame ||
@@ -450,7 +459,7 @@ export function parseTape(json: string, controls: ControlLimits = TAPE_LIMITS): 
       ) {
         throw new RangeError('Change frames must be strictly increasing within track bounds');
       }
-      const generation = rec.generation;
+      const generation = Object.hasOwn(rec, 'generation') ? rec.generation : undefined;
       if (
         typeof generation !== 'number' ||
         generation < 0 ||
@@ -458,7 +467,7 @@ export function parseTape(json: string, controls: ControlLimits = TAPE_LIMITS): 
       ) {
         throw new RangeError('Invalid change generation');
       }
-      const source = rec.source;
+      const source = Object.hasOwn(rec, 'source') ? rec.source : undefined;
       if (typeof source !== 'string' || (source !== 'bot' && !isInputSource(source))) {
         throw new RangeError('Invalid change source');
       }

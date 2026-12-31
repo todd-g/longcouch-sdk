@@ -207,7 +207,6 @@ interface MutableSeatState {
   botMode: BotMode | null;
   playerViewOnly: boolean | null;
   pending: PendingDecision | null;
-  pendingPool: PendingDecision | null;
   consecutiveTimeouts: number;
   consecutiveInvalid: number;
   disabledReason: string | null;
@@ -300,7 +299,6 @@ export function createBotControllerProvider(options: BotProviderOptions = {}): B
       botMode: null,
       playerViewOnly: null,
       pending: null,
-      pendingPool: null,
       consecutiveTimeouts: 0,
       consecutiveInvalid: 0,
       disabledReason: null,
@@ -347,9 +345,6 @@ export function createBotControllerProvider(options: BotProviderOptions = {}): B
       const generation = state.generation;
       const accepted = pending.accepted;
       state.pending = null;
-      pending.accepted = null;
-      pending.rejectedReason = null;
-      state.pendingPool = pending;
       state.consecutiveTimeouts = 0;
       state.consecutiveInvalid = 0;
       state.stats.accepted += 1;
@@ -375,9 +370,6 @@ export function createBotControllerProvider(options: BotProviderOptions = {}): B
     const pendingAccepted = pending.accepted;
     const pendingRejectedReason = pending.rejectedReason;
     state.pending = null;
-    pending.accepted = null;
-    pending.rejectedReason = null;
-    state.pendingPool = pending;
     notifyWaiters(state);
 
     if (pendingTargetFrame < targetFrame) {
@@ -429,19 +421,21 @@ export function createBotControllerProvider(options: BotProviderOptions = {}): B
 
     if (pendingRejectedReason !== null) {
       state.consecutiveInvalid += 1;
+      const decision = commitDecision(seat, targetFrame, NEUTRAL_PAD, 'neutral-invalid', generation);
       if (state.consecutiveInvalid >= state.maxConsecutiveInvalid) {
         void transitionUnavailable(state, 'disabled', 'invalid-reply-limit');
       }
-      return commitDecision(seat, targetFrame, NEUTRAL_PAD, 'neutral-invalid', generation);
+      return decision;
     }
 
     state.stats.timeouts += 1;
     state.consecutiveTimeouts += 1;
     recordTimedOutFrame(state, targetFrame);
+    const decision = commitDecision(seat, targetFrame, NEUTRAL_PAD, 'neutral-timeout', generation);
     if (state.consecutiveTimeouts >= state.maxConsecutiveTimeouts) {
       void transitionUnavailable(state, 'disabled', 'timeout-limit');
     }
-    return commitDecision(seat, targetFrame, NEUTRAL_PAD, 'neutral-timeout', generation);
+    return decision;
   }
 
   function collectSeat(seat: Slot, state: MutableSeatState, targetFrame: number): FrameDecision {
@@ -592,7 +586,17 @@ export function createBotControllerProvider(options: BotProviderOptions = {}): B
       return;
     }
 
-    if (clock() > pending.deadlineAt) {
+    const now = clock();
+    if (
+      closed ||
+      state.endpoint !== boundEndpoint ||
+      state.generation !== boundGeneration ||
+      state.status !== 'active' ||
+      state.pending !== pending
+    ) {
+      return;
+    }
+    if (now > pending.deadlineAt) {
       state.stats.lateReplies += 1;
       pending.late = true;
       notifyWaiters(state);
@@ -600,6 +604,15 @@ export function createBotControllerProvider(options: BotProviderOptions = {}): B
     }
 
     const padValidation = validatePadInput(parsed.rawPad, state.controls);
+    if (
+      closed ||
+      state.endpoint !== boundEndpoint ||
+      state.generation !== boundGeneration ||
+      state.status !== 'active' ||
+      state.pending !== pending
+    ) {
+      return;
+    }
     if (!padValidation.ok) {
       state.stats.invalidPads += 1;
       pending.rejectedReason = padValidation.reason;
@@ -635,8 +648,9 @@ export function createBotControllerProvider(options: BotProviderOptions = {}): B
     assignSeat(seat: Slot, config: SeatBotConfig) {
       if (closed) throw new Error('Bot controller provider is closed');
       const state = requireSeat(seat);
-      if (!isValidSchemaName(config.observationSchema)) {
-        throw new RangeError(`Invalid observationSchema: ${String(config.observationSchema)}`);
+      const observationSchema = config.observationSchema;
+      if (!isValidSchemaName(observationSchema)) {
+        throw new RangeError(`Invalid observationSchema: ${String(observationSchema)}`);
       }
       const view = config.view ?? 'player';
       if (!isObservationView(view)) throw new RangeError(`Invalid view: ${String(view)}`);
@@ -652,13 +666,14 @@ export function createBotControllerProvider(options: BotProviderOptions = {}): B
       if (
         typeof endpointCandidate !== 'object' ||
         endpointCandidate === null ||
-        typeof config.endpoint.postMessage !== 'function' ||
-        typeof config.endpoint.onMessage !== 'function' ||
-        typeof config.endpoint.terminate !== 'function'
+        typeof (endpointCandidate as BotEndpoint).postMessage !== 'function' ||
+        typeof (endpointCandidate as BotEndpoint).onMessage !== 'function' ||
+        typeof (endpointCandidate as BotEndpoint).terminate !== 'function'
       ) {
         throw new TypeError('endpoint must implement postMessage, onMessage and terminate');
       }
-      const boundSeat = boundEndpoints.get(config.endpoint);
+      const boundEndpoint = endpointCandidate as BotEndpoint;
+      const boundSeat = boundEndpoints.get(boundEndpoint);
       if (boundSeat !== undefined) {
         throw new Error(`Bot endpoint is already driving seat ${boundSeat}; give each seat its own endpoint`);
       }
@@ -668,13 +683,12 @@ export function createBotControllerProvider(options: BotProviderOptions = {}): B
 
       state.generation += 1;
       const boundGeneration = state.generation;
-      const boundEndpoint = config.endpoint;
 
       state.status = 'active';
       state.endpoint = boundEndpoint;
       boundEndpoints.set(boundEndpoint, seat);
       state.controls = controlsValidation.value;
-      state.observationSchema = config.observationSchema;
+      state.observationSchema = observationSchema;
       state.view = view;
       state.deadlineMs = deadlineMs;
       state.maxConsecutiveTimeouts = maxTimeouts;
@@ -749,7 +763,17 @@ export function createBotControllerProvider(options: BotProviderOptions = {}): B
                   return;
                 }
                 if (rawPad !== UNMATCHED_BOT_INPUT) {
-                  if (clock() > pending.deadlineAt) {
+                  const now = clock();
+                  if (
+                    closed ||
+                    state.endpoint !== boundEndpoint ||
+                    state.generation !== boundGeneration ||
+                    state.status !== 'active' ||
+                    state.pending !== pending
+                  ) {
+                    return;
+                  }
+                  if (now > pending.deadlineAt) {
                     state.stats.lateReplies += 1;
                     pending.late = true;
                     notifyWaiters(state);
@@ -757,11 +781,29 @@ export function createBotControllerProvider(options: BotProviderOptions = {}): B
                   }
                   const fastPad = validatePadDirect(rawPad, state.controls);
                   if (fastPad !== null) {
+                    if (
+                      closed ||
+                      state.endpoint !== boundEndpoint ||
+                      state.generation !== boundGeneration ||
+                      state.status !== 'active' ||
+                      state.pending !== pending
+                    ) {
+                      return;
+                    }
                     pending.accepted = fastPad;
                     notifyWaiters(state);
                     return;
                   }
                   const padValidation = validatePadInput(rawPad, state.controls);
+                  if (
+                    closed ||
+                    state.endpoint !== boundEndpoint ||
+                    state.generation !== boundGeneration ||
+                    state.status !== 'active' ||
+                    state.pending !== pending
+                  ) {
+                    return;
+                  }
                   if (!padValidation.ok) {
                     state.stats.invalidPads += 1;
                     pending.rejectedReason = padValidation.reason;
@@ -824,7 +866,7 @@ export function createBotControllerProvider(options: BotProviderOptions = {}): B
           seat,
           generation: boundGeneration,
           controls: state.controls,
-          observationSchema: config.observationSchema,
+          observationSchema,
           view,
         });
       } catch {
@@ -880,16 +922,18 @@ export function createBotControllerProvider(options: BotProviderOptions = {}): B
         return { ok: false, seat, reason: 'pending-exists' };
       }
 
+      const rawObservation = request.observation;
+      const expectedSchema = state.observationSchema;
       let obs =
-        state.observationSchema !== null
-          ? validateObservationDirect(request.observation, state.observationSchema, state.view, bounds)
+        expectedSchema !== null
+          ? validateObservationDirect(rawObservation, expectedSchema, state.view, bounds)
           : null;
       if (obs === null) {
-        const validated = validateObservation(request.observation, bounds);
+        const validated = validateObservation(rawObservation, bounds);
         if (!validated.ok) {
           return { ok: false, seat, reason: 'invalid-observation', detail: validated.reason };
         }
-        if (validated.value.schema !== state.observationSchema) {
+        if (validated.value.schema !== expectedSchema) {
           return { ok: false, seat, reason: 'schema-mismatch' };
         }
         if (validated.value.view !== state.view) {
@@ -904,31 +948,18 @@ export function createBotControllerProvider(options: BotProviderOptions = {}): B
       const sentAt = clock();
       const deadlineAt = sentAt + deadlineMs;
       const boundGeneration = state.generation;
-      // A synchronous endpoint can reassign this seat while its reply is being decoded.
-      // detachEndpoint drops state.pending without returning it to pendingPool so an old
-      // callback's decision always stays separate from the next generation's dispatch.
-      const pooled = state.pendingPool;
-      if (pooled !== null) {
-        state.pendingPool = null;
-        pooled.sourceFrame = sourceFrame;
-        pooled.targetFrame = targetFrame;
-        pooled.sentAt = sentAt;
-        pooled.deadlineAt = deadlineAt;
-        pooled.accepted = null;
-        pooled.rejectedReason = null;
-        pooled.late = false;
-        state.pending = pooled;
-      } else {
-        state.pending = {
-          sourceFrame,
-          targetFrame,
-          sentAt,
-          deadlineAt,
-          accepted: null,
-          rejectedReason: null,
-          late: false,
-        };
-      }
+      // Allocate a fresh pending decision object per dispatch so a reentrant or
+      // superseded callback holding a prior PendingDecision reference can never
+      // mutate a later dispatch's decision (LLP 0010 D1).
+      state.pending = {
+        sourceFrame,
+        targetFrame,
+        sentAt,
+        deadlineAt,
+        accepted: null,
+        rejectedReason: null,
+        late: false,
+      };
       state.stats.dispatched += 1;
 
       try {
@@ -965,7 +996,10 @@ export function createBotControllerProvider(options: BotProviderOptions = {}): B
 
     collect(seat: Slot, targetFrame: number): FrameDecision {
       const state = requireSeat(seat);
-      if (!((targetFrame | 0) === targetFrame ? targetFrame >= 0 : isFrameIndex(targetFrame))) {
+      if (
+        typeof targetFrame !== 'number' ||
+        !((targetFrame | 0) === targetFrame ? targetFrame >= 0 : isFrameIndex(targetFrame))
+      ) {
         throw new RangeError(`Invalid targetFrame: ${String(targetFrame)}`);
       }
       return collectSeat(seat, state, targetFrame);
@@ -981,11 +1015,30 @@ export function createBotControllerProvider(options: BotProviderOptions = {}): B
           const s1 = seats[1];
           const s2 = seats[2];
           const s3 = seats[3];
+          const p0 = s0.pending;
+          const p1 = s1.pending;
+          const p2 = s2.pending;
+          const p3 = s3.pending;
+          // Only take the unrolled 4-seat fast path when every seat already has an
+          // accepted decision for targetFrame, so no bot.stop / transitionUnavailable
+          // callback can execute synchronously mid-loop and mutate another seat.
           if (
             s0.status === 'active' &&
             s1.status === 'active' &&
             s2.status === 'active' &&
             s3.status === 'active' &&
+            p0 !== null &&
+            p0.targetFrame === targetFrame &&
+            p0.accepted !== null &&
+            p1 !== null &&
+            p1.targetFrame === targetFrame &&
+            p1.accepted !== null &&
+            p2 !== null &&
+            p2.targetFrame === targetFrame &&
+            p2.accepted !== null &&
+            p3 !== null &&
+            p3.targetFrame === targetFrame &&
+            p3.accepted !== null &&
             !internalRecorder.hasTrusted(0, targetFrame) &&
             !internalRecorder.hasTrusted(1, targetFrame) &&
             !internalRecorder.hasTrusted(2, targetFrame) &&

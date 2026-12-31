@@ -591,6 +591,10 @@ export function createExtensionCatalog(entries: readonly CatalogEntryInput[]): E
 
     for (let i = 0; i < keys.length; i++) {
       const id = keys[i]!;
+      if (!Object.hasOwn(rawSelections, id)) {
+        ignored.push(id);
+        continue;
+      }
       const val: unknown = rawSelections[id];
       const entry = entriesById.get(id);
       if (

@@ -439,18 +439,36 @@ function getWasmFnvKernel(): WasmFnvKernel | null {
   return wasmFnvKernel;
 }
 
-function hashByteViewWasm(data: Uint8Array | Uint8ClampedArray, kernel: WasmFnvKernel): string {
+const typedArrayProto = Object.getPrototypeOf(Uint8Array.prototype) as object;
+const taBufferGet = Object.getOwnPropertyDescriptor(typedArrayProto, 'buffer')?.get as
+  | ((this: ArrayBufferView) => ArrayBufferLike)
+  | undefined;
+const taByteOffsetGet = Object.getOwnPropertyDescriptor(typedArrayProto, 'byteOffset')?.get as
+  | ((this: ArrayBufferView) => number)
+  | undefined;
+const taByteLengthGet = Object.getOwnPropertyDescriptor(typedArrayProto, 'byteLength')?.get as
+  | ((this: ArrayBufferView) => number)
+  | undefined;
+
+function hashByteViewWasm(data: Uint8Array | Uint8ClampedArray, kernel: WasmFnvKernel): string | null {
+  if (!ArrayBuffer.isView(data) || !taBufferGet || !taByteOffsetGet || !taByteLengthGet) return null;
+  const proto = Object.getPrototypeOf(data);
+  if (proto !== Uint8Array.prototype && proto !== Uint8ClampedArray.prototype) return null;
+  const byteLength = taByteLengthGet.call(data);
   const len = data.length;
+  if (len !== byteLength) return null;
+  const buf = taBufferGet.call(data);
+  const byteOffset = taByteOffsetGet.call(data);
   const { mem, hashChunk, dataOffset, chunkSize } = kernel;
   if (len <= chunkSize) {
-    mem.set(data, dataOffset);
+    mem.set(new Uint8Array(buf, byteOffset, len), dataOffset);
     return (hashChunk(FNV_OFFSET_BASIS | 0, len) >>> 0).toString(16).padStart(8, '0');
   }
   let h = FNV_OFFSET_BASIS | 0;
   for (let off = 0; off < len; off += chunkSize) {
-    const end = off + chunkSize < len ? off + chunkSize : len;
-    mem.set(data.subarray(off, end), dataOffset);
-    h = hashChunk(h, end - off);
+    const chunkLen = off + chunkSize < len ? chunkSize : len - off;
+    mem.set(new Uint8Array(buf, byteOffset + off, chunkLen), dataOffset);
+    h = hashChunk(h, chunkLen);
   }
   return (h >>> 0).toString(16).padStart(8, '0');
 }
@@ -461,7 +479,10 @@ function hashByteViewWasm(data: Uint8Array | Uint8ClampedArray, kernel: WasmFnvK
 function hashUint8Array(data: Uint8Array): string {
   if (data.length >= WASM_MIN_LEN) {
     const kernel = getWasmFnvKernel();
-    if (kernel !== null) return hashByteViewWasm(data, kernel);
+    if (kernel !== null) {
+      const hashed = hashByteViewWasm(data, kernel);
+      if (hashed !== null) return hashed;
+    }
   }
   let h = FNV_OFFSET_BASIS | 0;
   const len = data.length;
@@ -484,7 +505,10 @@ function hashUint8Array(data: Uint8Array): string {
 function hashUint8ClampedArray(data: Uint8ClampedArray): string {
   if (data.length >= WASM_MIN_LEN) {
     const kernel = getWasmFnvKernel();
-    if (kernel !== null) return hashByteViewWasm(data, kernel);
+    if (kernel !== null) {
+      const hashed = hashByteViewWasm(data, kernel);
+      if (hashed !== null) return hashed;
+    }
   }
   let h = FNV_OFFSET_BASIS | 0;
   const len = data.length;
@@ -521,8 +545,10 @@ function hashArrayLike(data: ArrayLike<number>): string {
 
 /** A texture's name: FNV-1a over its RGBA8 bytes. The same on every device, for the same game. */
 export function pixelHash(data: ArrayLike<number>): string {
-  if (data instanceof Uint8Array) return hashUint8Array(data);
-  if (data instanceof Uint8ClampedArray) return hashUint8ClampedArray(data);
+  if (ArrayBuffer.isView(data)) {
+    if (data instanceof Uint8Array) return hashUint8Array(data);
+    if (data instanceof Uint8ClampedArray) return hashUint8ClampedArray(data);
+  }
   return hashArrayLike(data);
 }
 

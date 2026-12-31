@@ -581,3 +581,47 @@ test('distribution handles NaN fallback and large inputs, sanitize ignores inher
   cmp.record(1, bigFrame + 1, 'r', true);
   assert.deepEqual(cmp.counts, { compared: 3, mismatches: 1, fullChecks: 1, fullMismatch: 0, firstMismatch: 64 });
 });
+
+test('valid() and sanitize() reject malformed objects without throwing; comparisons supports string sides; detached methods work', async () => {
+  const { valid } = await import('./seats.mjs');
+  const { comparisons } = await import('./metrics.mjs');
+
+  // Bitwise coercion guards: malformed JSON objects with null toString must return false, never throw.
+  assert.equal(valid([0, { toString: null }, 0]), false);
+  assert.equal(valid([{ toString: null }, 0, 0]), false);
+  assert.equal(valid([0, 0, { toString: null }]), false);
+  assert.equal(valid([0, 0, 0, { toString: null }, 0]), false);
+  assert.equal(valid([0, 0, 0, 0, { toString: null }]), false);
+  assert.equal(valid([0, '0', 0]), false);
+
+  // sanitize() must require string phase/failure (reject arrays and { toString: null }).
+  assert.equal(sanitize({ phase: ['play'] }), null);
+  assert.equal(sanitize({ phase: { toString: null } }), null);
+  assert.deepEqual(sanitize({ phase: 'error', failure: ['wasm'] }), { phase: 'error' });
+  assert.deepEqual(sanitize({ phase: 'error', failure: { toString: null } }), { phase: 'error' });
+
+  // comparisons() with string side IDs across ring64 promotion and spillover past 64 frames.
+  const cmp = comparisons();
+  const { record, counts } = cmp; // detached record method must work without receiver
+  for (let f = 1; f <= 70; f++) record('host', f, 'h' + f, false);
+  // Duplicate same-side records must be ignored (not treated as matching against 'host').
+  record('host', 2, 'different', false);
+  assert.equal(counts.compared, 0);
+  // Matching/mismatching guest side records across both ring and Map spillover.
+  for (let f = 1; f <= 70; f++) record('guest', f, f === 10 ? 'BAD' : 'h' + f, false);
+  assert.deepEqual(counts, { compared: 70, mismatches: 1, fullChecks: 0, fullMismatch: 0, firstMismatch: 10 });
+  // String frame keys work cleanly alongside string sides.
+  record('host', 'frame-a', 'x', false);
+  record('guest', 'frame-a', 'x', false);
+  assert.equal(counts.compared, 71);
+
+  // Detached inputHistory methods must work without receiver.
+  const hist = inputHistory();
+  const { push, at, slice, release } = hist;
+  for (let i = 0; i < 80; i++) push(i);
+  assert.equal(at(5), 5);
+  assert.deepEqual(slice(10, 14), [10, 11, 12, 13]);
+  release(65);
+  assert.equal(hist.first, 65);
+  assert.equal(at(65), 65);
+});
