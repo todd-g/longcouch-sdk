@@ -509,3 +509,16 @@ test('in-flight setParameters/applyConstraints after close, SSRC counter resets,
   assert.equal(cam.stats().callTxKbps, undefined);
   linkB.close();
 });
+
+test('validCallSdp enforces v=0 header, unique audio/video media lines, and size limit without regex drift', async () => {
+  const { validCallSdp } = await import('./camera.mjs');
+  assert.equal(validCallSdp('v=0\r\nm=audio 9 RTP/AVP 0\r\n'), true);
+  assert.equal(validCallSdp('v=0\nm=video 9 RTP/AVP 96\nm=audio 9 RTP/AVP 97\n'), true);
+  assert.equal(validCallSdp('v=0\r\nm=audio 9 RTP/AVP 97\r\nm=video 9 RTP/AVP 96'), true);
+  assert.equal(validCallSdp('v=0\r\nm=video 9 RTP/AVP 96\r\n'), false);
+  assert.equal(validCallSdp('v=0\r\nm=audio 9\r\nm=audio 9\r\n'), false);
+  assert.equal(validCallSdp('v=0\r\nm=audio 9\r\nm=application 9\r\n'), false);
+  assert.equal(validCallSdp('v=0\r\nm=audio 9\r\nm= 9\r\n'), false);
+  assert.equal(validCallSdp('m=audio 9\r\n'), false);
+  assert.equal(validCallSdp('v=0\r\nm=audio 9\r\n', 10), false);
+});

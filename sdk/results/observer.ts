@@ -62,15 +62,27 @@ export interface ObserverState {
   cut: boolean;
 }
 
+/** Flat [k0, v0, k1, v1, ...] representation of a TrackedMap snapshot. */
+export type FlatMapSnapshot = readonly (string | number)[];
+
+/** Materialize a defensive Map copy from a FlatMapSnapshot (for views/now callbacks). */
+export function flatToMap(flat: FlatMapSnapshot): Map<string, number> {
+  const m = new Map<string, number>();
+  for (let i = 0; i < flat.length; i += 2) {
+    m.set(flat[i] as string, flat[i + 1] as number);
+  }
+  return m;
+}
+
 /** Internal O(1) rollback snapshot used by confirmedReader (not serialized across threads). */
 export interface LightObserverSnapshot {
   readonly armed: boolean;
   readonly pendingKey: string | null;
   readonly pendingFrame: number;
-  readonly memo: ReadonlyMap<string, number> | null;
+  readonly memo: FlatMapSnapshot | null;
   readonly memoVersion: number;
   readonly startFrame: number;
-  readonly seen: ReadonlyMap<string, number>;
+  readonly seen: FlatMapSnapshot;
   readonly seenVersion: number;
   readonly timelineEpoch: number;
   readonly timelineRef: readonly Moment[];
@@ -84,35 +96,31 @@ export interface InternalResumableObserver extends ResumableResultsObserver {
   readonly restoreLight: (state: LightObserverSnapshot) => void;
 }
 
-const EMPTY_SEEN: ReadonlyMap<string, number> = new Map();
-
-function mapsEqual(a: Map<string, number>, b: ReadonlyMap<string, number>): boolean {
-  if (a.size !== b.size) return false;
-  // Readers can use insertion order to break ties. Preserve it across replay.
-  const entries = b.entries();
-  for (const [key, value] of a) {
-    const next = entries.next();
-    if (next.done || next.value[0] !== key || !Object.is(next.value[1], value)) return false;
-  }
-  return true;
-}
+const EMPTY_SEEN_FLAT: FlatMapSnapshot = Object.freeze([]);
 
 let nextMapVersion = 1;
 
 /**
  * Map subclass that assigns a globally unique monotonic version only when entries
- * or insertion order actually change. Allows O(1) zero-allocation snapshot/restore
- * equality checks while preserving exact Map insertion-order semantics (LLP 0001 D1).
+ * or insertion order actually change. Tracks dirty mutation count so single-mutation
+ * polls skip O(n) equality checks, while multi-mutation polls (e.g., keepRace delete+set)
+ * still detect unchanged maps and reuse prior snapshots (LLP 0001 D1).
  */
 class TrackedMap extends Map<string, number> {
   version = 0;
+  baseVersion = 0;
+  dirtyOps = 0;
 
   override set(key: string, value: number): this {
     const prev = super.get(key);
-    if ((prev !== undefined || super.has(key)) && Object.is(prev, value)) {
+    if (prev !== undefined) {
+      if (prev === value && (prev !== 0 || 1 / prev === 1 / value)) return this;
+      if (prev !== prev && value !== value) return this;
+    } else if (super.has(key) && Object.is(prev, value)) {
       return this;
     }
     this.version = nextMapVersion++;
+    this.dirtyOps++;
     return super.set(key, value);
   }
 
@@ -132,23 +140,59 @@ class TrackedMap extends Map<string, number> {
   override delete(key: string): boolean {
     if (super.delete(key)) {
       this.version = this.size === 0 ? 0 : nextMapVersion++;
+      this.dirtyOps++;
       return true;
     }
     return false;
   }
 
   override clear(): void {
+    if (this === _trackedMapAnchor) return;
     if (this.size > 0) {
       super.clear();
       this.version = 0;
+      this.dirtyOps += 2;
     }
   }
 
-  restoreFrom(source: ReadonlyMap<string, number>, version: number): void {
-    if (this.version === version) return;
+  syncClean(): void {
+    this.baseVersion = this.version;
+    this.dirtyOps = 0;
+  }
+
+  toFlat(): FlatMapSnapshot {
+    const out = new Array<string | number>(this.size * 2);
+    let i = 0;
+    this.forEach((v, k) => {
+      out[i++] = k;
+      out[i++] = v;
+    });
+    return out;
+  }
+
+  equalsFlat(flat: FlatMapSnapshot): boolean {
+    if (this.size * 2 !== flat.length) return false;
+    let i = 0;
+    for (const [k, v] of this) {
+      if (flat[i] !== k || !Object.is(flat[i + 1], v)) return false;
+      i += 2;
+    }
+    return true;
+  }
+
+  restoreFromFlat(source: FlatMapSnapshot, version: number): void {
+    if (this.version === version) {
+      this.baseVersion = version;
+      this.dirtyOps = 0;
+      return;
+    }
     super.clear();
-    for (const [k, v] of source) super.set(k, v);
+    for (let i = 0; i < source.length; i += 2) {
+      super.set(source[i] as string, source[i + 1] as number);
+    }
     this.version = version;
+    this.baseVersion = version;
+    this.dirtyOps = 0;
   }
 
   restoreEntries(entries: readonly [string, number][]): void {
@@ -158,8 +202,13 @@ class TrackedMap extends Map<string, number> {
       super.set(e[0], e[1]);
     }
     this.version = this.size === 0 ? 0 : nextMapVersion++;
+    this.baseVersion = this.version;
+    this.dirtyOps = 0;
   }
 }
+
+// Keep one inert instance alive so V8 retains TrackedMap's hidden class across major GCs.
+const _trackedMapAnchor = new TrackedMap();
 
 export const createInternalResultsObserver = (
   reader: GameReader,
@@ -181,9 +230,16 @@ export const createInternalResultsObserver = (
   // stay in `timeline` so a confirmed reader publishes them in order, and
   // have their own allowance so they never cut the result's timeline short.
   const passing = reader.passing;
-  const isPassing = (kind: string): boolean => passing?.has(kind) === true;
+  const watchFn = reader.watch;
+  const keepFn = reader.keep;
+  const observeFn = reader.observe;
+  const isPassing = (kind: string): boolean => passing !== undefined && passing.has(kind);
   let kept = 0;
-  const countKept = (list: readonly Moment[]): number => list.reduce((n, m) => n + (isPassing(m.kind) ? 0 : 1), 0);
+  const countKept = (list: readonly Moment[]): number => {
+    let n = 0;
+    for (let i = 0; i < list.length; i++) if (!isPassing(list[i]!.kind)) n++;
+    return n;
+  };
   // The last poll's frame and the last one seen in play, for `now` only (not
   // carried in a snapshot: a restored observer answers after its next look).
   let lastFrame = 0;
@@ -198,18 +254,20 @@ export const createInternalResultsObserver = (
   };
   let currentOffset = 0;
   const emitMoment = (m: MomentDraft): void => {
-    if (isPassing(m.kind)) {
-      if (timeline.length < 2 * TIMELINE_MAX) timeline.push({ f: currentOffset, ...m });
+    if (passing !== undefined && passing.has(m.kind)) {
+      if (timeline.length < 2 * TIMELINE_MAX) {
+        timeline.push({ f: currentOffset, kind: m.kind, by: m.by, on: m.on, n: m.n });
+      }
     } else if (kept < TIMELINE_MAX) {
-      timeline.push({ f: currentOffset, ...m });
+      timeline.push({ f: currentOffset, kind: m.kind, by: m.by, on: m.on, n: m.n });
       kept++;
     } else cut = true;
   };
   const watch = (mem: Mem, frame: number, again = true): void => {
-    if (!reader.watch) return;
+    if (watchFn === undefined) return;
     currentOffset = frame - startFrame;
     try {
-      const said = reader.watch(mem, seen, emitMoment);
+      const said = watchFn(mem, seen, emitMoment);
       if (said === 'restart' && again) {
         // A new match began before the last one finished: start its timeline over.
         start(frame);
@@ -222,14 +280,14 @@ export const createInternalResultsObserver = (
   };
   /** One look's phase: arm on play; on a final, keep watching and emit it once it settles. */
   const settle = (frame: number, mem: Mem, observation: Observation | null): void => {
-    if (observation?.phase !== 'final') {
+    if (observation === null || observation.phase !== 'final') {
       pendingKey = null;
-      if (observation?.phase === 'play') {
+      if (observation !== null && observation.phase === 'play') {
         lastPlay = frame;
         if (!armed) start(frame);
         armed = true;
         if (memo.size > 0) memo.clear();
-        watch(mem, frame);
+        if (watchFn !== undefined) watch(mem, frame);
       }
       return;
     }
@@ -237,7 +295,7 @@ export const createInternalResultsObserver = (
     // Keep watching while the result settles: a race goes straight to final
     // when the last person crosses the line, so their last lap and finish
     // are only seen here. Readers never report past the end of a match.
-    watch(mem, frame);
+    if (watchFn !== undefined) watch(mem, frame);
     const key = JSON.stringify(observation.result);
     if (key !== pendingKey) {
       pendingKey = key;
@@ -249,24 +307,30 @@ export const createInternalResultsObserver = (
     pendingKey = null;
     // Always decouple emitted result.timeline from the live append-only array.
     const shown = passing ? timeline.filter((m) => !isPassing(m.kind)) : timeline.slice();
-    const result = !reader.watch
-      ? observation.result
-      : cut
-        ? { ...observation.result, timeline: shown, timelineCut: true }
-        : { ...observation.result, timeline: shown };
+    const result =
+      watchFn === undefined
+        ? observation.result
+        : cut
+          ? { ...observation.result, timeline: shown, timelineCut: true }
+          : { ...observation.result, timeline: shown };
     emit({ frame, result });
   };
   /** What `now` will say, from this look: after `watch`, which never reads what it keeps. */
   const keep = (mem: Mem): void => {
-    if (!reader.keep) return;
+    if (keepFn === undefined) return;
     try {
-      reader.keep(mem, seen);
+      keepFn(mem, seen);
     } catch {
       // A look it can't read, or anything else: `now` says nothing until a look it can.
       forgetNow(seen);
     }
   };
   const signature = reader.signature;
+  const sigLen = signature.length;
+  const sig0Addr = sigLen > 0 ? signature[0]![0] : 0;
+  const sig0Val = sigLen > 0 ? signature[0]![1] : 0;
+  const sig1Addr = sigLen > 1 ? signature[1]![0] : 0;
+  const sig1Val = sigLen > 1 ? signature[1]![1] : 0;
   return {
     game: reader.game,
     snapshot: () => ({
@@ -294,32 +358,49 @@ export const createInternalResultsObserver = (
     },
     snapshotLight: (prev?: LightObserverSnapshot): LightObserverSnapshot => {
       let seenVersion = seen.version;
-      let seenSnap: ReadonlyMap<string, number>;
+      let seenSnap: FlatMapSnapshot;
       if (seenVersion === 0) {
-        seenSnap = EMPTY_SEEN;
+        seenSnap = EMPTY_SEEN_FLAT;
+        if (seen.dirtyOps !== 0) seen.syncClean();
       } else if (prev !== undefined && prev.seenVersion === seenVersion) {
         seenSnap = prev.seen;
-      } else if (prev !== undefined && mapsEqual(seen, prev.seen)) {
+        if (seen.dirtyOps !== 0) seen.syncClean();
+      } else if (
+        prev !== undefined &&
+        (seen.dirtyOps !== 1 || seen.baseVersion !== prev.seenVersion) &&
+        seen.equalsFlat(prev.seen)
+      ) {
         // Re-sync version when a reader (e.g., keepRace) deletes and re-inserts identical entries in order.
         seenSnap = prev.seen;
         seenVersion = prev.seenVersion;
         seen.version = seenVersion;
+        seen.syncClean();
       } else {
-        seenSnap = new Map(seen);
+        seenSnap = seen.toFlat();
+        seen.syncClean();
       }
 
       let memoVersion = memo.version;
-      let memoSnap: ReadonlyMap<string, number> | null;
+      let memoSnap: FlatMapSnapshot | null;
       if (memoVersion === 0) {
         memoSnap = null;
+        if (memo.dirtyOps !== 0) memo.syncClean();
       } else if (prev !== undefined && prev.memoVersion === memoVersion) {
         memoSnap = prev.memo;
-      } else if (prev !== undefined && prev.memo !== null && mapsEqual(memo, prev.memo)) {
+        if (memo.dirtyOps !== 0) memo.syncClean();
+      } else if (
+        prev !== undefined &&
+        prev.memo !== null &&
+        (memo.dirtyOps !== 1 || memo.baseVersion !== prev.memoVersion) &&
+        memo.equalsFlat(prev.memo)
+      ) {
         memoSnap = prev.memo;
         memoVersion = prev.memoVersion;
         memo.version = memoVersion;
+        memo.syncClean();
       } else {
-        memoSnap = new Map(memo);
+        memoSnap = memo.toFlat();
+        memo.syncClean();
       }
 
       if (
@@ -359,11 +440,12 @@ export const createInternalResultsObserver = (
       pendingFrame = state.pendingFrame;
       if (state.memo === null) {
         memo.clear();
+        memo.syncClean();
       } else {
-        memo.restoreFrom(state.memo, state.memoVersion);
+        memo.restoreFromFlat(state.memo, state.memoVersion);
       }
       startFrame = state.startFrame;
-      seen.restoreFrom(state.seen, state.seenVersion);
+      seen.restoreFromFlat(state.seen, state.seenVersion);
       if (timelineEpoch === state.timelineEpoch) {
         timeline.length = state.timelineLen;
       } else {
@@ -388,25 +470,38 @@ export const createInternalResultsObserver = (
     observe: (frame, read32) => {
       lastFrame = frame;
       const mem = createMem(read32);
+      const u32 = mem.u32;
       let observation: Observation | null;
       try {
-        let matches = true;
-        for (let i = 0; i < signature.length; i++) {
-          const entry = signature[i]!;
-          if (mem.u32(entry[0]) !== entry[1]) {
-            matches = false;
-            break;
+        let matches: boolean;
+        if (sigLen === 0) {
+          matches = true;
+        } else if (sigLen === 1) {
+          matches = u32(sig0Addr) === sig0Val;
+        } else if (sigLen === 2) {
+          matches = u32(sig0Addr) === sig0Val && u32(sig1Addr) === sig1Val;
+        } else {
+          matches = true;
+          for (let i = 0; i < sigLen; i++) {
+            const entry = signature[i]!;
+            if (u32(entry[0]) !== entry[1]) {
+              matches = false;
+              break;
+            }
           }
         }
-        observation = matches ? reader.observe(mem, memo) : null;
+        observation = matches ? observeFn(mem, memo) : null;
       } catch (err) {
         forgetNow(seen);
         if (err instanceof Unreadable) return;
         throw err;
       }
       settle(frame, mem, observation);
-      if (armed && observation) keep(mem);
-      else forgetNow(seen);
+      if (armed && observation !== null) {
+        if (keepFn !== undefined) keep(mem);
+      } else if (seen.size > 0) {
+        forgetNow(seen);
+      }
     },
   };
 };

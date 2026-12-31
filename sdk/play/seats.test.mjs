@@ -535,3 +535,49 @@ test('deliverFrames isolates channel-mutated rows across rejections, retries, cu
   deliverFrames(plainPeer, arrHist);
   assert.equal(lastRows[0][0], 999);
 });
+
+test('distribution handles NaN fallback and large inputs, sanitize ignores inherited keys, comparisons handles mode transitions and >32-bit frames', async () => {
+  const { comparisons, distribution, sanitize } = await import('./metrics.mjs');
+
+  // distribution: NaN fallback matches TypedArray sort, large inputs (>128 and >4096) match exact quantiles
+  const withNan = [10, NaN, 20, 5, 18];
+  const dNan = distribution(withNan);
+  assert.equal(dNan.steps, 5);
+  assert.equal(dNan.p50, 18);
+  assert.equal(Number.isNaN(dNan.worst), true);
+  assert.equal(dNan.overBudget, 2);
+
+  const big200 = Array.from({ length: 200 }, (_, i) => ((i * 37) % 200) * 0.25);
+  const bigSorted = Float64Array.from(big200).sort();
+  const d200 = distribution(big200);
+  assert.equal(d200.p50, bigSorted[Math.ceil(200 * 0.5) - 1]);
+  assert.equal(d200.p95, bigSorted[Math.ceil(200 * 0.95) - 1]);
+  assert.equal(d200.p99, bigSorted[Math.ceil(200 * 0.99) - 1]);
+  assert.equal(d200.worst, bigSorted[199]);
+
+  const huge5000 = Array.from({ length: 5000 }, (_, i) => (i * 19) % 100);
+  const hugeSorted = Float64Array.from(huge5000).sort();
+  const d5000 = distribution(huge5000);
+  assert.equal(d5000.p50, hugeSorted[Math.ceil(5000 * 0.5) - 1]);
+  assert.equal(d5000.p95, hugeSorted[Math.ceil(5000 * 0.95) - 1]);
+  assert.equal(d5000.p99, hugeSorted[Math.ceil(5000 * 0.99) - 1]);
+  assert.equal(d5000.worst, hugeSorted[4999]);
+
+  // sanitize: ignores inherited enumerable properties and rounds floats accurately
+  const proto = { frame: 999, p50: 12.345 };
+  const derived = Object.assign(Object.create(proto), { phase: 'play', steps: 60, p95: 12.345, rttMs: Infinity });
+  assert.deepEqual(sanitize(derived), { phase: 'play', steps: 60, p95: 12.35 });
+
+  // comparisons: single-entry collision on promotion (0 & 64), >32-bit safe integer frames, and return to idle mode
+  const cmp = comparisons();
+  cmp.record(0, 0, 'a', false);
+  cmp.record(0, 64, 'b', false); // collides with slot 0 on promotion -> flushes to pending Map
+  cmp.record(1, 0, 'a', false);
+  cmp.record(1, 64, 'c', false); // empties pending Map -> returns to idle mode 0
+  const bigFrame = 0x1_0000_0005;
+  cmp.record(0, bigFrame, 'x', false);
+  cmp.record(1, bigFrame, 'x', false);
+  cmp.record(0, bigFrame + 1, 'r', true);
+  cmp.record(1, bigFrame + 1, 'r', true);
+  assert.deepEqual(cmp.counts, { compared: 3, mismatches: 1, fullChecks: 1, fullMismatch: 0, firstMismatch: 64 });
+});

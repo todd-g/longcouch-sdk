@@ -179,3 +179,18 @@ test('blockingSeat supports non-array iterables such as Set and Map.values()', (
   assert.equal(blockingSeat(peerMap.values(), 67), undefined);
   assert.equal(blockingSeat(peerMap.values(), 60 + maxLead), 3);
 });
+
+test('MaskRaceLobby handles 30-seat boundary, checked() listing, and drift after first valid digest', () => {
+  const room30 = raceLobby(30);
+  room30.check(1, true);
+  room30.check(30, true);
+  room30.check(30, true);
+  assert.deepEqual(room30.checked(), [1, 30]);
+  assert.equal(room30.ready, false);
+  assert.equal(room30.lock([1, 30, 30, 31]), true);
+  assert.deepEqual(room30.expected(), [1, 30]);
+  assert.equal(room30.loaded(1, hash), 'waiting');
+  assert.equal(room30.loaded(30, 'not-hex'), 'drift');
+  assert.equal(room30.loaded(30, hash), 'go');
+  assert.equal(room30.phase, 'racing');
+});

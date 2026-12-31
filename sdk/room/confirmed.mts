@@ -4,6 +4,7 @@ import type { Read32 } from '../results/memory.ts';
 import {
   createInternalResultsObserver,
   createResultsObserver,
+  flatToMap,
   type LightObserverSnapshot,
   type ObserverState,
 } from '../results/observer.ts';
@@ -64,30 +65,38 @@ export function confirmedReader(
     const pResults: (readonly ResultEvent[] | undefined)[] = [undefined, undefined, undefined, undefined];
     let pHead = 0;
     let pLen = 0;
+    const viewsFn = reader.views;
+    const nowFn = reader.now;
+
     return {
       step(frame: number, read: Read32) {
-        if (!Number.isSafeInteger(frame) || frame > head + 1 || frame <= through)
-          throw Error('Discontinuous reader step ' + frame);
-        if (frame <= head && pLen > 0) {
-          // Between two polls the observer has no new state to undo.
-          let removed = false;
-          while (pLen > 0) {
-            const idx = (pHead + pLen - 1) & 3;
-            if (pFrames[idx]! < frame) break;
-            pLen--;
-            pStates[idx] = undefined;
-            pResults[idx] = undefined;
-            correctedPolls++;
-            removed = true;
+        if (frame === head + 1 && frame <= 9007199254740991) {
+          head = frame;
+          if ((frame & 7) !== 0) return;
+        } else {
+          if (((frame | 0) !== frame && !Number.isSafeInteger(frame)) || frame > head + 1 || frame <= through)
+            throw Error('Discontinuous reader step ' + frame);
+          if (frame <= head && pLen > 0) {
+            // Between two polls the observer has no new state to undo.
+            let removed = false;
+            while (pLen > 0) {
+              const idx = (pHead + pLen - 1) & 3;
+              if (pFrames[idx]! < frame) break;
+              pLen--;
+              pStates[idx] = undefined;
+              pResults[idx] = undefined;
+              correctedPolls++;
+              removed = true;
+            }
+            if (removed) {
+              const lastState = pLen > 0 ? pStates[(pHead + pLen - 1) & 3]! : committed;
+              observer.restoreLight(lastState);
+              lastSnap = lastState;
+            }
           }
-          if (removed) {
-            const lastState = pLen > 0 ? pStates[(pHead + pLen - 1) & 3]! : committed;
-            observer.restoreLight(lastState);
-            lastSnap = lastState;
-          }
+          head = frame;
+          if ((frame & 7) !== 0) return;
         }
-        head = frame;
-        if (frame % RESULTS_EVERY_FRAMES !== 0) return;
         if (pLen >= 4) throw Error('Observation history exhausted');
         results = EMPTY_RESULTS;
         observer.observe(frame, read);
@@ -100,32 +109,34 @@ export function confirmedReader(
         pLen++;
       },
       confirm(frame: number) {
-        if (!Number.isSafeInteger(frame) || frame < through || frame > head)
+        if (((frame | 0) !== frame && !Number.isSafeInteger(frame)) || frame < through || frame > head)
           throw Error('Invalid confirmation ' + frame);
         through = frame;
-        while (pLen > 0 && pFrames[pHead]! <= through) {
+        while (pLen > 0 && pFrames[pHead]! <= frame) {
           const idx = pHead;
-          pHead = (pHead + 1) & 3;
+          pHead = (idx + 1) & 3;
           pLen--;
           const state = pStates[idx]!;
           const pollResults = pResults[idx]!;
           pStates[idx] = undefined;
           pResults[idx] = undefined;
+          if (state === committed && pollResults === EMPTY_RESULTS) continue;
           const first = state.startFrame === committed.startFrame ? committed.timelineLen : 0;
           committed = state;
           const hasMoments = first < state.timelineLen;
           const hasResults = pollResults.length > 0;
           if (!hasMoments && !hasResults) continue;
           // From the confirmed look itself, so every page hears the same number with the same moment.
-          const count = reader.views?.(new Map(state.seen)) ?? null;
-          const hasViews = Number.isSafeInteger(count) && count! > 0;
+          const count = viewsFn ? (viewsFn(flatToMap(state.seen)) ?? null) : null;
+          const hasViews = count !== null && Number.isSafeInteger(count) && count > 0;
           const timeline = state.timelineRef;
           for (let i = first; i < state.timelineLen; i++) {
-            const { f: offset, ...event } = timeline[i]!;
+            const item = timeline[i]!;
+            const event: MomentDraft = { kind: item.kind, by: item.by, on: item.on, n: item.n };
             if (hasViews) {
               publish({
                 seq: ++seq,
-                frame: state.startFrame + offset,
+                frame: state.startFrame + item.f,
                 roundStart: state.startFrame,
                 event,
                 views: count!,
@@ -133,7 +144,7 @@ export function confirmedReader(
             } else {
               publish({
                 seq: ++seq,
-                frame: state.startFrame + offset,
+                frame: state.startFrame + item.f,
                 roundStart: state.startFrame,
                 event,
               });
@@ -171,9 +182,9 @@ export function confirmedReader(
        * reader can't say. Never throws.
        */
       now(port: number | null): NoteState | null {
-        if (!committed.armed || !reader.now) return null;
+        if (!committed.armed || !nowFn) return null;
         try {
-          return reader.now(new Map(committed.seen), port);
+          return nowFn(flatToMap(committed.seen), port);
         } catch {
           return null;
         }

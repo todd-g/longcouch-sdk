@@ -1,9 +1,12 @@
 // Retain only the path class. An available relay, a TURN credential or a
 // successful connectivity check does not imply that traffic went over TURN.
 function classifyPair(report, pair) {
-  const localKind = report.get(pair?.localCandidateId)?.candidateType;
+  if (!pair) return 0;
+  const local = report.get(pair.localCandidateId);
+  const localKind = local !== undefined ? local.candidateType : undefined;
   if (localKind === 'relay') return 2;
-  const remoteKind = report.get(pair?.remoteCandidateId)?.candidateType;
+  const remote = report.get(pair.remoteCandidateId);
+  const remoteKind = remote !== undefined ? remote.candidateType : undefined;
   if (remoteKind === 'relay') return 2;
   const localDirect = localKind === 'host' || localKind === 'srflx' || localKind === 'prflx';
   const remoteDirect = remoteKind === 'host' || remoteKind === 'srflx' || remoteKind === 'prflx';
@@ -11,8 +14,7 @@ function classifyPair(report, pair) {
 }
 
 export function selectedRoute(report) {
-  if (!report?.get || !report.values) return 'unknown';
-  let transportFound = false;
+  if (!report || typeof report.get !== 'function' || typeof report.values !== 'function') return 'unknown';
   let transportDirect = true;
   let selectedFound = false;
   let selectedDirect = true;
@@ -20,22 +22,38 @@ export function selectedRoute(report) {
   let nominatedPair = null;
   let nominatedCount = 0;
 
-  for (const r of report.values()) {
+  const iter = report.values();
+  let step;
+  while (!(step = iter.next()).done) {
+    const r = step.value;
     const type = r.type;
     if (type === 'transport') {
       const id = r.selectedCandidatePairId;
       if (id) {
-        transportFound = true;
         const cls = classifyPair(report, report.get(id));
         if (cls === 2) return 'relay';
         if (cls === 0) transportDirect = false;
+        while (!(step = iter.next()).done) {
+          const r2 = step.value;
+          if (r2.type === 'transport') {
+            const id2 = r2.selectedCandidatePairId;
+            if (id2) {
+              const cls2 = classifyPair(report, report.get(id2));
+              if (cls2 === 2) return 'relay';
+              if (cls2 === 0) transportDirect = false;
+            }
+          }
+        }
+        return transportDirect ? 'direct' : 'unknown';
       }
-    } else if (!transportFound && type === 'candidate-pair') {
+    } else if (type === 'candidate-pair') {
       if (r.selected === true) {
         selectedFound = true;
-        const cls = classifyPair(report, r);
-        if (cls === 2) selectedRelay = true;
-        else if (cls === 0) selectedDirect = false;
+        if (!selectedRelay) {
+          const cls = classifyPair(report, r);
+          if (cls === 2) selectedRelay = true;
+          else if (cls === 0) selectedDirect = false;
+        }
       } else if (!selectedFound && r.nominated && r.state === 'succeeded') {
         nominatedCount++;
         if (nominatedCount === 1) nominatedPair = r;
@@ -43,7 +61,6 @@ export function selectedRoute(report) {
     }
   }
 
-  if (transportFound) return transportDirect ? 'direct' : 'unknown';
   if (selectedFound) return selectedRelay ? 'relay' : selectedDirect ? 'direct' : 'unknown';
   if (nominatedCount === 1) {
     const cls = classifyPair(report, nominatedPair);

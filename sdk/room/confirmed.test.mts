@@ -825,3 +825,53 @@ test('Mem accessors support destructured detached calls', () => {
   journal.confirm(8);
   assert.equal(observed, 1);
 });
+
+test('Smi-keyed Mem cache distinguishes high-bit addresses and TrackedMap preserves Object.is(-0, +0) semantics', () => {
+  const reads = new Map<number, number>();
+  const r: GameReader = {
+    game: 'hi-addr',
+    signature: [
+      [0x80000000, 0x11111111],
+      [0x00000000, 0x22222222],
+    ],
+    observe(mem) {
+      assert.equal(mem.u32(0x80000000), 0x11111111);
+      assert.equal(mem.u32(0x00000000), 0x22222222);
+      assert.equal(mem.u32(0xfffffffc), 0x33333333);
+      assert.equal(mem.u8(0xfffffffc), 0x33);
+      return { phase: 'play' };
+    },
+    watch(mem, seen, emit) {
+      const flag = mem.u32(0x80000010);
+      seen.set('z', flag === 0 ? 0 : -0);
+      emit({ kind: 'lead', by: Object.is(seen.get('z'), -0) ? 1 : 0, on: null, n: null });
+    },
+  };
+  const events: ConfirmedEvent[] = [];
+  const journal = confirmedReader(r, (e) => events.push(e));
+  let flag = 0;
+  const read32 = (addr: number) => {
+    reads.set(addr, (reads.get(addr) ?? 0) + 1);
+    if (addr === 0x80000000) return 0x11111111;
+    if (addr === 0x00000000) return 0x22222222;
+    if (addr === 0xfffffffc) return 0x33333333;
+    if (addr === 0x80000010) return flag;
+    return 0;
+  };
+  for (let f = 1; f <= 8; f++) journal.step(f, read32);
+  journal.confirm(8);
+  // Speculatively write -0, then roll back to +0: -0 must not alias +0 in TrackedMap.
+  flag = 1;
+  for (let f = 9; f <= 16; f++) journal.step(f, read32);
+  flag = 0;
+  journal.step(16, read32);
+  journal.confirm(16);
+  assert.deepEqual(
+    events.map((e) => ('by' in e.event ? e.event.by : null)),
+    [0, 0],
+  );
+  assert.equal(Object.is(new Map(journal.checkpoint().state.seen).get('z'), 0), true);
+  assert.equal(reads.get(0x80000000), 3);
+  assert.equal(reads.get(0x00000000), 3);
+  assert.equal(reads.get(0xfffffffc), 3);
+});
